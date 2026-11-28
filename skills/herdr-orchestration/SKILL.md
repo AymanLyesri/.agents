@@ -152,17 +152,37 @@ Send the reviewer the diff or the evidence, not the summary. Ask for
 correctness, security and architecture, with corrections on concrete findings
 only. A review that says "looks good" without reading the diff is not a review.
 
-## Model and session notes
+## Role profiles and session notes
 
-- `planner` and `reviewer` are intended to run `opencode-go/glm-5.3` sessions.
-  Pin the model by creating the session with
-  `opencode run --model opencode-go/glm-5.3 --title <role> "..."`, then attach a
-  pane with `herdr agent start <role> --kind opencode --pane <id> -- --session <id>`.
-- A TUI `/models <provider/model>` typed as a prompt only changes the window
-  title; it does not change the session model. Verify with
-  `opencode api session.get --param sessionID=<id>` and check `.data.model`.
-- Do not change a role's model casually mid-task; model identity is part of the
-  contract you are relying on.
+Role profiles are the single source of truth in this repo:
+
+- `agents/planner.md`
+- `agents/reviewer.md`
+
+They are symlinked into OpenCode's agent directory, so editing the repo file
+changes the agent OpenCode loads. Each pins `opencode-go/glm-5.3` and denies
+edits; the reviewer is effectively read-only.
+
+```bash
+ln -sfn <repo>/agents/planner.md  ~/.config/opencode/agents/planner.md
+ln -sfn <repo>/agents/reviewer.md ~/.config/opencode/agents/reviewer.md
+```
+
+Create a role session by naming the agent, then attach a pane:
+
+```bash
+SID=$(opencode run --agent planner --model opencode-go/glm-5.3 --title planner \
+  --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
+herdr agent start planner --kind opencode --pane <pane> -- --session "$SID"
+```
+
+The session stores both the agent and the model, so the attached TUI keeps them.
+Verify with `opencode api session.get --param sessionID=<id>`: `.data.agent`
+must be the role and `.data.model` must be `glm-5.3` on `opencode-go`.
+
+A TUI `/models <provider/model>` typed as a prompt only changes the window
+title; it does not change the session model. Do not change a role's model
+casually mid-task; model identity is part of the contract you rely on.
 
 ## Exceptions
 
