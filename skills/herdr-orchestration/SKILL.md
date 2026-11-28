@@ -158,14 +158,18 @@ Role profiles are the single source of truth in this repo:
 
 - `agents/planner.md`
 - `agents/reviewer.md`
+- `agents/angel.md` (optional orchestrator persona; not a worker role)
 
 They are symlinked into OpenCode's agent directory, so editing the repo file
-changes the agent OpenCode loads. Each pins `opencode-go/glm-5.3` and denies
-edits; the reviewer is effectively read-only.
+changes the agent OpenCode loads. Planner and reviewer pin
+`opencode-go/glm-5.3` and deny edits; the reviewer is effectively read-only.
+`angel` carries the orchestrator's soul and role, with its model left as a
+launch choice.
 
 ```bash
 ln -sfn <repo>/agents/planner.md  ~/.config/opencode/agents/planner.md
 ln -sfn <repo>/agents/reviewer.md ~/.config/opencode/agents/reviewer.md
+ln -sfn <repo>/agents/angel.md    ~/.config/opencode/agents/angel.md
 ```
 
 Create a role session by naming the agent, then attach a pane:
