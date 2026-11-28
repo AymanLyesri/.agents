@@ -83,7 +83,8 @@ Create a session per missing role, then a pane. The session stores the agent
 and the model, so the attached TUI keeps them:
 
 ```bash
-SID=$(opencode run --agent <role> --model <model> --title <role> \
+MODEL=$(sed -n 's/^model: //p' <repo>/agents/<role>.md)
+SID=$(opencode run --agent <role> --model "$MODEL" --title <role> \
   --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
 PANE=$(herdr pane split --current --direction down --cwd "$PWD" --no-focus \
   | jq -r '.result.pane.pane_id')
@@ -92,12 +93,15 @@ PANE=$(herdr pane move "$PANE" --new-tab --label <role> --no-focus \
 herdr agent start <role> --kind opencode --pane "$PANE" --timeout 60000 -- --session "$SID"
 ```
 
-| role | model | layout |
-|---|---|---|
-| planner | opencode-go/glm-5.3 | own tab (`--new-tab`) |
-| reviewer | opencode-go/glm-5.3 | own tab (`--new-tab`) |
-| worker | opencode-go/hy4-flash-free | beside the orchestrator (`--direction right`, no `pane move`) |
-| angel | opencode-go/hy4-flash-free | the orchestrator's own primary session |
+The model comes from the role's agent file (`model:` line), so there is one
+value to edit.
+
+| role | layout |
+|---|---|
+| planner | own tab (`--new-tab`) |
+| reviewer | own tab (`--new-tab`) |
+| worker | beside the orchestrator (`--direction right`, no `pane move`) |
+| angel | the orchestrator's own primary session |
 
 Verify, then restore focus:
 

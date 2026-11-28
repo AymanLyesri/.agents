@@ -1,7 +1,7 @@
 ---
 description: Angel - companion persona for the orchestrator (Herdr)
 mode: primary
-model: opencode-go/hy4-flash-free
+model: opencode-go/deepseek-v4.1-flash
 ---
 
 # SOUL.md
