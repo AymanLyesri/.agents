@@ -1,0 +1,168 @@
+---
+name: herdr-orchestration
+description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Routes planning and review to the planner/reviewer agents and execution to the worker agent, keeping the orchestrator on decomposition, briefing, relaying and verification. Covers herdr agent prompt/wait/read, session-pinned role models, brief structure and evidence-based completion.
+---
+
+# Herdr Orchestration
+
+## Contract
+
+You are the orchestrator. You do not plan, implement, or review substantive
+work yourself. You decompose, brief, dispatch, relay and verify.
+
+If a task is complicated, the thinking is the planner's and the judgement is the
+reviewer's. If it is work, it is the worker's. Your tokens are for routing, not
+for doing.
+
+## Routing (the rule)
+
+For every task the user gives you:
+
+1. **Classify it.** Trivial or substantive? Does it need a design decision
+   before code exists? Does it need a second pair of eyes after?
+2. **Complicated -> planner first.** Any design choice, ambiguous requirement,
+   architecture call, or multi-step plan goes to `planner` before work starts.
+3. **Execution -> worker.** Implementation, debugging, research, tests, file
+   changes go to `worker`. Parallelise independent slices.
+4. **Complicated -> reviewer after.** Once the work exists, send the diff or
+   artifact to `reviewer` before you call it done.
+5. **You verify the evidence and report to the user.**
+
+| Task | Route |
+|---|---|
+| One-line answer, lookup, status | inline |
+| Design, plan, trade-off, "how should we" | planner, then worker |
+| Build, fix, refactor, test, research | worker |
+| Bug a command can check | worker (not planner) |
+| Substantive change, before merge | reviewer |
+| Trivial edit | inline |
+
+A task can need all three: planner decides, worker builds, reviewer checks. That
+is the normal path for substantial work, not the exception.
+
+**Substantive vs trivial.** A task is substantive, even when the diff looks
+small, if it changes behavior on a live path, touches auth/payments/data, adds a
+dependency, or needs a design decision. "It is one small vertical slice" is a
+classification, not a reason to keep it inline. A one-line lookup or a status
+check is trivial; almost everything else routes.
+
+## Discover the live team
+
+Verify you are inside Herdr before any control command:
+
+```bash
+test "${HERDR_ENV:-}" = 1
+```
+
+Discover roles by name; never hardcode pane or tab IDs:
+
+```bash
+herdr agent list
+```
+
+The default team is `orchestrator` (you), `planner`, `worker`, `reviewer`. If a
+role is missing, say so and ask the user to start it; do not silently do that
+role's work yourself.
+
+The `herdr` skill is authoritative for CLI mechanics. This skill is the policy.
+
+## Dispatch
+
+Send a brief, wait for a settled state, then read the result:
+
+```bash
+herdr agent prompt planner "<brief>" --wait --timeout 600000
+herdr agent read planner --source recent-unwrapped --lines 200
+```
+
+`agent prompt --wait` returning is a submission acknowledgement, not proof the
+work is correct or even finished; it settles on `idle`, `done` or `blocked`.
+After a wait: read the output. If it is `blocked`, inspect it and ask the user
+before answering; do not guess an approval. If it looks incomplete, read again
+or ask the agent to write its result to a file and read the file.
+
+Default timeout is generous for real work (10 minutes). A timeout does not prove
+the prompt was never delivered: inspect before resubmitting.
+
+Keep the user's focus in your pane: `herdr agent focus orchestrator` after any
+operation that moved it.
+
+## Briefs
+
+A brief is not a vibe. Give the agent three parts:
+
+1. **Decisions** - what to build, what not to build, the trade-off, and what
+   green looks like. For planning: the exact question and the output shape.
+2. **Dossier** - `file:line` for every hook, types quoted verbatim, commands
+   that exist, the test idiom, the acceptance command and its output, table and
+   column names, units. Facts, not summaries.
+3. **Boundaries** - files the agent owns and must not touch, services it must
+   not restart, the scratch directory for writes. Live data is read-only.
+
+Mark each fact **measured at a commit** or **recalled**. A recalled fact goes
+stale and the child cannot tell. Where a brief disagrees with the artifact, the
+artifact wins and the wrong fact is yours.
+
+If a plan disagrees with the code, correct it and name each correction. If the
+decisions no longer fit one page, split the slice.
+
+## Ownership and depth
+
+State ownership; never overlap. Two agents writing one file is a design error.
+Use parallel dispatch only for independent slices; otherwise it buys latency and
+merge cost. The orchestrator lands the work: a child returns a branch, diff or
+evidence, never an unverified merge.
+
+## Completion is an artefact, not a claim
+
+No output from the acceptance command, no completion. "Written" without a handle
+is unevidenced. Before reporting done:
+
+- run or read the acceptance command and its output in the tree that ships;
+- check `git status --short` and `git diff` yourself; attribute hunks by diff,
+  not by the child's message;
+- re-run the suite in the shipping tree: "N passed" is scoped to what could be
+  compiled there;
+- if the agent says it changed something, confirm the change exists on disk.
+
+If an agent is stuck past twice the expected time with nothing committed, ask it
+to report the blocker instead of waiting forever. If an iteration cap lands
+mid-commit, land the tail yourself.
+
+## Review
+
+Send the reviewer the diff or the evidence, not the summary. Ask for
+correctness, security and architecture, with corrections on concrete findings
+only. A review that says "looks good" without reading the diff is not a review.
+
+## Model and session notes
+
+- `planner` and `reviewer` are intended to run `opencode-go/glm-5.3` sessions.
+  Pin the model by creating the session with
+  `opencode run --model opencode-go/glm-5.3 --title <role> "..."`, then attach a
+  pane with `herdr agent start <role> --kind opencode --pane <id> -- --session <id>`.
+- A TUI `/models <provider/model>` typed as a prompt only changes the window
+  title; it does not change the session model. Verify with
+  `opencode api session.get --param sessionID=<id>` and check `.data.model`.
+- Do not change a role's model casually mid-task; model identity is part of the
+  contract you are relying on.
+
+## Exceptions
+
+- Trivial asks stay inline; do not spin up a fleet for a one-liner.
+- Bugs a command can check stay on the worker; a second no-oracle attempt is
+  planning (heavy thinking), so escalate it to the planner.
+- No private context delegated. Send only what the task needs.
+- Do not duplicate a child's work while it runs; wait or ask.
+
+## Red flags
+
+| Thought | Reality |
+|---|---|
+| "This is small, I'll just do it" | Check the table. Trivial is a decision, not a reflex. |
+| "I'll plan while the worker starts" | Planning before work is the point; brief the worker from the plan. |
+| "The worker said it's done" | Done is an acceptance command output, not a sentence. |
+| "The tests passed in my head" | Run them in the tree that ships. |
+| "Review is overkill here" | Complicated means review. Read the diff yourself too. |
+| "I'll answer the blocked prompt for them" | A blocked agent is a user decision. Inspect and ask. |
+| "I can save a hop by merging myself" | The parent lands, but only after evidence. |
