@@ -66,23 +66,40 @@ role's work yourself.
 
 The `herdr` skill is authoritative for CLI mechanics. This skill is the policy.
 
-## Dispatch
+## Dispatch (async by default)
 
-Send a brief, wait for a settled state, then read the result:
+Dispatch without `--wait`; control returns to the user immediately:
 
 ```bash
-herdr agent prompt planner "<brief>" --wait --timeout 600000
+herdr agent prompt planner "<brief>"
+herdr agent get planner            # non-blocking status right now
+```
+
+Never block the session with `--wait` or `herdr agent wait` in the normal path.
+The user keeps talking to you while work runs. Use a blocking wait only when the
+user explicitly says to wait for that agent.
+
+Read the result when you need it or the user asks:
+
+```bash
 herdr agent read planner --source recent-unwrapped --lines 200
 ```
 
-`agent prompt --wait` returning is a submission acknowledgement, not proof the
-work is correct or even finished; it settles on `idle`, `done` or `blocked`.
-After a wait: read the output. If it is `blocked`, inspect it and ask the user
-before answering; do not guess an approval. If it looks incomplete, read again
-or ask the agent to write its result to a file and read the file.
+`agent prompt` returning is a submission acknowledgement, not proof the work is
+correct or even finished. It settles on `idle`, `done` or `blocked`:
 
-Default timeout is generous for real work (10 minutes). A timeout does not prove
-the prompt was never delivered: inspect before resubmitting.
+- `working` - report that it is running; check again on the next turn.
+- `blocked` - inspect it and ask the user before answering; never guess an
+  approval.
+- `idle` / `done` - read the output. If it looks incomplete, read again or ask
+  the agent to write its result to a file and read the file.
+
+A timeout or a stalled prompt does not prove it was never delivered: inspect
+before resubmitting.
+
+The chain is turn-based: dispatch the planner, return, and when it settles
+dispatch the worker from the plan; likewise hand the diff to the reviewer after
+the work. Do not sit in a wait loop between steps.
 
 Keep the user's focus in your pane: `herdr agent focus orchestrator` after any
 operation that moved it.
