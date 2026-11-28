@@ -66,6 +66,50 @@ role's work yourself.
 
 The `herdr` skill is authoritative for CLI mechanics. This skill is the policy.
 
+## Boot
+
+Run this when the user asks to set up or enable the orchestration, or when
+`herdr agent list` is missing a role. It is idempotent: create only what is
+absent.
+
+```bash
+test "${HERDR_ENV:-}" = 1 || { echo "not inside Herdr"; exit 1; }
+mkdir -p ~/.config/opencode/agents
+ln -sfn <repo>/agents/*.md ~/.config/opencode/agents/
+opencode reload                      # only if you added a link
+```
+
+Create a session per missing role, then a pane. The session stores the agent
+and the model, so the attached TUI keeps them:
+
+```bash
+SID=$(opencode run --agent <role> --model <model> --title <role> \
+  --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
+PANE=$(herdr pane split --current --direction down --cwd "$PWD" --no-focus \
+  | jq -r '.result.pane.pane_id')
+PANE=$(herdr pane move "$PANE" --new-tab --label <role> --no-focus \
+  | jq -r '.result.move_result.pane.pane_id')
+herdr agent start <role> --kind opencode --pane "$PANE" --timeout 60000 -- --session "$SID"
+```
+
+| role | model | layout |
+|---|---|---|
+| planner | opencode-go/glm-5.3 | own tab (`--new-tab`) |
+| reviewer | opencode-go/glm-5.3 | own tab (`--new-tab`) |
+| worker | opencode-go/hy4-flash-free | beside the orchestrator (`--direction right`, no `pane move`) |
+| angel | opencode-go/hy4-flash-free | the orchestrator's own primary session |
+
+Verify, then restore focus:
+
+```bash
+herdr agent list
+opencode api session.get --param sessionID=$SID | jq -c '.data | {agent, model}'
+herdr agent focus orchestrator
+```
+
+Report what you created and what already existed. If a role is still missing,
+name it; do not do that role's work.
+
 ## Dispatch (async by default)
 
 Dispatch without `--wait`; control returns to the user immediately:
@@ -152,37 +196,24 @@ Send the reviewer the diff or the evidence, not the summary. Ask for
 correctness, security and architecture, with corrections on concrete findings
 only. A review that says "looks good" without reading the diff is not a review.
 
-## Role profiles and session notes
+## Role profiles
 
 Role profiles are the single source of truth in this repo:
 
 - `agents/planner.md`
 - `agents/reviewer.md`
+- `agents/worker.md`
 - `agents/angel.md` (optional orchestrator persona; not a worker role)
 
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Planner and reviewer pin
 `opencode-go/glm-5.3` and deny edits; the reviewer is effectively read-only.
-`angel` carries the orchestrator's soul and role, with its model left as a
-launch choice.
+`worker` executes; `angel` carries the orchestrator's soul and role. The
+worker and angel models are launch settings.
 
 ```bash
-ln -sfn <repo>/agents/planner.md  ~/.config/opencode/agents/planner.md
-ln -sfn <repo>/agents/reviewer.md ~/.config/opencode/agents/reviewer.md
-ln -sfn <repo>/agents/angel.md    ~/.config/opencode/agents/angel.md
+ln -sfn <repo>/agents/*.md ~/.config/opencode/agents/
 ```
-
-Create a role session by naming the agent, then attach a pane:
-
-```bash
-SID=$(opencode run --agent planner --model opencode-go/glm-5.3 --title planner \
-  --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
-herdr agent start planner --kind opencode --pane <pane> -- --session "$SID"
-```
-
-The session stores both the agent and the model, so the attached TUI keeps them.
-Verify with `opencode api session.get --param sessionID=<id>`: `.data.agent`
-must be the role and `.data.model` must be `glm-5.3` on `opencode-go`.
 
 A TUI `/models <provider/model>` typed as a prompt only changes the window
 title; it does not change the session model. Do not change a role's model
