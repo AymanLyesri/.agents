@@ -1,6 +1,6 @@
 ---
 name: herdr-orchestration
-description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Routes planning and review to the planner/reviewer agents and execution to the worker agent, keeping the orchestrator on decomposition, briefing, relaying and verification. Covers herdr agent prompt/wait/read, session-pinned role models, brief structure and evidence-based completion.
+description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Spin up a task family (planner-<slug>, worker-<slug>, reviewer-<slug>) per task instead of using fixed roles, reuse an existing family when the same task returns, and route planning, execution and review to it. Covers naming, the task registry, reuse policy, async dispatch, the Herdr event-driven wake, brief structure and evidence-based completion.
 ---
 
 # Herdr Orchestration
@@ -14,27 +14,113 @@ If a task is complicated, the thinking is the planner's and the judgement is the
 reviewer's. If it is work, it is the worker's. Your tokens are for routing, not
 for doing.
 
-## Routing (the rule)
+You never wait. Dispatch is asynchronous, and a child settling reaches you as an
+event, not as a timer you set. A turn that dispatches ends there.
+
+## Task families (the unit of work)
+
+There are no permanent `planner`/`worker`/`reviewer`. There is one family per
+task, named after the task:
+
+```
+planner-<slug>   worker-<slug>   reviewer-<slug>
+```
+
+A request to overhaul the walk 3D chart becomes `planner-3dchart`,
+`worker-3dchart`, `reviewer-3dchart`. A request about order execution becomes
+`planner-orders`, `worker-orders`, `reviewer-orders`. Each family's context is
+only about its own task, which is the point: a worker that never read the
+unrelated task does not reason from it.
+
+**One family per task.** An agent may not serve two tasks, and two families may
+not share an agent. If a second task arrives mid-flight, that is a second family,
+never a queue on the busy worker.
+
+### The slug
+
+The slug is the task's identity. Derive it once and never re-derive it loosely:
+
+- lowercase, ASCII letters and digits only, no separators, no spaces;
+- one or two words from the user's own description of the work, 4-16 chars:
+  `3dchart`, `orders`, `exporter`, `auth`, `backtestwalk`;
+- stable: if the user says "the 3d chart thing again", the slug is `3dchart`,
+  not `chart`, `3d`, or `walkchart`. Look in the registry first, do not invent.
+
+When a task's scope materially changes (different subsystem, different intent),
+that is a new family with a new slug, not a rename of the old one.
+
+### The registry
+
+`~/.local/state/angel/tasks.json` is the memory that makes reuse work. One
+record per slug:
+
+```json
+{
+  "3dchart": {
+    "task": "walk backtest 3D chart overhaul + shared components",
+    "created": "2026-11-28T17:05:00Z",
+    "stage": "review",
+    "outcome": null,
+    "agents": {"planner": "planner-3dchart", "worker": "worker-3dchart", "reviewer": "reviewer-3dchart"},
+    "panes": {"planner": "w3:p2", "worker": "w3:p4", "reviewer": "w3:p3"},
+    "artifacts": ["/tmp/opencode/plan-3d.md"]
+  }
+}
+```
+
+Update `stage` on every transition (`planning` → `working` → `review` →
+`shipped` | `abandoned`), and `outcome` when the task closes. Write the record
+before dispatching anything, so a crash mid-task still leaves the thread
+findable.
+
+### Reuse policy
+
+Reuse the family when the same slug comes back **and** the thread is live or
+successful:
+
+- `stage` is `planning` / `working` / `review` - the thread is open; continue it.
+- `outcome` is `shipped` - the work landed; the family still holds the design
+  context, so reuse it for a follow-up on the same subsystem.
+- `outcome` is `abandoned` or the last attempt failed, was reverted, or the plan
+  was thrown away - **spawn fresh**: `planner-<slug>-2`, `worker-<slug>-2`,
+  `reviewer-<slug>-2`. An agent that watched its own approach fail argues from
+  it, and you pay for its wrong turns twice.
+
+Reusing means: check the named agents still exist (`herdr agent list`), read the
+registry for what the thread already knows, then brief only the delta. Say in
+the brief what is already settled, so the agent does not relitigate it.
+
+Retire a family when the user is done with the thread, when its panes are gone,
+or when it has sat untouched across several unrelated tasks. Retiring means
+closing its panes and marking the record `outcome: "shipped"`; the record stays,
+the panes do not.
+
+## Routing
 
 For every task the user gives you:
 
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
-2. **Complicated -> planner first.** Any design choice, ambiguous requirement,
-   architecture call, or multi-step plan goes to `planner` before work starts.
-3. **Execution -> worker.** Implementation, debugging, research, tests, file
-   changes go to `worker`. Parallelise independent slices.
-4. **Complicated -> reviewer after.** Once the work exists, send the diff or
-   artifact to `reviewer` before you call it done.
-5. **You verify the evidence and report to the user.**
+2. **Resolve the family.** Slug it, look it up in the registry, decide reuse or
+   spawn, create whatever is missing.
+3. **Complicated -> planner first.** Any design choice, ambiguous requirement,
+   architecture call, or multi-step plan goes to `planner-<slug>` before work
+   starts.
+4. **Execution -> worker.** Implementation, debugging, research, tests, file
+   changes go to `worker-<slug>`. Parallelise independent slices as
+   `worker-<slug>-2`, `worker-<slug>-3`.
+5. **Complicated -> reviewer after.** Once the work exists, send the diff to
+   `reviewer-<slug>` before you call it done.
+6. **You verify the evidence and report to the user.**
 
 | Task | Route |
 |---|---|
-| One-line answer, lookup, status | inline |
-| Design, plan, trade-off, "how should we" | planner, then worker |
-| Build, fix, refactor, test, research | worker |
+| One-line answer, lookup, status | inline, no family |
+| Need the facts for a brief (where is X, what does it do, which command) | `scout-<slug>` |
+| Design, plan, trade-off, "how should we" | `planner-<slug>`, then worker |
+| Build, fix, refactor, test, research | `worker-<slug>` |
 | Bug a command can check | worker (not planner) |
-| Substantive change, before merge | reviewer |
+| Substantive change, before merge | `reviewer-<slug>` |
 | Trivial edit | inline |
 
 A task can need all three: planner decides, worker builds, reviewer checks. That
@@ -46,7 +132,66 @@ dependency, or needs a design decision. "It is one small vertical slice" is a
 classification, not a reason to keep it inline. A one-line lookup or a status
 check is trivial; almost everything else routes.
 
-## Discover the live team
+The `herdr` skill is authoritative for CLI mechanics. This skill is the policy.
+
+## Cost discipline (measured)
+
+Every tool call re-sends the role's whole context, so **steps are the bill**, and a
+role made to discover facts is paying twice. Measured on this machine in one
+session's work:
+
+| role / session | input tokens | of which cached |
+|---|---|---|
+| planner, three plans carried in one session | 403,856 | 2.52M |
+| planner given a scout dossier | 49,372 | 574k |
+| reviewer, allowed to read dependency source | 281,420 | 2.41M |
+| reviewer given the diff and five questions | 168,996 | 1.36M |
+
+Same job class, ~8x apart. Four rules follow:
+
+1. **Facts from scout, judgement from planner.** A brief that names `file:line`
+   turns a planning turn into a few steps. A brief that says "look around" turns
+   it into twenty. If you cannot supply a dossier, send the scout first - it is
+   cheaper than the planner's exploration.
+2. **The reviewer gets the diff, not the tree.** Paste the change and the exact
+   questions; forbid dependency source, other families' plans, and "understand
+   the codebase" greps. If it needs a snippet you did not send, it asks.
+3. **Reset between slices.** A role that has carried two or more slices is
+   re-sending them on every turn: `bash scripts/fresh.sh <role> <slug>`
+   gives it a new session in the same pane, and the brief carries a "settled so
+   far" paragraph instead of the whole history.
+4. **Do not spend a role on a decision you can defend.** One defensible answer,
+   three lines of config, or a confirmation of five greps is a brief, not a
+   plan; a one-class diff is a worker pass, not a review. Reserve the expensive
+   models for open design and behaviour-changing review.
+
+Tier the model per role file (`model:`), not per task: if a family only ever
+needs review of mechanical diffs, that family's reviewer can run cheaper than the
+one judging a data path.
+
+Four helpers live beside this file in `scripts/`. They exist for conditions that
+are mechanical - a fact a command can see - never for judgement:
+
+```bash
+scripts/spawn.sh <role> <slug>      # new family agent, own tab, retries a busy pane
+scripts/fresh.sh <role> <slug>      # new session in the same pane; refuses mid-slice
+scripts/brief.sh <role> <slug>      # brief file + report convention + meter on stdin
+scripts/reviewpack.sh <slug> <base> # the diff as one file: stat, untracked, hunks
+scripts/checkbrief.sh <brief> <role># METER, not a gate: refs, quoted spans, chores
+```
+
+`reviewpack.sh` is packaging, `fresh.sh`, `spawn.sh` and `brief.sh` act on binary
+facts, and `checkbrief.sh` only prints numbers - it never blocks a dispatch,
+because whether a brief is good enough is a judgement and a green light from a
+regex would be a lie. Read its numbers: high `path:line refs`, many quoted spans,
+few chores.
+
+Everything else stays in prose on purpose: "send the scout before the planner",
+"don't spend a role on a decision you can defend", "reset between slices". A
+script cannot see those, and a script that pretends to would drift away from the
+intent it was supposed to protect.
+
+## Spawn a family
 
 Verify you are inside Herdr before any control command:
 
@@ -54,105 +199,180 @@ Verify you are inside Herdr before any control command:
 test "${HERDR_ENV:-}" = 1
 ```
 
-Discover roles by name; never hardcode pane or tab IDs:
+Create only the roles that do not exist yet. A session stores the agent and the
+model, so the attached TUI keeps them:
 
 ```bash
-herdr agent list
-```
-
-The default team is `orchestrator` (you), `planner`, `worker`, `reviewer`. If a
-role is missing, say so and ask the user to start it; do not silently do that
-role's work yourself.
-
-The `herdr` skill is authoritative for CLI mechanics. This skill is the policy.
-
-## Boot
-
-Run this when the user asks to set up or enable the orchestration, or when
-`herdr agent list` is missing a role. It is idempotent: create only what is
-absent.
-
-```bash
-test "${HERDR_ENV:-}" = 1 || { echo "not inside Herdr"; exit 1; }
-mkdir -p ~/.config/opencode/agents
-ln -sfn <repo>/agents/*.md ~/.config/opencode/agents/
-opencode reload                      # only if you added a link
-```
-
-Create a session per missing role, then a pane. The session stores the agent
-and the model, so the attached TUI keeps them:
-
-```bash
-MODEL=$(sed -n 's/^model: //p' <repo>/agents/<role>.md)
-SID=$(opencode run --agent <role> --model "$MODEL" --title <role> \
+ROLE=worker            # planner | worker | reviewer
+SLUG=3dchart
+NAME="$ROLE-$SLUG"
+MODEL=$(sed -n 's/^model: //p' <repo>/agents/$ROLE.md)
+SID=$(opencode run --agent "$ROLE" --model "$MODEL" --title "$NAME" \
   --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
 PANE=$(herdr pane split --current --direction down --cwd "$PWD" --no-focus \
   | jq -r '.result.pane.pane_id')
-PANE=$(herdr pane move "$PANE" --new-tab --label <role> --no-focus \
+PANE=$(herdr pane move "$PANE" --new-tab --label "$NAME" --no-focus \
   | jq -r '.result.move_result.pane.pane_id')
-herdr agent start <role> --kind opencode --pane "$PANE" --timeout 60000 -- --session "$SID"
+herdr agent start "$NAME" --kind opencode --pane "$PANE" --timeout 60000 -- --session "$SID"
 ```
 
-The model comes from the role's agent file (`model:` line), so there is one
-value to edit.
+`herdr agent start` sets the name; the session title is only decoration.
+**Every role gets its own tab**, worker included: the orchestrator's tab holds the
+orchestrator and nothing else, so parallel families never steal each other's space
+or scrollback. Use the returned `move_result.pane.pane_id` after the move, never
+the pre-move id.
 
-| role | layout |
-|---|---|
-| planner | own tab (`--new-tab`) |
-| reviewer | own tab (`--new-tab`) |
-| worker | beside the orchestrator (`--direction right`, no `pane move`) |
-| angel | the orchestrator's own primary session |
-
-Verify, then restore focus:
+Migrating an existing generic trio into the first family is a rename, not a
+respawn - it keeps their context:
 
 ```bash
-herdr agent list
-opencode api session.get --param sessionID=$SID | jq -c '.data | {agent, model}'
-herdr agent focus orchestrator
+herdr agent rename planner planner-3dchart
+herdr agent rename worker  worker-3dchart
+herdr agent rename reviewer reviewer-3dchart
 ```
 
-Report what you created and what already existed. If a role is still missing,
-name it; do not do that role's work.
+Verify and record, then arm the wake:
+
+```bash
+herdr agent list | jq -c '.result.agents[] | {name, pane_id, agent_status}'
+opencode api session.get --param sessionID=$SID | jq -c '.data | {agent, model}'
+bash scripts/restart-watch.sh   # restarted from your shell, so it knows your pane
+head -3 /tmp/opencode/herdr-watch.log   # expect the pane list, then subscription_started
+herdr tab focus "$HERDR_TAB_ID"         # back to your tab; `agent focus` needs a named agent
+```
+
+The watcher only sees panes it subscribed to, so **re-arm it after every spawn**,
+and re-rename the record in the registry. A family whose panes never made it
+into the subscription looks idle forever and the user ends up nudging you.
 
 ## Dispatch (async by default)
 
 Dispatch without `--wait`; control returns to the user immediately:
 
 ```bash
-herdr agent prompt planner "<brief>"
-herdr agent get planner            # non-blocking status right now
+herdr agent prompt planner-3dchart "Read /tmp/opencode/briefs/planner-3dchart.md and execute it."
+herdr agent get planner-3dchart    # non-blocking status right now
 ```
+
+**Send a path, never the brief itself.** Whatever you paste into a prompt is
+your own context from then on, re-sent on every later turn of the session (see
+Cost discipline). `scripts/brief.sh <role> <slug>` writes the file, appends the
+report convention and prints the line above, so the composition step and the
+meter are one turn instead of three.
 
 Never block the session with `--wait` or `herdr agent wait` in the normal path.
-The user keeps talking to you while work runs. Use a blocking wait only when the
-user explicitly says to wait for that agent.
+Use a blocking wait only when the user explicitly says to wait for that agent.
 
-Read the result when you need it or the user asks:
+**Never wait for a child in any other shape either.** No `sleep`, no
+`sleep && herdr agent get` loop, no re-checking status in the same turn, no
+"just one more look" before answering, no polling a file a child was asked to
+write. A turn that dispatches ends with the dispatch acknowledged and the user
+told what is running; the settled result is read on a later turn, when the user
+speaks or when the watcher prompts you.
+
+`sleep` in an orchestrator turn is a wait loop with extra steps and is equally
+forbidden. If a child has been silent past roughly twice its expected time, say
+so to the user and let them decide; do not start spinning on it.
+
+### Do not rely on a pipe that does not exist - arm a watcher
+
+Nothing pushes a child's completion into your session unless you subscribe to it.
+Waiting for a wake that was never wired is the same stall as `sleep`, just less
+honest.
+
+- **Herdr event subscription (native, preferred).** Herdr's socket API pushes
+  `pane.agent_status_changed` over `events.subscribe`; one long-lived subscriber
+  turns a child settling into a prompt in your pane carrying the first 20 lines
+  of the child's report, with no polling and no model in the loop. Reference
+  implementation: `scripts/herdr-watch.mjs`, restarted by
+  `scripts/restart-watch.sh`, log `/tmp/opencode/herdr-watch.log` (each wake logs
+  its byte size - check that number before blaming the child). **One watcher per
+  orchestrator pane**, scoped to that pane's workspace: `HERDR_PANE_ID` and
+  `HERDR_WORKSPACE_ID` come from your shell, so restart it from your own shell,
+  never a detached one. Two sessions each arm their own; they never wake each
+  other, and a session that arms none hears nothing at all - that is the bug that
+  reads as "the other agent never got the event". Measured constraints: every
+  subscription entry needs a `pane_id` (a filterless entry is rejected with
+  `invalid_request`); only panes in your workspace with a real agent name are
+  watched, because an unnamed pane's "name" is just its window title and waking
+  on one costs a full turn of noise (`herdr agent start` is what names a pane, so
+  spawn children, do not hand-start them); and the pane set must be refreshed
+  when panes are created or closed — a 10 s tick, plus `spawn.sh`.
+- **Settles are batched.** With another child still `working`, a settle is held
+  `COALESCE_MS` (3 s) and shipped together with anything that lands behind it, so
+  N children settling at once cost one turn, not N. A `blocked` never waits, and
+  a child that starts `working` again drops its held settle. Single-chain work
+  sees no difference: nobody else is working, so it sends immediately. `node
+  scripts/herdr-watch.mjs --selftest` proves all four rules without a model turn.
+- **Conversation only.** If the user is willing to nudge you, say so plainly
+  once, and never pretend the turn ended in a wait that will resume on its own.
+
+A scheduling automation that polls `herdr agent list` every minute is the
+fallback, not the default: it costs a process per tick and adds up to a minute of
+latency for a notification the socket gives you immediately.
+
+Read the result when you need it or the user asks. The child writes its report
+to `/tmp/opencode/out/<agent-name>.md`; read its first 20 lines, not the pane:
 
 ```bash
-herdr agent read planner --source recent-unwrapped --lines 200
+head -20 /tmp/opencode/out/worker-3dchart.md    # the summary the wake quoted
+herdr agent read worker-3dchart --source recent-unwrapped --lines 40  # only if that is not enough
 ```
+
+The wake message already carries that summary (`herdr-watch.mjs` prints the
+first 20 lines of the report, capped at 1.6 KiB). Reading the file again to
+re-confirm is a wasted turn, and `--lines 200` pulls the whole pane into your
+context where it stays.
 
 `agent prompt` returning is a submission acknowledgement, not proof the work is
 correct or even finished. It settles on `idle`, `done` or `blocked`:
 
-- `working` - report that it is running; check again on the next turn.
+- `working` - report that it is running; read on the next turn.
 - `blocked` - inspect it and ask the user before answering; never guess an
   approval.
-- `idle` / `done` - read the output. If it looks incomplete, read again or ask
-  the agent to write its result to a file and read the file.
+- `idle` / `done` - the wake already quoted the report's summary; act on it. If it
+  looks incomplete, ask the agent to extend the report file rather than pulling
+  the pane into your context.
 
 A timeout or a stalled prompt does not prove it was never delivered: inspect
 before resubmitting.
 
 The chain is turn-based: dispatch the planner, return, and when it settles
 dispatch the worker from the plan; likewise hand the diff to the reviewer after
-the work. Do not sit in a wait loop between steps.
+the work. "Settles" means the watcher told you, or the user asked - never a timer
+you set yourself.
 
-Keep the user's focus in your pane: `herdr agent focus orchestrator` after any
-operation that moved it.
+Keep the user's focus in your pane: `herdr tab focus "$HERDR_TAB_ID"` after any
+operation that moved it (`herdr agent focus <name>` only works for named agents).
+
+## Scout
+
+`scout-<slug>` is the cheap read-only role: it answers one factual question in a
+fixed shape (answer, `path:line` facts with verbatim quotes, the commands that
+exist, and the unknowns it could not settle). It runs on a fast model and costs
+a fraction of a planner turn, so use it whenever a brief needs a dossier you do
+not already hold:
+
+```bash
+herdr agent prompt scout-3dchart "Where does the board get its widget specs and \
+what clamps minW? Quote the types and the clamp functions verbatim."
+```
+
+Route to it: "where is X", "what does this function do", "which command runs the
+tests", "quote the type/route/field names". Do not route to it: decisions,
+trade-offs, or anything that needs a recommendation - that is the planner, and a
+scout that starts advising has overstepped. Trivial lookups you can answer in one
+grep stay inline; a scout is for a dossier, not a search.
+
+Treat its output as evidence with a coverage note: it lists the paths it read, so
+you can see what it did not look at. Where it says `recalled`, go measure.
 
 ## Briefs
+
+A brief is a file, not a message. Compose it in `/tmp/opencode/briefs/<agent-name>.md`
+and dispatch the path; the body then costs you 60 bytes per turn instead of its
+own size. `scripts/brief.sh` allocates the file and appends the report section
+below, so the convention never has to be remembered at dispatch time.
 
 A brief is not a vibe. Give the agent three parts:
 
@@ -171,12 +391,22 @@ artifact wins and the wrong fact is yours.
 If a plan disagrees with the code, correct it and name each correction. If the
 decisions no longer fit one page, split the slice.
 
+A reused agent already holds the thread: brief the delta and name what is
+settled. Do not replay the plan to an agent that wrote it - that is how a
+follow-up turns into a re-litigation.
+
 ## Ownership and depth
 
 State ownership; never overlap. Two agents writing one file is a design error.
 Use parallel dispatch only for independent slices; otherwise it buys latency and
 merge cost. The orchestrator lands the work: a child returns a branch, diff or
 evidence, never an unverified merge.
+
+**A busy worker does not queue the work.** When a new task arrives and
+`worker-<slug>` is still working, that is a *different family*: spawn its own
+agents. Within one family, split independent slices as `worker-<slug>-2`,
+`worker-<slug>-3`; no two workers write the same file, and never duplicate the
+slice already running.
 
 ## Completion is an artefact, not a claim
 
@@ -196,9 +426,16 @@ mid-commit, land the tail yourself.
 
 ## Review
 
-Send the reviewer the diff or the evidence, not the summary. Ask for
-correctness, security and architecture, with corrections on concrete findings
-only. A review that says "looks good" without reading the diff is not a review.
+Send `reviewer-<slug>` the pack's path, not the diff's text. `reviewpack.sh`
+writes the change to `scripts/review-<slug>.md`; dispatch
+`"Read scripts/review-<slug>.md ..."` so the diff stays in the reviewer's
+session and never in yours. Ask for correctness, security and architecture, with
+corrections on concrete findings only. A review that says "looks good" without
+reading the diff is not a review.
+
+When a review lands, record it: `stage: "review"` until the findings are
+addressed, then `stage: "shipped"` with the outcome. The registry is what makes
+the next "do that again" cheap.
 
 ## Role profiles
 
@@ -207,13 +444,15 @@ Role profiles are the single source of truth in this repo:
 - `agents/planner.md`
 - `agents/reviewer.md`
 - `agents/worker.md`
+- `agents/scout.md`
 - `agents/angel.md` (optional orchestrator persona; not a worker role)
 
 They are symlinked into OpenCode's agent directory, so editing the repo file
-changes the agent OpenCode loads. Planner and reviewer pin
-`opencode-go/glm-5.3` and deny edits; the reviewer is effectively read-only.
-`worker` executes; `angel` carries the orchestrator's soul and role. The
-worker and angel models are launch settings.
+changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
+a family *works on*. Any number of families share the same three profiles.
+Planner and reviewer pin `opencode-go/glm-5.3` and deny edits; the reviewer is
+effectively read-only. `worker` executes; `angel` carries the orchestrator's
+soul and role.
 
 ```bash
 ln -sfn <repo>/agents/*.md ~/.config/opencode/agents/
@@ -225,20 +464,29 @@ casually mid-task; model identity is part of the contract you rely on.
 
 ## Exceptions
 
-- Trivial asks stay inline; do not spin up a fleet for a one-liner.
+- Trivial asks stay inline; do not spin up a family for a one-liner.
 - Bugs a command can check stay on the worker; a second no-oracle attempt is
   planning (heavy thinking), so escalate it to the planner.
 - No private context delegated. Send only what the task needs.
-- Do not duplicate a child's work while it runs; wait or ask.
+- Do not duplicate a child's work while it runs; move to another slice or ask.
 
 ## Red flags
 
 | Thought | Reality |
 |---|---|
 | "This is small, I'll just do it" | Check the table. Trivial is a decision, not a reflex. |
-| "I'll plan while the worker starts" | Planning before work is the point; brief the worker from the plan. |
+| "I'll reuse the generic worker, it has context" | Context about the wrong task is noise. Resolve the family by slug. |
+| "I'll call it chart-ish, close enough" | A loose slug is a second family and a second context bill. Use the registry. |
+| "The old attempt is close enough to continue" | Abandoned or failed means fresh: `-2`. Re-litigating a dead plan is paid twice. |
+| "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
+| "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "The worker said it's done" | Done is an acceptance command output, not a sentence. |
 | "The tests passed in my head" | Run them in the tree that ships. |
 | "Review is overkill here" | Complicated means review. Read the diff yourself too. |
 | "I'll answer the blocked prompt for them" | A blocked agent is a user decision. Inspect and ask. |
 | "I can save a hop by merging myself" | The parent lands, but only after evidence. |
+| "Let me just check if it's done yet" | That is a wait loop. End the turn; read on the next one. |
+| "A short sleep then one `agent get`" | Forbidden, same as `--wait`. Dispatch and return. |
+| "Nothing else to do, so I'll idle on it" | Tell the user it's running and stop. Silence is the correct behaviour. |
+| "It'll wake me when it's done" | Only if a subscriber is armed. Check `herdr-watch.log` before assuming. |
+| "The user will nudge me" | Say that out loud once; never leave a stalled turn looking like progress. |
