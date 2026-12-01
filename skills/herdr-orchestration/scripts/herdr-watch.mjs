@@ -23,7 +23,7 @@ import { execFile } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 
 const run = promisify(execFile);
 const LOG = "/tmp/opencode/herdr-watch.log";
@@ -33,6 +33,11 @@ const SOCKET =
 const COALESCE_MS = Number(process.env.HERDR_WATCH_COALESCE_MS ?? 3000);
 const BATCH_CAP = 1800;
 const MAX_PENDING = 6;
+// A foreman ends his turn to let his own children run, so his `idle` is usually a
+// turn boundary, not a result: the deliverable is his report file. Hold those
+// settles and wake once if he sits idle without a report for this long.
+let stallMs = Number(process.env.HERDR_WATCH_STALL_MS ?? 900_000);
+const isForeman = (name) => name.startsWith("foreman-");
 
 function arg(flag) {
   const index = process.argv.indexOf(flag);
@@ -131,7 +136,9 @@ async function composeWake(name, status) {
   const ask =
     status === "blocked"
       ? "A block is a user decision: inspect and ask, never guess an approval."
-      : "Act on this; open the full report only if the summary is not enough.";
+      : status.startsWith("stalled")
+        ? "Suspected stall: nudge it, re-brief it, or take the task back. Do not assume the work is done."
+        : "Act on this; open the full report only if the summary is not enough.";
   return `[herdr event] ${name} is ${status} - ${note}\n\n=== ${name}\n${body}\n\n${ask}`;
 }
 
@@ -214,10 +221,46 @@ function enqueue(name, status) {
   log(`buffered ${name}:${status} (${pending.size} pending)`);
 }
 
-function shouldSpeak(prev, next) {
+const HOLD = "hold"; // a settle that is real but not yet news (see shouldSpeak)
+
+function shouldSpeak(prev, next, name) {
   if (prev === next) return false;
   if (next === "blocked") return true; // a block is always news
-  return ["idle", "done"].includes(next) && prev === "working";
+  if (!(["idle", "done"].includes(next) && prev === "working")) return false;
+  // A foreman works in steps: he dispatches a child, ends his turn, and his own
+  // watcher wakes him. Until his report exists his `idle` is a turn boundary, so
+  // the orchestrator is told once - when the task is finished, or when it stalls.
+  if (next === "idle" && isForeman(name) && !reportHead(name)) return HOLD;
+  return true;
+}
+
+/** One pending stall wake per held foreman; re-armed only by a fresh hold. */
+const stallTimers = new Map();
+
+function clearStall(name) {
+  const timer = stallTimers.get(name);
+  if (timer) {
+    clearTimeout(timer);
+    stallTimers.delete(name);
+  }
+}
+
+function armStall(name) {
+  if (stallTimers.has(name)) return;
+  const timer = setTimeout(() => {
+    stallTimers.delete(name);
+    const pane = [...panes.values()].find((entry) => entry.name === name);
+    if (!pane || pane.status !== "idle") return;
+    if (reportHead(name)) return;
+    if (othersWorking()) return; // still progressing; a real settle is coming
+    const minutes = Math.max(1, Math.round(stallMs / 60_000));
+    log(`${name}: idle ${minutes}m with no report (stall wake)`);
+    enqueue(name, `stalled (idle ${minutes}m, no report)`).catch((error) =>
+      log(`stall wake error: ${error.message}`),
+    );
+  }, stallMs);
+  timer.unref?.();
+  stallTimers.set(name, timer);
 }
 
 async function ingest(paneId, status) {
@@ -225,7 +268,9 @@ async function ingest(paneId, status) {
   if (paneId === selfPane) return;
   let known = panes.get(paneId);
   if (!known) {
-    await refreshMap().catch(() => {});
+    // In a selftest the pane map is fake on purpose; refreshing it from the live
+    // workspace would drag real agents in and make the checks depend on them.
+    if (!SELFTEST) await refreshMap().catch(() => {});
     known = panes.get(paneId);
   }
   // Only a pane Herdr knows by agent name, in our own workspace, is our child.
@@ -238,12 +283,17 @@ async function ingest(paneId, status) {
 
   if (status === "working") {
     // A child that started again invalidates any settle we were holding.
+    clearStall(known.name);
     if (pending.delete(known.name)) log(`${known.name}: working again, dropped from the batch`);
     if (pending.size === 0) cancelTimer();
     return;
   }
-  if (shouldSpeak(previous, status)) await enqueue(known.name, status);
-  else log(`${known.name}: ${previous} -> ${status} (quiet)`);
+  const speak = shouldSpeak(previous, status, known.name);
+  if (speak === true) await enqueue(known.name, status);
+  else if (speak === HOLD) {
+    log(`${known.name}: ${previous} -> ${status} (held: foreman between steps, no report)`);
+    armStall(known.name);
+  } else log(`${known.name}: ${previous} -> ${status} (quiet)`);
 }
 
 /** Panes worth listening to: named children of this workspace, never ourselves. */
@@ -386,6 +436,39 @@ if (SELFTEST) {
   const quiet = sent.length;
   await ingest("w9:p99", "done");
   check("outside-family pane stays quiet", sent.length === quiet, `${sent.length - quiet} prompt(s)`);
+
+  // Reset the fake family to quiet: check 3 deliberately left a child mid-flight.
+  await ingest("w9:p5", "done");
+  await ingest("w9:p6", "idle");
+  await wait(COALESCE_MS + 400);
+
+  // 6. a foreman's between-steps idle is a settle, but not news: he ends his turn
+  //    to let a child run and his own watcher wakes him.
+  const held = sent.length;
+  seed("w9:p7", "foreman-solo", "working");
+  await ingest("w9:p7", "idle");
+  check("foreman idle without a report stays quiet", sent.length === held, `${sent.length - held} prompt(s)`);
+
+  // 7. ...but his finished report is exactly the wake the orchestrator wants.
+  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nfinished\n");
+  await ingest("w9:p7", "working");
+  await ingest("w9:p7", "idle");
+  check("foreman with a report wakes", sent.length === held + 1, `${sent.length - held} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
+
+  // 8. a held foreman who never reports wakes once, as a suspected stall.
+  stallMs = 250;
+  seed("w9:p8", "foreman-stall", "working");
+  await ingest("w9:p8", "idle");
+  const beforeStall = sent.length;
+  await wait(700);
+  check(
+    "foreman idle with no report wakes once as a stall",
+    sent.length === beforeStall + 1 && (sent.at(-1) ?? "").includes("stalled"),
+    `${sent.length - beforeStall} prompt(s): ${(sent.at(-1) ?? "").split("\n")[0]}`,
+  );
+  await wait(400);
+  check("the stall wake is not repeated", sent.length === beforeStall + 1, `${sent.length - beforeStall} prompt(s)`);
 
   console.log(failures === 0 ? "all checks passed" : `${failures} check(s) failed`);
   process.exit(failures === 0 ? 0 : 1);
