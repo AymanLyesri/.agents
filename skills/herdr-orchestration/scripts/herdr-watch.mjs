@@ -246,17 +246,38 @@ function clearStall(name) {
   }
 }
 
-function armStall(name) {
+/** Herdr's per-agent monotonic counter: evidence that the pane did something. */
+async function stateSeq(name) {
+  try {
+    const { stdout } = await run("herdr", ["agent", "get", name], { maxBuffer: 1 << 20 });
+    const seq = JSON.parse(stdout)?.result?.agent?.state_change_seq;
+    return typeof seq === "number" ? seq : null;
+  } catch {
+    return null;
+  }
+}
+
+async function armStall(name, rearms = 0) {
   if (stallTimers.has(name)) return;
-  const timer = setTimeout(() => {
+  const armedAt = await stateSeq(name);
+  const timer = setTimeout(async () => {
     stallTimers.delete(name);
+    // A working-transition we never saw would page on a task that is fine. If
+    // Herdr's counter moved since the hold, he was alive: give him another
+    // window. Three times, then say "stalled" and mean it.
+    const now = await stateSeq(name);
+    if (rearms < 3 && armedAt !== null && now !== null && now !== armedAt) {
+      log(`${name}: activity since the hold (seq ${armedAt} -> ${now}), re-arming`);
+      return void armStall(name, rearms + 1);
+    }
     const pane = [...panes.values()].find((entry) => entry.name === name);
     if (!pane || !["idle", "done"].includes(pane.status)) return;
     if (reportHead(name)) return;
     if (othersWorking()) return; // still progressing; a real settle is coming
     const minutes = Math.max(1, Math.round(stallMs / 60_000));
-    log(`${name}: idle ${minutes}m with no report (stall wake)`);
-    enqueue(name, `stalled (idle ${minutes}m, no report)`).catch((error) =>
+    const quiet = rearms > 0 ? " after activity that changed nothing" : "";
+    log(`${name}: settled ${minutes}m with no report${quiet} (stall wake)`);
+    enqueue(name, `stalled (${minutes}m settled, no report)${quiet}`).catch((error) =>
       log(`stall wake error: ${error.message}`),
     );
   }, stallMs);
@@ -293,7 +314,7 @@ async function ingest(paneId, status) {
   if (speak === true) await enqueue(known.name, status);
   else if (speak === HOLD) {
     log(`${known.name}: ${previous} -> ${status} (held: foreman between steps, no report)`);
-    armStall(known.name);
+    await armStall(known.name);
   } else log(`${known.name}: ${previous} -> ${status} (quiet)`);
 }
 
