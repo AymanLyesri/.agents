@@ -23,7 +23,7 @@ import { execFile } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 
 const run = promisify(execFile);
 const LOG = "/tmp/opencode/herdr-watch.log";
@@ -102,6 +102,7 @@ function reportHead(name) {
     return {
       path,
       bytes: text.length,
+      mtimeMs: statSync(path).mtimeMs,
       head: text.split("\n").slice(0, 20).join("\n").slice(0, 1600),
     };
   } catch (error) {
@@ -223,6 +224,23 @@ function enqueue(name, status) {
 
 const HOLD = "hold"; // a settle that is real but not yet news (see shouldSpeak)
 
+/** The report file this pane already had when it last started working. */
+const reportAtWorkStart = new Map();
+
+/**
+ * A report unchanged since the pane last started working is the answer to the
+ * previous task, not this one. Without this, a finished foreman's report file
+ * makes every later settle look like a delivered result. Identity, not time:
+ * comparing timestamps against Date.now() loses to filesystem clock granularity.
+ */
+function freshReport(name) {
+  const report = reportHead(name);
+  if (!report) return null;
+  const before = reportAtWorkStart.get(name);
+  if (before !== undefined && before === report.mtimeMs) return null;
+  return report;
+}
+
 function shouldSpeak(prev, next, name) {
   if (prev === next) return false;
   if (next === "blocked") return true; // a block is always news
@@ -231,7 +249,7 @@ function shouldSpeak(prev, next, name) {
   // watcher wakes him. Until his report exists that settle - `idle` or `done` -
   // is a turn boundary, so the orchestrator is told once: when the task is
   // finished, or once as a stall.
-  if (isForeman(name) && !reportHead(name)) return HOLD;
+  if (isForeman(name) && !freshReport(name)) return HOLD;
   return true;
 }
 
@@ -305,6 +323,7 @@ async function ingest(paneId, status) {
 
   if (status === "working") {
     // A child that started again invalidates any settle we were holding.
+    if (isForeman(known.name)) reportAtWorkStart.set(known.name, reportHead(known.name)?.mtimeMs ?? null);
     clearStall(known.name);
     if (pending.delete(known.name)) log(`${known.name}: working again, dropped from the batch`);
     if (pending.size === 0) cancelTimer();
@@ -410,11 +429,28 @@ if (SELFTEST) {
   // Drives the real queue with fake panes and a recording delivery, so the
   // coalescing rules are checked without a socket or a model turn.
   selfPane = selfPane ?? "w9:p1";
+  // A leftover fixture report would make the next run's first check lie.
+  for (const name of ["foreman-solo", "foreman-stall", "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d"]) {
+    try {
+      unlinkSync(`${REPORT_DIR}/${name}.md`);
+    } catch {
+      // absent is the normal case
+    }
+  }
   panes.clear();
   const seed = (id, name, status) => panes.set(id, { name, status, named: true });
   const sent = [];
   deliver = async (msg) => sent.push(msg);
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // A flush composes its message with a subprocess call, so "sent" can still grow
+  // after the ingest that triggered it returned. Wait for it to stop growing.
+  const drain = async () => {
+    let last = -1;
+    while (last !== sent.length) {
+      last = sent.length;
+      await wait(400);
+    }
+  };
   let failures = 0;
   const check = (label, ok, detail) => {
     console.log(`${ok ? "PASS" : "FAIL"} ${label}${detail ? ` — ${detail}` : ""}`);
@@ -463,6 +499,7 @@ if (SELFTEST) {
   await ingest("w9:p5", "done");
   await ingest("w9:p6", "idle");
   await wait(COALESCE_MS + 400);
+  await drain();
 
   // 6. a foreman's between-steps idle is a settle, but not news: he ends his turn
   //    to let a child run and his own watcher wakes him.
@@ -471,11 +508,22 @@ if (SELFTEST) {
   await ingest("w9:p7", "idle");
   check("foreman idle without a report stays quiet", sent.length === held, `${sent.length - held} prompt(s)`);
 
-  // 7. ...but his finished report is exactly the wake the orchestrator wants.
-  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nfinished\n");
+  // 7. ...but a report written during this turn is exactly the wake we want.
   await ingest("w9:p7", "working");
+  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nfinished\n");
   await ingest("w9:p7", "idle");
   check("foreman with a report wakes", sent.length === held + 1, `${sent.length - held} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
+
+  // 7a. a report left over from the previous task is stale, not the answer.
+  const stale = sent.length;
+  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nold task\n");
+  const oldTime = new Date(Date.now() - 60_000);
+  const { utimesSync } = await import("node:fs");
+  utimesSync(`${REPORT_DIR}/foreman-solo.md`, oldTime, oldTime);
+  await ingest("w9:p7", "working"); // sees the old report and records it
+  await ingest("w9:p7", "done"); // file untouched -> the previous task's answer
+  check("a stale report does not count as this task's result", sent.length === stale, `${sent.length - stale} prompt(s)`);
   unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
 
   // 7b. `done` without a report is the same turn boundary, not a finish.
@@ -485,6 +533,7 @@ if (SELFTEST) {
   check("foreman done without a report stays quiet", sent.length === noReport, `${sent.length - noReport} prompt(s)`);
 
   // 8. a held foreman who never reports wakes once, as a suspected stall.
+  await drain(); // nothing left over from the checks above
   stallMs = 250;
   seed("w9:p8", "foreman-stall", "working");
   await ingest("w9:p8", "idle");
