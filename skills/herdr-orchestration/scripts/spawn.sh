@@ -4,7 +4,7 @@
 # Idempotent-ish: refuses if an agent with that name already exists.
 set -uo pipefail
 
-ROLE=${1:?role (planner|worker|reviewer|scout)}
+ROLE=${1:?role (foreman|planner|worker|reviewer|scout)}
 SLUG=${2:?slug}
 NAME="$ROLE-$SLUG"
 SKILL=/home/ayman/.agents/skills/herdr-orchestration

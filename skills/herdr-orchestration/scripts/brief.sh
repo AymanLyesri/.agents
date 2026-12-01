@@ -11,7 +11,7 @@
 # and runs checkbrief.sh's meter in the same call (no extra turn).
 set -uo pipefail
 
-ROLE=${1:?role (planner|worker|reviewer|scout)}
+ROLE=${1:?role (foreman|planner|worker|reviewer|scout)}
 SLUG=${2:?slug}
 NAME="$ROLE-$SLUG"
 SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

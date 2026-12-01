@@ -14,6 +14,12 @@ If a task is complicated, the thinking is the planner's and the judgement is the
 reviewer's. If it is work, it is the worker's. Your tokens are for routing, not
 for doing.
 
+A substantive task is not run hop by hop from your pane. It is handed to
+`foreman-<slug>`, who runs the chain inside his own pane and reports once
+(Foreman). You list tasks, hand them out, verify the evidence and answer the
+user. Your context holds the task list, not every planner dump and worker
+report.
+
 You never wait. Dispatch is asynchronous, and a child settling reaches you as an
 event, not as a timer you set. A turn that dispatches ends there.
 
@@ -61,8 +67,8 @@ record per slug:
     "created": "2026-11-28T17:05:00Z",
     "stage": "review",
     "outcome": null,
-    "agents": {"planner": "planner-3dchart", "worker": "worker-3dchart", "reviewer": "reviewer-3dchart"},
-    "panes": {"planner": "w3:p2", "worker": "w3:p4", "reviewer": "w3:p3"},
+    "agents": {"foreman": "foreman-3dchart", "planner": "planner-3dchart", "worker": "worker-3dchart", "reviewer": "reviewer-3dchart"},
+    "panes": {"foreman": "w3:p1", "planner": "w3:p2", "worker": "w3:p4", "reviewer": "w3:p3"},
     "artifacts": ["/tmp/opencode/plan-3d.md"]
   }
 }
@@ -82,7 +88,8 @@ successful:
 - `outcome` is `shipped` - the work landed; the family still holds the design
   context, so reuse it for a follow-up on the same subsystem.
 - `outcome` is `abandoned` or the last attempt failed, was reverted, or the plan
-  was thrown away - **spawn fresh**: `planner-<slug>-2`, `worker-<slug>-2`,
+  was thrown away - **spawn fresh**: `foreman-<slug>-2`,
+  `planner-<slug>-2`, `worker-<slug>-2`,
   `reviewer-<slug>-2`. An agent that watched its own approach fail argues from
   it, and you pay for its wrong turns twice.
 
@@ -95,6 +102,42 @@ or when it has sat untouched across several unrelated tasks. Retiring means
 closing its panes and marking the record `outcome: "shipped"`; the record stays,
 the panes do not.
 
+## Foreman (one per task)
+
+A substantive task is handed to `foreman-<slug>` and he runs it to a result.
+Angel keeps the task list; the foreman owns the family beneath him:
+
+```
+foreman-<slug>
+  planner-<slug>   worker-<slug>[-2..n]   reviewer-<slug>
+```
+
+What stays with Angel: the slug, the registry, the acceptance run, and the words
+to the user. What moves down: seam-finding, briefs, dispatch, reading settles,
+escalation. A foreman who asks Angel which slice to cut first has misread the job.
+
+**Two levels, never three.** A foreman spawns planner / worker / reviewer / scout
+and nothing above himself. Recursion is an unattributable bill and a pane nobody
+can read. Any number of foremen run side by side; that is the point.
+
+**Brief him like a task, not like a step.** Decisions, boundaries, the acceptance
+command and what green looks like. No dossier: gathering facts is his scout's job,
+and a dossier from the wrong pane is how he ends up trusting your grep instead of
+the file.
+
+**The evidence rule is his weak point.** A summary is a claim. His report carries
+the acceptance command's output verbatim, `git status --short` and `git diff
+--stat`, and Angel re-runs the acceptance command in the shipping tree before the
+task is called shipped. The foreman organizes; he is never the witness for his
+own work.
+
+**He arms his own watcher** from his own pane (`scripts/restart-watch.sh`,
+scoped by the pane list `spawn.sh` writes), so Angel's watcher hears the foreman
+settle and never the grandchildren underneath him.
+
+Small work does not get a foreman: one worker, or inline. He earns his context
+when tasks would otherwise pile three settlements each into Angel's pane.
+
 ## Routing
 
 For every task the user gives you:
@@ -102,7 +145,8 @@ For every task the user gives you:
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
 2. **Resolve the family.** Slug it, look it up in the registry, decide reuse or
-   spawn, create whatever is missing.
+   spawn, create whatever is missing — for a substantive task that includes
+   `foreman-<slug>`, and he creates his own crew.
 3. **Find the seams.** Name the parts that share no file, no service and no
    decision. That is the slice count, and it is settled before anything is
    dispatched: one slice, one worker. If the next part reads what the last one
@@ -123,6 +167,7 @@ For every task the user gives you:
 | Task | Route |
 |---|---|
 | One-line answer, lookup, status | inline, no family |
+| Substantive task: design, build, review | `foreman-<slug>` — he runs the chain and reports once; you verify the evidence |
 | Need the facts for a brief (where is X, what does it do, which command) | `scout-<slug>` |
 | Design, plan, trade-off, "how should we" | `planner-<slug>`, then worker |
 | Build, fix, refactor, test, research | `worker-<slug>` |
@@ -210,7 +255,7 @@ Create only the roles that do not exist yet. A session stores the agent and the
 model, so the attached TUI keeps them:
 
 ```bash
-ROLE=worker            # planner | worker | reviewer
+ROLE=worker            # foreman | planner | worker | reviewer | scout
 SLUG=3dchart
 NAME="$ROLE-$SLUG"
 MODEL=$(sed -n 's/^model: //p' <repo>/agents/$ROLE.md)
@@ -472,6 +517,7 @@ Role profiles are the single source of truth in this repo:
 - `agents/reviewer.md`
 - `agents/worker.md`
 - `agents/scout.md`
+- `agents/foreman.md`
 - `agents/angel.md` (optional orchestrator persona; not a worker role)
 
 They are symlinked into OpenCode's agent directory, so editing the repo file
