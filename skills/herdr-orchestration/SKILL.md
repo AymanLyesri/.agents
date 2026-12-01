@@ -141,7 +141,9 @@ turn boundary, not a result. Angel's watcher therefore holds every `foreman-*`
 settle — `idle` or `done` — that has no `out/<name>.md`, and speaks once: when
 the report exists, when he blocks, or — after `HERDR_WATCH_STALL_MS` (default
 15 min) settled with no report and nothing of his still working — as a single
-suspected stall. Do not
+suspected stall. Twenty minutes, not five: a foreman waiting on a bounded
+dry run legitimately sits still, and the wake must prove quiet, not merely
+absence. Do not
 read a quarter-finished foreman turn as news, and do not treat silence as
 success: the stall wake is the safety net.
 

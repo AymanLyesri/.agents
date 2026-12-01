@@ -36,7 +36,7 @@ const MAX_PENDING = 6;
 // A foreman ends his turn to let his own children run, so his `idle` is usually a
 // turn boundary, not a result: the deliverable is his report file. Hold those
 // settles and wake once if he sits idle without a report for this long.
-let stallMs = Number(process.env.HERDR_WATCH_STALL_MS ?? 900_000);
+let stallMs = Number(process.env.HERDR_WATCH_STALL_MS ?? 1_200_000);
 const isForeman = (name) => name.startsWith("foreman-");
 
 function arg(flag) {
