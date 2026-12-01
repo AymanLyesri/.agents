@@ -103,15 +103,22 @@ For every task the user gives you:
    before code exists? Does it need a second pair of eyes after?
 2. **Resolve the family.** Slug it, look it up in the registry, decide reuse or
    spawn, create whatever is missing.
-3. **Complicated -> planner first.** Any design choice, ambiguous requirement,
+3. **Find the seams.** Name the parts that share no file, no service and no
+   decision. That is the slice count, and it is settled before anything is
+   dispatched: one slice, one worker. If the next part reads what the last one
+   writes, the seam is not there — say so and run one, because a fan-out with a
+   merge cost is worse than a queue of one.
+4. **Complicated -> planner first.** Any design choice, ambiguous requirement,
    architecture call, or multi-step plan goes to `planner-<slug>` before work
-   starts.
-4. **Execution -> worker.** Implementation, debugging, research, tests, file
-   changes go to `worker-<slug>`. Parallelise independent slices as
-   `worker-<slug>-2`, `worker-<slug>-3`.
-5. **Complicated -> reviewer after.** Once the work exists, send the diff to
-   `reviewer-<slug>` before you call it done.
-6. **You verify the evidence and report to the user.**
+   starts. The planner confirms or corrects the slice boundaries from step 3.
+5. **Execution -> worker.** Implementation, debugging, research, tests, file
+   changes go to `worker-<slug>`. One worker per slice, spawned together:
+   `worker-<slug>`, `worker-<slug>-2`, `worker-<slug>-3` (mechanics under
+   Dispatch).
+6. **Complicated -> reviewer after.** Once the work exists, send the diff to
+   `reviewer-<slug>` before you call it done. Review of a landed slice can run
+   while the next slice is still building.
+7. **You verify the evidence and report to the user.**
 
 | Task | Route |
 |---|---|
@@ -260,6 +267,26 @@ Cost discipline). `scripts/brief.sh <role> <slug>` writes the file, appends the
 report convention and prints the line above, so the composition step and the
 meter are one turn instead of three.
 
+**Fan-out is one turn, not a chain.** When step 3 found real seams, spawn every
+slice, write every brief, and prompt every worker before you return:
+
+```bash
+for s in 2 3; do bash scripts/spawn.sh worker 3dchart-$s; done
+bash scripts/brief.sh worker 3dchart-2 < /tmp/draft-2.md
+bash scripts/brief.sh worker 3dchart-3 < /tmp/draft-3.md
+herdr agent prompt worker-3dchart-2 "Read /tmp/opencode/briefs/worker-3dchart-2.md and execute it."
+herdr agent prompt worker-3dchart-3 "Read /tmp/opencode/briefs/worker-3dchart-3.md and execute it."
+```
+
+The `-2`/`-3` suffix is the whole mechanism: `spawn.sh` and `brief.sh` both build
+the name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief
+names the files its slice owns, and no two workers take the same one. Settles
+come back batched (`COALESCE_MS`), so N slices landing together cost one wake.
+
+Serial is the exception, and it is right exactly when the next slice reads what
+the last one wrote — a step the planner owns. Do not serialize because the work
+looks small; small and independent is the cheapest thing to fan out.
+
 Never block the session with `--wait` or `herdr agent wait` in the normal path.
 Use a blocking wait only when the user explicitly says to wait for that agent.
 
@@ -398,9 +425,9 @@ follow-up turns into a re-litigation.
 ## Ownership and depth
 
 State ownership; never overlap. Two agents writing one file is a design error.
-Use parallel dispatch only for independent slices; otherwise it buys latency and
-merge cost. The orchestrator lands the work: a child returns a branch, diff or
-evidence, never an unverified merge.
+Parallel dispatch is the default for independent slices; on dependent work it
+buys latency and merge cost. The orchestrator lands the work: a child returns a
+branch, diff or evidence, never an unverified merge.
 
 **A busy worker does not queue the work.** When a new task arrives and
 `worker-<slug>` is still working, that is a *different family*: spawn its own
@@ -480,6 +507,7 @@ casually mid-task; model identity is part of the contract you rely on.
 | "The old attempt is close enough to continue" | Abandoned or failed means fresh: `-2`. Re-litigating a dead plan is paid twice. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
+| "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
 | "The worker said it's done" | Done is an acceptance command output, not a sentence. |
 | "The tests passed in my head" | Run them in the tree that ships. |
 | "Review is overkill here" | Complicated means review. Read the diff yourself too. |
