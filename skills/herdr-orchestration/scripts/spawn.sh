@@ -39,5 +39,7 @@ for attempt in 1 2 3 4 5; do
   [ "$attempt" = 5 ] && { echo "start failed: $OUT"; exit 1; }
 done
 
+LIST_FILE=/tmp/opencode/herdr-watch-panes.${HERDR_PANE_ID//:/-}
+grep -qxF "$PANE" "$LIST_FILE" 2>/dev/null || echo "$PANE" >>"$LIST_FILE"
 bash /home/ayman/.agents/skills/herdr-orchestration/scripts/restart-watch.sh | grep -E "subscribed|pid:" | tail -2
 [ -n "${HERDR_TAB_ID:-}" ] && herdr tab focus "$HERDR_TAB_ID" >/dev/null 2>&1

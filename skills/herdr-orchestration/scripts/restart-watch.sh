@@ -22,6 +22,12 @@ fi
 
 ARGS=(--pane "$PANE")
 [ -n "$WS" ] && ARGS+=(--workspace "$WS")
+# Family scope: only the panes this orchestrator spawned. Absent the file, keep
+# the old workspace-wide behaviour.
+LIST_FILE=/tmp/opencode/herdr-watch-panes.${PANE//:/-}
+if [ -s "$LIST_FILE" ]; then
+  ARGS+=(--panes "$(paste -sd, "$LIST_FILE")")
+fi
 setsid nohup node "$SELF_DIR/herdr-watch.mjs" "${ARGS[@]}" >/dev/null 2>&1 &
 echo "$!" >"$PID_FILE"
 

@@ -450,7 +450,7 @@ Role profiles are the single source of truth in this repo:
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
 a family *works on*. Any number of families share the same three profiles.
-Planner and reviewer pin `opencode-go/glm-5.3` and deny edits; the reviewer is
+All roles pin `opencode-go/deepseek-v4.1-flash`; planner and reviewer deny edits; the reviewer is
 effectively read-only. `worker` executes; `angel` carries the orchestrator's
 soul and role.
 

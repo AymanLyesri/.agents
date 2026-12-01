@@ -45,6 +45,12 @@ const myWorkspace = arg("--workspace") ?? process.env.HERDR_WORKSPACE_ID ?? null
 const SELFTEST = process.argv.includes("--selftest");
 const PRINT_WAKE = process.argv.includes("--print-wake");
 
+/** Optional allowlist: only these panes belong to this orchestrator. */
+const onlyPanes = (arg("--panes") ?? "")
+  .split(",")
+  .map((pane) => pane.trim())
+  .filter(Boolean);
+
 const log = (line) =>
   appendFileSync(LOG, `${new Date().toISOString()} [${selfPane ?? "-"}] ${line}\n`);
 
@@ -57,6 +63,7 @@ async function refreshMap() {
   panes.clear();
   for (const agent of agents) {
     if (myWorkspace && agent.workspace_id !== myWorkspace) continue;
+    if (onlyPanes.length > 0 && !onlyPanes.includes(agent.pane_id)) continue;
     const named = typeof agent.name === "string" && agent.name.length > 0;
     panes.set(agent.pane_id, {
       name: named ? agent.name : (agent.terminal_title?.split("|").pop()?.trim() ?? ""),

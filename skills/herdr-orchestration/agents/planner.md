@@ -1,7 +1,7 @@
 ---
 description: Plans before implementation; returns decisions, not code
 mode: primary
-model: opencode-go/glm-5.3
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: edit
     resource: "*"

@@ -1,7 +1,7 @@
 ---
 description: Gathers the facts a brief needs - file:line, verbatim types, commands, test idiom. Never decides, never edits.
 mode: primary
-model: opencode-go/hy4-flash-free
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: edit
     resource: "*"
