@@ -228,9 +228,10 @@ function shouldSpeak(prev, next, name) {
   if (next === "blocked") return true; // a block is always news
   if (!(["idle", "done"].includes(next) && prev === "working")) return false;
   // A foreman works in steps: he dispatches a child, ends his turn, and his own
-  // watcher wakes him. Until his report exists his `idle` is a turn boundary, so
-  // the orchestrator is told once - when the task is finished, or when it stalls.
-  if (next === "idle" && isForeman(name) && !reportHead(name)) return HOLD;
+  // watcher wakes him. Until his report exists that settle - `idle` or `done` -
+  // is a turn boundary, so the orchestrator is told once: when the task is
+  // finished, or once as a stall.
+  if (isForeman(name) && !reportHead(name)) return HOLD;
   return true;
 }
 
@@ -250,7 +251,7 @@ function armStall(name) {
   const timer = setTimeout(() => {
     stallTimers.delete(name);
     const pane = [...panes.values()].find((entry) => entry.name === name);
-    if (!pane || pane.status !== "idle") return;
+    if (!pane || !["idle", "done"].includes(pane.status)) return;
     if (reportHead(name)) return;
     if (othersWorking()) return; // still progressing; a real settle is coming
     const minutes = Math.max(1, Math.round(stallMs / 60_000));
@@ -455,6 +456,12 @@ if (SELFTEST) {
   await ingest("w9:p7", "idle");
   check("foreman with a report wakes", sent.length === held + 1, `${sent.length - held} prompt(s)`);
   unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
+
+  // 7b. `done` without a report is the same turn boundary, not a finish.
+  const noReport = sent.length;
+  await ingest("w9:p7", "working");
+  await ingest("w9:p7", "done");
+  check("foreman done without a report stays quiet", sent.length === noReport, `${sent.length - noReport} prompt(s)`);
 
   // 8. a held foreman who never reports wakes once, as a suspected stall.
   stallMs = 250;

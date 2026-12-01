@@ -137,10 +137,11 @@ settle and never the grandchildren underneath him.
 
 **A foreman settles in steps, so his settles are held.** He dispatches a child,
 ends his turn, and his own watcher wakes him; his `idle` without a report is a
-turn boundary, not a result. Angel's watcher therefore holds `foreman-*` idles
-that have no `out/<name>.md` and speaks once: when the report exists, when he
-blocks, or — after `HERDR_WATCH_STALL_MS` (default 15 min) of idleness with no
-report and nothing of his still working — as a single suspected stall. Do not
+turn boundary, not a result. Angel's watcher therefore holds every `foreman-*`
+settle — `idle` or `done` — that has no `out/<name>.md`, and speaks once: when
+the report exists, when he blocks, or — after `HERDR_WATCH_STALL_MS` (default
+15 min) settled with no report and nothing of his still working — as a single
+suspected stall. Do not
 read a quarter-finished foreman turn as news, and do not treat silence as
 success: the stall wake is the safety net.
 
