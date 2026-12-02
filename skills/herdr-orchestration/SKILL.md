@@ -125,7 +125,13 @@ command and what green looks like. No dossier: gathering facts is his scout's jo
 and a dossier from the wrong pane is how he ends up trusting your grep instead of
 the file.
 
-**The evidence rule is his weak point.** A summary is a claim. His report carries
+****The deliverable path is written once, at close.** `/tmp/opencode/out/<name>.md`
+is the result; a running commentary goes to `<name>.progress.md`. The orchestrator's
+watcher treats the first file as a finished answer, so a provisional report written
+to it reads as a task that is done. If he must stop mid-task, the progress file
+says what is done and what is not — the deliverable stays absent until it is true.
+
+The evidence rule is his weak point.** A summary is a claim. His report carries
 the acceptance command's output verbatim, `git status --short` and `git diff
 --stat`, and Angel re-runs the acceptance command in the shipping tree before the
 task is called shipped. The foreman organizes; he is never the witness for his
