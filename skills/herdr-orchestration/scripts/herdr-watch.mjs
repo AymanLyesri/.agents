@@ -37,10 +37,10 @@ const MAX_PENDING = 6;
 // turn boundary, not a result: the deliverable is his report file. Hold those
 // settles and wake once if he sits idle without a report for this long.
 let stallMs = Number(process.env.HERDR_WATCH_STALL_MS ?? 1_800_000);
-// A foreman who settles with no report and nothing of his still working is a dead
-// chain, not a step boundary. Check that soon; keep the long window only for the
-// case where a child really is still running.
-let deadChainMs = Number(process.env.HERDR_WATCH_DEAD_MS ?? 180_000);
+// A foreman is silent while a child works, and a child can be silent while a long
+// command runs, so pane status is a weak proxy for progress. One window, proven
+// quiet: nothing of his working, no counter moving, no report. Only then a nudge.
+let quietMs = Number(process.env.HERDR_WATCH_QUIET_MS ?? 1_200_000);
 const isForeman = (name) => name.startsWith("foreman-");
 
 function arg(flag) {
@@ -287,7 +287,39 @@ function familyWorking(slug) {
   );
 }
 
-const stallRounds = () => Math.max(1, Math.ceil(stallMs / deadChainMs));
+/** The state counters his children had when he settled (see familyMoved). */
+const familyAtHold = new Map();
+
+let readSeq = stateSeq; // overridable so the selftest can drive it
+
+function familyNames(slug) {
+  const child = new RegExp(`^(worker|planner|reviewer|scout)-${slug}$`);
+  return [...panes.values()].filter((pane) => pane.named && child.test(pane.name)).map((pane) => pane.name);
+}
+
+async function snapshotFamily(name, slug) {
+  if (familyAtHold.has(name)) return;
+  const seqs = new Map();
+  for (const child of familyNames(slug)) seqs.set(child, await readSeq(child));
+  familyAtHold.set(name, seqs);
+}
+
+/**
+ * A child can end its turn while a long command keeps running, so `working` alone
+ * understates progress. Herdr's per-agent counter still moves when it does
+ * anything at all, and that is the difference between a quiet step and a dead chain.
+ */
+async function familyMoved(name) {
+  const seqs = familyAtHold.get(name);
+  if (!seqs) return false;
+  for (const [child, was] of seqs) {
+    const now = await readSeq(child);
+    if (now !== null && was !== null && now !== was) return true;
+  }
+  return false;
+}
+
+const QUIET_ROUNDS = 4; // up to ~80 minutes of proven-quiet before a nudge
 
 /**
  * Wake on a dead chain quickly, and on a long wait slowly.
@@ -300,26 +332,35 @@ const stallRounds = () => Math.max(1, Math.ceil(stallMs / deadChainMs));
  */
 async function armStall(name, round = 0) {
   if (stallTimers.has(name)) return;
-  const armedAt = await stateSeq(name);
+  const armedAt = await readSeq(name);
+  await snapshotFamily(name, name.replace(/^foreman-/, ""));
   const timer = setTimeout(async () => {
     stallTimers.delete(name);
-    if (freshReport(name)) return; // a stale report is not a result either
+    if (freshReport(name)) return void familyAtHold.delete(name); // a stale report is not a result either
     const pane = [...panes.values()].find((entry) => entry.name === name);
-    if (!pane || !["idle", "done"].includes(pane.status)) return;
+    if (!pane || !["idle", "done"].includes(pane.status)) return void familyAtHold.delete(name);
     const slug = name.replace(/^foreman-/, "");
     const waiting = familyWorking(slug);
-    const moved = (await stateSeq(name)) !== armedAt;
-    if (round < stallRounds() && (waiting || moved)) {
-      log(`${name}: ${waiting ? "a child is still working" : "activity since the hold"} - re-checking`);
+    const moved = (await readSeq(name)) !== armedAt;
+    const childMoved = await familyMoved(name);
+    if (round < QUIET_ROUNDS && (waiting || moved || childMoved)) {
+      const why = waiting ? "a child is working" : childMoved ? "a child is active" : "he is active";
+      log(`${name}: quiet but ${why} - re-arming`);
+      familyAtHold.delete(name);
       return void armStall(name, round + 1);
     }
-    const minutes = Math.max(1, Math.round((round + 1) * deadChainMs / 60_000));
-    const status = waiting
-      ? `stalled (${minutes}m settled, a child still working, no report)`
-      : `chain dead (no report, nothing of his working, ${minutes}m)`;
+    const minutes = Math.max(1, Math.round(quietMs / 60_000));
+    const status = `quiet ${minutes}m: no report, nothing working, no activity`;
     log(`${name}: ${status} (wake)`);
-    enqueue(name, status).catch((error) => log(`stall wake error: ${error.message}`));
-  }, deadChainMs);
+    familyAtHold.delete(name);
+    void (async () => {
+      try {
+        await enqueue(name, status);
+      } catch (error) {
+        log(`quiet wake error: ${error.message}`);
+      }
+    })();
+  }, quietMs);
   timer.unref?.();
   stallTimers.set(name, timer);
 }
@@ -344,7 +385,10 @@ async function ingest(paneId, status) {
 
   if (status === "working") {
     // A child that started again invalidates any settle we were holding.
-    if (isForeman(known.name)) reportAtWorkStart.set(known.name, reportHead(known.name)?.mtimeMs ?? null);
+    if (isForeman(known.name)) {
+      reportAtWorkStart.set(known.name, reportHead(known.name)?.mtimeMs ?? null);
+      familyAtHold.delete(known.name);
+    }
     clearStall(known.name);
     if (pending.delete(known.name)) log(`${known.name}: working again, dropped from the batch`);
     if (pending.size === 0) cancelTimer();
@@ -522,75 +566,59 @@ if (SELFTEST) {
   await wait(COALESCE_MS + 400);
   await drain();
 
-  // 6. a foreman's between-steps idle is a settle, but not news: he ends his turn
-  //    to let a child run and his own watcher wakes him.
+  // 6. a foreman's between-steps settle is not news: he ends his turn to let a
+  //    child run, and his own watcher wakes him.
   const held = sent.length;
-  seed("w9:p7", "foreman-solo", "working");
+  seed("w9:p7", "foreman-idle", "working");
   await ingest("w9:p7", "idle");
   check("foreman idle without a report stays quiet", sent.length === held, `${sent.length - held} prompt(s)`);
 
-  // 7. ...but a report written during this turn is exactly the wake we want.
-  await ingest("w9:p7", "working");
-  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nfinished\n");
-  await ingest("w9:p7", "idle");
-  check("foreman with a report wakes", sent.length === held + 1, `${sent.length - held} prompt(s)`);
-  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
+  // 7. a report written during this turn is exactly the wake we want.
+  seed("w9:pB", "foreman-report", "working");
+  await ingest("w9:pB", "working");
+  writeFileSync(`${REPORT_DIR}/foreman-report.md`, "# foreman-report\n\nfinished\n");
+  await ingest("w9:pB", "idle");
+  check("foreman with a report wakes", sent.length === held + 1, `${sent.length - held - 1} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-report.md`);
 
-  // 7a. a report left over from the previous task is stale, not the answer.
+  // 8. a report left over from the previous task is stale, not this task's result.
   const stale = sent.length;
-  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nold task\n");
-  const oldTime = new Date(Date.now() - 60_000);
-  utimesSync(`${REPORT_DIR}/foreman-solo.md`, oldTime, oldTime);
-  await ingest("w9:p7", "working"); // sees the old report and records it
-  await ingest("w9:p7", "done"); // file untouched -> the previous task's answer
-  check("a stale report does not count as this task's result", sent.length === stale, `${sent.length - stale} prompt(s)`);
-  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
-
-  // 7c. a stale report must not silence the stall net either.
-  deadChainMs = 250;
-  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nold task\n");
+  seed("w9:pC", "foreman-stale", "working");
+  writeFileSync(`${REPORT_DIR}/foreman-stale.md`, "# foreman-stale\n\nold task\n");
   const staleTime = new Date(Date.now() - 60_000);
-  utimesSync(`${REPORT_DIR}/foreman-solo.md`, staleTime, staleTime);
-  await ingest("w9:p7", "working");
-  await ingest("w9:p7", "done");
-  const beforeStaleStall = sent.length;
+  utimesSync(`${REPORT_DIR}/foreman-stale.md`, staleTime, staleTime);
+  await ingest("w9:pC", "working");
+  await ingest("w9:pC", "done");
+  check("a stale report does not count as this task's result", sent.length === stale, `${sent.length - stale} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-stale.md`);
+
+  // 9. ...and a stale report does not silence the net either.
+  quietMs = 250;
+  seed("w9:pD", "foreman-quiet", "working");
+  writeFileSync(`${REPORT_DIR}/foreman-quiet.md`, "# foreman-quiet\n\nold task\n");
+  utimesSync(`${REPORT_DIR}/foreman-quiet.md`, staleTime, staleTime);
+  await ingest("w9:pD", "working");
+  await ingest("w9:pD", "done");
+  const beforeQuiet = sent.length;
   await wait(800);
   check(
-    "a stale report does not silence the stall net",
-    sent.length === beforeStaleStall + 1,
-    `${sent.length - beforeStaleStall} prompt(s)`,
-  );
-  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
-
-  // 7b. `done` without a report is the same turn boundary, not a finish.
-  const noReport = sent.length;
-  await ingest("w9:p7", "working");
-  await ingest("w9:p7", "done");
-  check("foreman done without a report stays quiet", sent.length === noReport, `${sent.length - noReport} prompt(s)`);
-
-  // 8. a held foreman who never reports wakes once, as a suspected stall.
-  await drain(); // nothing left over from the checks above
-  deadChainMs = 250;
-  seed("w9:p8", "foreman-stall", "working");
-  await ingest("w9:p8", "idle");
-  const beforeStall = sent.length;
-  await wait(700);
-  check(
-    "foreman idle with no report wakes once as a chain-dead",
-    sent.length === beforeStall + 1 && (sent.at(-1) ?? "").includes("chain dead"),
-    `${sent.length - beforeStall} prompt(s): ${(sent.at(-1) ?? "").split("\n")[0]}`,
+    "a stale report does not silence the net",
+    sent.length === beforeQuiet + 1 && (sent.at(-1) ?? "").includes("quiet"),
+    `${sent.length - beforeQuiet} prompt(s)`,
   );
   await wait(400);
-  check("the dead-chain wake is not repeated", sent.length === beforeStall + 1, `${sent.length - beforeStall} prompt(s)`);
+  check("the quiet wake is not repeated", sent.length === beforeQuiet + 1, `${sent.length - beforeQuiet} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-quiet.md`);
 
-  // 9. a foreman whose own worker is still running is between steps, not dead.
+  // 10. a foreman whose own worker is still running is between steps, not dead.
   await drain();
-  seed("w9:p9", "foreman-solo2", "working");
-  seed("w9:pA", "worker-solo2", "working");
-  await ingest("w9:p9", "done");
+  seed("w9:pE", "foreman-busy", "working");
+  seed("w9:pF", "worker-busy", "working");
+  await ingest("w9:pE", "done");
   const between = sent.length;
   await wait(900);
   check("a working child keeps the foreman quiet", sent.length === between, `${sent.length - between} prompt(s)`);
+
 
   console.log(failures === 0 ? "all checks passed" : `${failures} check(s) failed`);
   process.exit(failures === 0 ? 0 : 1);

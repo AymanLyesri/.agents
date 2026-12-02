@@ -144,14 +144,24 @@ settle and never the grandchildren underneath him.
 **A foreman settles in steps, so his settles are held.** He dispatches a child,
 ends his turn, and his own watcher wakes him; his `idle` without a report is a
 turn boundary, not a result. Angel's watcher therefore holds every `foreman-*`
-settle — `idle` or `done` — that has no `out/<name>.md`, and speaks once: when
-the report exists, when he blocks, or — after `HERDR_WATCH_STALL_MS` (default
-15 min) settled with no report and nothing of his still working — as a single
-suspected stall. Thirty minutes, not five: a foreman waiting on a bounded
-dry run legitimately sits still for twenty, and the wake must prove quiet,
-not merely absence. Do not
-read a quarter-finished foreman turn as news, and do not treat silence as
-success: the stall wake is the safety net.
+settle — `idle` or `done` — that has no `out/<name>.md`, and speaks on exactly
+three things:
+
+1. **the report exists** — the task's result, once, because the deliverable path
+   is written at close and never before;
+2. **he blocks** — always immediate, never batched;
+3. **one quiet wake** — after `HERDR_WATCH_QUIET_MS` (default 20 min) in which
+   *all* of these hold: no report, nothing of his working, his own Herdr
+   `state_change_seq` frozen, and every one of his children's frozen. Then it
+   re-arms up to four times (~80 min) and nudges once. It never repeats.
+
+Pane status alone is not progress and must not be read as death: a foreman waits
+on a 20-minute dry run, and a child can end its turn while a long command keeps
+running. That is why the quiet wake requires *frozen counters*, not just an idle
+pane — and why there is one window and one rule instead of a ladder of
+heuristics, each of which lied once. Subagents run inside a foreman's own session
+are invisible to the watcher: he is told to use Herdr panes for children, and the
+quiet wake is what catches the case where he does not.
 
 Small work does not get a foreman: one worker, or inline. He earns his context
 when tasks would otherwise pile three settlements each into Angel's pane.
