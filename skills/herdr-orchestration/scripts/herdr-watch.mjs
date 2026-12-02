@@ -23,7 +23,7 @@ import { execFile } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
-import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 
 const run = promisify(execFile);
 const LOG = "/tmp/opencode/herdr-watch.log";
@@ -290,7 +290,7 @@ async function armStall(name, rearms = 0) {
     }
     const pane = [...panes.values()].find((entry) => entry.name === name);
     if (!pane || !["idle", "done"].includes(pane.status)) return;
-    if (reportHead(name)) return;
+    if (freshReport(name)) return; // a stale report is not a result either
     if (othersWorking()) return; // still progressing; a real settle is coming
     const minutes = Math.max(1, Math.round(stallMs / 60_000));
     const quiet = rearms > 0 ? " after activity that changed nothing" : "";
@@ -519,11 +519,26 @@ if (SELFTEST) {
   const stale = sent.length;
   writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nold task\n");
   const oldTime = new Date(Date.now() - 60_000);
-  const { utimesSync } = await import("node:fs");
   utimesSync(`${REPORT_DIR}/foreman-solo.md`, oldTime, oldTime);
   await ingest("w9:p7", "working"); // sees the old report and records it
   await ingest("w9:p7", "done"); // file untouched -> the previous task's answer
   check("a stale report does not count as this task's result", sent.length === stale, `${sent.length - stale} prompt(s)`);
+  unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
+
+  // 7c. a stale report must not silence the stall net either.
+  stallMs = 250;
+  writeFileSync(`${REPORT_DIR}/foreman-solo.md`, "# foreman-solo\n\nold task\n");
+  const staleTime = new Date(Date.now() - 60_000);
+  utimesSync(`${REPORT_DIR}/foreman-solo.md`, staleTime, staleTime);
+  await ingest("w9:p7", "working");
+  await ingest("w9:p7", "done");
+  const beforeStaleStall = sent.length;
+  await wait(800);
+  check(
+    "a stale report does not silence the stall net",
+    sent.length === beforeStaleStall + 1,
+    `${sent.length - beforeStaleStall} prompt(s)`,
+  );
   unlinkSync(`${REPORT_DIR}/foreman-solo.md`);
 
   // 7b. `done` without a report is the same turn boundary, not a finish.
