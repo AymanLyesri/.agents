@@ -1,6 +1,6 @@
 ---
 name: herdr-orchestration
-description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Spin up a task family (planner-<slug>, worker-<slug>, reviewer-<slug>) per task instead of using fixed roles, reuse an existing family when the same task returns, and route planning, execution and review to it. Covers naming, the task registry, reuse policy, async dispatch, the Herdr event-driven wake, brief structure and evidence-based completion.
+description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Split a request into independent tasks, hand each to its own foreman-<slug> who runs planner/worker/reviewer/scout beneath himself, reuse a family when the same task returns, and verify the evidence before calling it shipped. Covers naming, decomposition, the task registry, reuse and retirement, async dispatch, the Herdr event-driven wake, brief structure and evidence-based completion.
 ---
 
 # Herdr Orchestration
@@ -67,17 +67,26 @@ record per slug:
     "created": "2026-11-28T17:05:00Z",
     "stage": "review",
     "outcome": null,
-    "agents": {"foreman": "foreman-3dchart", "planner": "planner-3dchart", "worker": "worker-3dchart", "reviewer": "reviewer-3dchart"},
-    "panes": {"foreman": "w3:p1", "planner": "w3:p2", "worker": "w3:p4", "reviewer": "w3:p3"},
+    "worktree": "/home/ayman/.worktrees/3dchart",
+    "agents": {
+      "foreman-3dchart": {"role": "foreman", "pane": "w3:p1"},
+      "planner-3dchart": {"role": "planner", "pane": "w3:p2"},
+      "worker-3dchart-2": {"role": "worker", "pane": "w3:p4"},
+      "reviewer-3dchart": {"role": "reviewer", "pane": "w3:p3"}
+    },
     "artifacts": ["/tmp/opencode/plan-3d.md"]
   }
 }
 ```
 
+`agents` is keyed by **agent name**, so a sliced worker, a second scout or a
+child you spawned yourself needs no schema change. Records written as
+`role -> name` are legacy: readable, and rewritten when you touch them.
+
 Update `stage` on every transition (`planning` → `working` → `review` →
-`shipped` | `abandoned`), and `outcome` when the task closes. Write the record
-before dispatching anything, so a crash mid-task still leaves the thread
-findable.
+`shipped` | `abandoned` | `retired`), and `outcome` when the task closes. Write
+the record before dispatching anything, so a crash mid-task still leaves the
+thread findable.
 
 ### Reuse policy
 
@@ -99,8 +108,26 @@ the brief what is already settled, so the agent does not relitigate it.
 
 Retire a family when the user is done with the thread, when its panes are gone,
 or when it has sat untouched across several unrelated tasks. Retiring means
-closing its panes and marking the record `outcome: "shipped"`; the record stays,
-the panes do not.
+`orq retire <slug>`: it closes the family's panes, deletes their sessions and
+marks the record `stage: "retired"`. The record stays, the panes do not. It
+refuses while any of them is working, and it only touches this workspace.
+
+Retirement also happens on its own. Every 30 minutes the watcher runs the same
+sweep as `orq prune --apply --close-orphans`: a family where no agent is
+`working` and whose newest session was last touched more than `--idle-hours`
+ago (2 by default) is closed, its sessions deleted, its record `retired`. The
+registry stage does not protect it - a record left at `working` after the work
+shipped is exactly the leak this catches. A family you are briefing is safe
+because briefing starts an agent, and spawning a fresh one counts as a touch.
+
+**A pane closing does not end the session.** The conversation, its tool output
+and its snapshot stay on disk until something deletes them, so a family you
+never retire leaks disk and clutter for every slice it ever ran. `orq prune`
+reports what is loose - agent sessions with no live agent, idle agents whose
+slug is not a live record, watch-list entries for panes that are gone - and
+`--apply` deletes the sessions and prunes the lists, while `--close-orphans`
+also closes the panes. It never touches a working agent or a family marked
+`planning`/`working`/`review`, and it prints everything before it acts.
 
 ## Foreman (one per task)
 
@@ -120,26 +147,31 @@ escalation. A foreman who asks Angel which slice to cut first has misread the jo
 and nothing above himself. Recursion is an unattributable bill and a pane nobody
 can read. Any number of foremen run side by side; that is the point.
 
-**Brief him like a task, not like a step.** Decisions, boundaries, the acceptance
-command and what green looks like. No dossier: gathering facts is his scout's job,
-and a dossier from the wrong pane is how he ends up trusting your grep instead of
-the file.
+**Brief him like a task, not like a step.** Decisions, boundaries, the worktree
+you created for him, the acceptance command and what green looks like. No dossier:
+gathering facts is his scout's job, and a dossier from the wrong pane is how he
+ends up trusting your grep instead of the file.
 
-****The deliverable path is written once, at close.** `/tmp/opencode/out/<name>.md`
+**The mechanics are scripted, and he is told so.** `orq spawn`, `orq brief`,
+`orq watch --restart` and `orq retire` are the whole of it; his role file names
+them. A foreman who rebuilds a spawn by hand is how a pane ends up outside
+the watch list.
+
+**The deliverable path is written once, at close.** `/tmp/opencode/out/<name>.md`
 is the result; a running commentary goes to `<name>.progress.md`. The orchestrator's
 watcher treats the first file as a finished answer, so a provisional report written
 to it reads as a task that is done. If he must stop mid-task, the progress file
 says what is done and what is not — the deliverable stays absent until it is true.
 
-The evidence rule is his weak point.** A summary is a claim. His report carries
+**The evidence rule is his weak point.** A summary is a claim. His report carries
 the acceptance command's output verbatim, `git status --short` and `git diff
 --stat`, and Angel re-runs the acceptance command in the shipping tree before the
 task is called shipped. The foreman organizes; he is never the witness for his
 own work.
 
-**He arms his own watcher** from his own pane (`scripts/restart-watch.sh`,
-scoped by the pane list `spawn.sh` writes), so Angel's watcher hears the foreman
-settle and never the grandchildren underneath him.
+**He arms his own watcher** from his own pane (`orq watch --restart`, scoped by
+the pane list `orq spawn` writes), so Angel's watcher hears the foreman settle
+and never the grandchildren underneath him.
 
 **A foreman settles in steps, so his settles are held.** He dispatches a child,
 ends his turn, and his own watcher wakes him; his `idle` without a report is a
@@ -159,12 +191,62 @@ Pane status alone is not progress and must not be read as death: a foreman waits
 on a 20-minute dry run, and a child can end its turn while a long command keeps
 running. That is why the quiet wake requires *frozen counters*, not just an idle
 pane — and why there is one window and one rule instead of a ladder of
-heuristics, each of which lied once. Subagents run inside a foreman's own session
-are invisible to the watcher: he is told to use Herdr panes for children, and the
-quiet wake is what catches the case where he does not.
+heuristics, each of which lied once.
+
+**A worker's settle without a report is a protocol violation, not a result.** A
+worker has no watcher of its own: when it ends its turn, nothing wakes it. So it
+must never hand a job to a detached process and say "I'll continue when it
+finishes" - that turn is over and the report never gets written. The rule for a
+brief: **block on the long job in the same turn, or hand back the command line
+and let the orchestrator schedule the check.** If a worker does settle with no
+`out/<name>.md`, read the pane tail (it is all there is), and either re-dispatch
+it to finish the report or write it from the raw output yourself; do not treat
+the settle as the finding. `orq brief` prints the deliverable path for this
+reason: that file, not the pane, is what a settle is supposed to carry.
+
+His children are in *his* pane list, not in the watcher's subscription, so the
+check asks Herdr for every pane named `<role>-<slug>` (slices included) in this
+workspace and reads their counters directly — a grandchild is visible without
+being watched. Subagents run *inside* his own session are invisible to every
+watcher: he is told to use Herdr panes for children, and the nudge is what
+catches the case where he does not.
 
 Small work does not get a foreman: one worker, or inline. He earns his context
 when tasks would otherwise pile three settlements each into Angel's pane.
+
+## Decomposition (one request, many foremen)
+
+A request with independent parts is several tasks, not one long chain. Each part
+gets its own slug, its own record and its own foreman; the foremen run side by
+side and never talk to each other.
+
+Split on the same rule as a slice: parts that share no file, no service and no
+decision. **A shared file is not a seam** — either one foreman owns it, or the
+shared part is finished first and handed down as a fact.
+
+1. **Name the parts, not the steps.** "Auth, orders, exporter" is three tasks.
+   "Add the route, then the handler, then the test" is one task with three steps.
+2. **One record per slug, written before the first dispatch.**
+3. **Each brief names the subtree its foreman owns** — files and directories —
+   and says the other foremen own the rest. He passes that boundary down
+   unchanged.
+4. **One worktree per foreman.** Parallel foremen in one tree make `git diff`
+   attribution and the acceptance run meaningless. Create the worktree, spawn him
+   with `HERDR_SPAWN_CWD=<worktree>`, name the path in his brief. His panes
+   inherit it.
+5. **Cap: three foremen at once** — one Angel, three foremen, their crews. Past
+   that the panes stop being readable and the machine thrashes. The rest wait for
+   a settle; tell the user they are queued. Queuing *across* families is your
+   call, never a busy child's.
+6. **You land them in the order you chose, not the order they finished.** Each
+   foreman returns a branch, a diff and the evidence; you merge one at a time
+   against green.
+7. **A foreman's question comes to you, not to the neighbouring foreman.** Shared
+   decisions are yours to settle once and pass down as facts.
+
+Decomposition is the last thing you do yourself before dispatch. If the parts
+cannot be named without design work, that is one task with a planner — not four
+guesses.
 
 ## Routing
 
@@ -172,25 +254,29 @@ For every task the user gives you:
 
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
-2. **Resolve the family.** Slug it, look it up in the registry, decide reuse or
+2. **Decompose, if it has independent parts.** That is the task list: one slug
+   and one `foreman-<slug>` per part, up to the cap (see Decomposition). A
+   hand-off with one part is the ordinary case, not a failure to find them.
+3. **Resolve each family.** Slug it, look it up in the registry, decide reuse or
    spawn, create whatever is missing — for a substantive task that includes
    `foreman-<slug>`, and he creates his own crew.
-3. **Find the seams.** Name the parts that share no file, no service and no
-   decision. That is the slice count, and it is settled before anything is
-   dispatched: one slice, one worker. If the next part reads what the last one
-   writes, the seam is not there — say so and run one, because a fan-out with a
-   merge cost is worse than a queue of one.
-4. **Complicated -> planner first.** Any design choice, ambiguous requirement,
+4. **Find the seams you dispatch yourself.** Inside a foreman's task they are his
+   to settle, not yours. When you send a role directly, name the parts that share
+   no file, no service and no decision: that is the slice count, settled before
+   anything is dispatched, one slice one worker. If the next part reads what the
+   last one writes, the seam is not there — say so and run one, because a fan-out
+   with a merge cost is worse than a queue of one.
+5. **Complicated -> planner first.** Any design choice, ambiguous requirement,
    architecture call, or multi-step plan goes to `planner-<slug>` before work
-   starts. The planner confirms or corrects the slice boundaries from step 3.
-5. **Execution -> worker.** Implementation, debugging, research, tests, file
+   starts. The planner confirms or corrects the slice boundaries.
+6. **Execution -> worker.** Implementation, debugging, research, tests, file
    changes go to `worker-<slug>`. One worker per slice, spawned together:
    `worker-<slug>`, `worker-<slug>-2`, `worker-<slug>-3` (mechanics under
    Dispatch).
-6. **Complicated -> reviewer after.** Once the work exists, send the diff to
+7. **Complicated -> reviewer after.** Once the work exists, send the diff to
    `reviewer-<slug>` before you call it done. Review of a landed slice can run
    while the next slice is still building.
-7. **You verify the evidence and report to the user.**
+8. **You verify the evidence and report to the user.**
 
 | Task | Route |
 |---|---|
@@ -237,34 +323,56 @@ Same job class, ~8x apart. Four rules follow:
    questions; forbid dependency source, other families' plans, and "understand
    the codebase" greps. If it needs a snippet you did not send, it asks.
 3. **Reset between slices.** A role that has carried two or more slices is
-   re-sending them on every turn: `bash scripts/fresh.sh <role> <slug>`
-   gives it a new session in the same pane, and the brief carries a "settled so
-   far" paragraph instead of the whole history.
+   re-sending them on every turn: `orq fresh <role> <slug>`
+   gives it a new session in the same pane and deletes the old one, and the
+   brief carries a "settled so far" paragraph instead of the whole history.
 4. **Do not spend a role on a decision you can defend.** One defensible answer,
    three lines of config, or a confirmation of five greps is a brief, not a
    plan; a one-class diff is a worker pass, not a review. Reserve the expensive
    models for open design and behaviour-changing review.
 
+Shell output is the other half of the bill. `rtk` filters the noisy commands
+before the model reads them: measured here `rtk grep` 3.8 KB -> 1.1 KB, `rtk log`
+154 KB -> 216 B, `rtk ls` 451 B -> 98 B. The plugin is installed and covers
+`build`/`plan`. It cannot cover a family agent: rtk refuses to rewrite a command
+when it cannot resolve the agent's permission rules, and it does not parse the
+V2 `permissions:` list - `rtk hook opencode --agent foreman ls` answers `{}`.
+So the profiles enforce it instead: every role denies bare `ls`, `cat`, `rg`,
+`grep`, `git` and `cargo` by `permissions`, and the agent retries with `rtk`.
+A remote command is not rewritten at all, so the rtk goes inside the ssh
+(`ssh host 'rtk cargo test'`), and a file that will be edited is read with the
+`read` tool and a range, never compressed. Agent definitions are read when a
+session starts: a long-lived service keeps the old ones until restart or
+`/reload`.
+
 Tier the model per role file (`model:`), not per task: if a family only ever
 needs review of mechanical diffs, that family's reviewer can run cheaper than the
 one judging a data path.
 
-Four helpers live beside this file in `scripts/`. They exist for conditions that
-are mechanical - a fact a command can see - never for judgement:
+One program does the mechanical work: `orq` (`scripts/orq.py`, Python 3 stdlib,
+symlinked into `~/.local/bin`). It exists for conditions a command can see, never
+for judgement:
 
 ```bash
-scripts/spawn.sh <role> <slug>      # new family agent, own tab, retries a busy pane
-scripts/fresh.sh <role> <slug>      # new session in the same pane; refuses mid-slice
-scripts/brief.sh <role> <slug>      # brief file + report convention + meter on stdin
-scripts/reviewpack.sh <slug> <base> # the diff as one file: stat, untracked, hunks
-scripts/checkbrief.sh <brief> <role># METER, not a gate: refs, quoted spans, chores
+orq spawn <role> <slug>       # new family agent, own tab, honours $HERDR_SPAWN_CWD
+orq brief <role> <slug>       # brief file + report convention + meter, body on stdin
+orq dispatch <role> <slug>    # prompt a live agent; non-zero unless it is working
+orq fresh <role> <slug>       # new session in the same pane, old session deleted
+orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked, hunks
+orq retire <slug|agent>       # close panes, delete sessions, mark the record
+orq prune [--apply]           # dead sessions, orphan panes, stale watch lists
+                              # (the watcher runs this hourly-ish, see above)
+orq watch --restart           # arm this pane's watcher
+orq watch --selftest          # the rules, proved without a socket or a model
+orq status                    # what is running, and where
+orq doctor                    # check the wiring everything else depends on
 ```
 
-`reviewpack.sh` is packaging, `fresh.sh`, `spawn.sh` and `brief.sh` act on binary
-facts, and `checkbrief.sh` only prints numbers - it never blocks a dispatch,
-because whether a brief is good enough is a judgement and a green light from a
-regex would be a lie. Read its numbers: high `path:line refs`, many quoted spans,
-few chores.
+`reviewpack` is packaging, `spawn`/`fresh`/`brief`/`retire` act on binary facts,
+and `brief`'s meter only prints numbers - it never blocks a dispatch, because
+whether a brief is good enough is a judgement and a green light from a regex
+would be a lie. Read its numbers: high `path:line refs`, many quoted spans, few
+chores. `doctor` is what you run before blaming an agent for silence.
 
 Everything else stays in prose on purpose: "send the scout before the planner",
 "don't spend a role on a decision you can defend", "reset between slices". A
@@ -279,28 +387,21 @@ Verify you are inside Herdr before any control command:
 test "${HERDR_ENV:-}" = 1
 ```
 
-Create only the roles that do not exist yet. A session stores the agent and the
-model, so the attached TUI keeps them:
+Create only the roles that do not exist yet:
 
 ```bash
-ROLE=worker            # foreman | planner | worker | reviewer | scout
-SLUG=3dchart
-NAME="$ROLE-$SLUG"
-MODEL=$(sed -n 's/^model: //p' <repo>/agents/$ROLE.md)
-SID=$(opencode run --agent "$ROLE" --model "$MODEL" --title "$NAME" \
-  --format json "Acknowledge and wait." | jq -r -s '.[0].sessionID')
-PANE=$(herdr pane split --current --direction down --cwd "$PWD" --no-focus \
-  | jq -r '.result.pane.pane_id')
-PANE=$(herdr pane move "$PANE" --new-tab --label "$NAME" --no-focus \
-  | jq -r '.result.move_result.pane.pane_id')
-herdr agent start "$NAME" --kind opencode --pane "$PANE" --timeout 60000 -- --session "$SID"
+orq spawn worker 3dchart      # foreman | planner | worker | reviewer | scout
+orq spawn foreman 3dchart
 ```
+
+`orq spawn` creates the session, splits a pane, moves it to its own tab, starts
+the agent and adds the pane to this orchestrator's watch list. It is idempotent:
+an existing name prints `exists` and exits 0. `--dry-run` prints what it would do.
 
 `herdr agent start` sets the name; the session title is only decoration.
 **Every role gets its own tab**, worker included: the orchestrator's tab holds the
 orchestrator and nothing else, so parallel families never steal each other's space
-or scrollback. Use the returned `move_result.pane.pane_id` after the move, never
-the pre-move id.
+or scrollback.
 
 Migrating an existing generic trio into the first family is a rename, not a
 respawn - it keeps their context:
@@ -314,45 +415,54 @@ herdr agent rename reviewer reviewer-3dchart
 Verify and record, then arm the wake:
 
 ```bash
-herdr agent list | jq -c '.result.agents[] | {name, pane_id, agent_status}'
-opencode api session.get --param sessionID=$SID | jq -c '.data | {agent, model}'
-bash scripts/restart-watch.sh   # restarted from your shell, so it knows your pane
-head -3 /tmp/opencode/herdr-watch.log   # expect the pane list, then subscription_started
-herdr tab focus "$HERDR_TAB_ID"         # back to your tab; `agent focus` needs a named agent
+orq status                             # family, statuses, panes, registry stage
+orq watch --restart                    # arm THIS pane's watcher, then tail the log
+orq doctor                             # when anything is silent
+herdr tab focus "$HERDR_TAB_ID"        # back to your tab; `agent focus` needs a named agent
 ```
 
-The watcher only sees panes it subscribed to, so **re-arm it after every spawn**,
-and re-rename the record in the registry. A family whose panes never made it
-into the subscription looks idle forever and the user ends up nudging you.
+`spawn` starts the watcher if none is running, but tell him to run
+`orq watch --restart` in a fresh pane or after he spawns outside `orq`. The
+watcher re-reads its pane list every 10 seconds, so a spawn needs no restart; a
+*watcher* that is not running hears nothing at all. Add the new agent to the
+record in the registry as you go.
 
 ## Dispatch (async by default)
 
-Dispatch without `--wait`; control returns to the user immediately:
+Dispatch with `orq dispatch`; it refuses an agent that is not live or a record the
+registry no longer marks live, and it does not return 0 until the agent is
+actually `working`:
 
 ```bash
-herdr agent prompt planner-3dchart "Read /tmp/opencode/briefs/planner-3dchart.md and execute it."
-herdr agent get planner-3dchart    # non-blocking status right now
+orq dispatch planner 3dchart      # verifies, prompts, waits for `working`
+herdr agent get planner-3dchart   # non-blocking status right now
 ```
+
+`herdr agent prompt` on its own answers an envelope: a missing agent is an
+`error` object with no status field, so a script that reads the status prints its
+own default and believes it dispatched. That is how a brief goes to an agent the
+sweep closed an hour earlier. If you must call it directly, fail on
+`.error`, never on a missing field.
 
 **Send a path, never the brief itself.** Whatever you paste into a prompt is
 your own context from then on, re-sent on every later turn of the session (see
-Cost discipline). `scripts/brief.sh <role> <slug>` writes the file, appends the
-report convention and prints the line above, so the composition step and the
-meter are one turn instead of three.
+Cost discipline). `orq brief <role> <slug>` reads the body on stdin, writes the
+file, appends the report convention, prints the line above and meters the brief,
+so the composition step and the check are one turn instead of three.
 
 **Fan-out is one turn, not a chain.** When step 3 found real seams, spawn every
 slice, write every brief, and prompt every worker before you return:
 
 ```bash
-for s in 2 3; do bash scripts/spawn.sh worker 3dchart-$s; done
-bash scripts/brief.sh worker 3dchart-2 < /tmp/draft-2.md
-bash scripts/brief.sh worker 3dchart-3 < /tmp/draft-3.md
-herdr agent prompt worker-3dchart-2 "Read /tmp/opencode/briefs/worker-3dchart-2.md and execute it."
-herdr agent prompt worker-3dchart-3 "Read /tmp/opencode/briefs/worker-3dchart-3.md and execute it."
+for s in 2 3; do orq spawn worker 3dchart-$s; done
+orq brief worker 3dchart-2 < /tmp/draft-2.md
+orq brief worker 3dchart-3 < /tmp/draft-3.md
+orq dispatch worker 3dchart-2
+orq dispatch worker 3dchart-3
 ```
 
-The `-2`/`-3` suffix is the whole mechanism: `spawn.sh` and `brief.sh` both build
-the name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief
+The `-2`/`-3` suffix is the whole mechanism: `spawn` and `brief` both build the
+name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief
 names the files its slice owns, and no two workers take the same one. Settles
 come back batched (`COALESCE_MS`), so N slices landing together cost one wake.
 
@@ -383,27 +493,35 @@ honest.
 - **Herdr event subscription (native, preferred).** Herdr's socket API pushes
   `pane.agent_status_changed` over `events.subscribe`; one long-lived subscriber
   turns a child settling into a prompt in your pane carrying the first 20 lines
-  of the child's report, with no polling and no model in the loop. Reference
-  implementation: `scripts/herdr-watch.mjs`, restarted by
-  `scripts/restart-watch.sh`, log `/tmp/opencode/herdr-watch.log` (each wake logs
-  its byte size - check that number before blaming the child). **One watcher per
-  orchestrator pane**, scoped to that pane's workspace: `HERDR_PANE_ID` and
-  `HERDR_WORKSPACE_ID` come from your shell, so restart it from your own shell,
-  never a detached one. Two sessions each arm their own; they never wake each
-  other, and a session that arms none hears nothing at all - that is the bug that
-  reads as "the other agent never got the event". Measured constraints: every
-  subscription entry needs a `pane_id` (a filterless entry is rejected with
-  `invalid_request`); only panes in your workspace with a real agent name are
-  watched, because an unnamed pane's "name" is just its window title and waking
-  on one costs a full turn of noise (`herdr agent start` is what names a pane, so
-  spawn children, do not hand-start them); and the pane set must be refreshed
-  when panes are created or closed — a 10 s tick, plus `spawn.sh`.
+  of the child's report, with no polling and no model in the loop. It is
+  `orq watch` (`scripts/orq.py`), started with `orq watch --restart`, log
+  `/tmp/opencode/herdr-watch.log` (each wake logs its byte size - check that
+  number before blaming the child). **One watcher per orchestrator pane**, scoped
+  to that pane's workspace: `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` come from
+  your shell, so start it from your own shell, never a detached one. Two sessions
+  each arm their own; they never wake each other, and a session that arms none
+  hears nothing at all - that is the bug that reads as "the other agent never got
+  the event". Measured constraints: every subscription entry needs a `pane_id` (a
+  filterless entry is rejected with `invalid_request`); only panes in your
+  workspace with a real agent name are watched, because an unnamed pane's "name"
+  is just its window title and waking on one costs a full turn of noise (`herdr
+  agent start` is what names a pane, so spawn children, do not hand-start them);
+  and the pane set is re-read from the list file on every tick, so a spawn needs
+  no restart.
+- **Events are hints; the snapshot is truth.** Every 10 s the watcher re-reads
+  its pane list, snapshots the workspace and synthesizes any transition the
+  socket did not deliver - a settle during a reconnect, or a child spawned after
+  the last subscribe. That is why a dropped connection loses nothing and why the
+  pane list can change without restarting anything.
 - **Settles are batched.** With another child still `working`, a settle is held
   `COALESCE_MS` (3 s) and shipped together with anything that lands behind it, so
   N children settling at once cost one turn, not N. A `blocked` never waits, and
   a child that starts `working` again drops its held settle. Single-chain work
-  sees no difference: nobody else is working, so it sends immediately. `node
-  scripts/herdr-watch.mjs --selftest` proves all four rules without a model turn.
+  sees no difference: nobody else is working, so it sends immediately. A wake
+  that cannot be delivered is retried once, then written to
+  `/tmp/opencode/wake-inbox.<pane>.md` instead of being dropped. `orq watch
+  --selftest` proves the batching, hold, quiet-net, reconciliation and
+  once-per-report rules, single-level and two-level, without a model turn.
 - **Conversation only.** If the user is willing to nudge you, say so plainly
   once, and never pretend the turn ended in a wait that will resume on its own.
 
@@ -419,13 +537,14 @@ head -20 /tmp/opencode/out/worker-3dchart.md    # the summary the wake quoted
 herdr agent read worker-3dchart --source recent-unwrapped --lines 40  # only if that is not enough
 ```
 
-The wake message already carries that summary (`herdr-watch.mjs` prints the
+The wake message already carries that summary (`orq watch` prints the
 first 20 lines of the report, capped at 1.6 KiB). Reading the file again to
 re-confirm is a wasted turn, and `--lines 200` pulls the whole pane into your
 context where it stays.
 
 `agent prompt` returning is a submission acknowledgement, not proof the work is
-correct or even finished. It settles on `idle`, `done` or `blocked`:
+correct or even finished — `orq dispatch` is the only form that also proves the
+agent exists and started. The work settles on `idle`, `done` or `blocked`:
 
 - `working` - report that it is running; read on the next turn.
 - `blocked` - inspect it and ask the user before answering; never guess an
@@ -471,7 +590,7 @@ you can see what it did not look at. Where it says `recalled`, go measure.
 
 A brief is a file, not a message. Compose it in `/tmp/opencode/briefs/<agent-name>.md`
 and dispatch the path; the body then costs you 60 bytes per turn instead of its
-own size. `scripts/brief.sh` allocates the file and appends the report section
+own size. `orq brief` allocates the file and appends the report section
 below, so the convention never has to be remembered at dispatch time.
 
 A brief is not a vibe. Give the agent three parts:
@@ -526,9 +645,9 @@ mid-commit, land the tail yourself.
 
 ## Review
 
-Send `reviewer-<slug>` the pack's path, not the diff's text. `reviewpack.sh`
-writes the change to `scripts/review-<slug>.md`; dispatch
-`"Read scripts/review-<slug>.md ..."` so the diff stays in the reviewer's
+Send `reviewer-<slug>` the pack's path, not the diff's text. `orq reviewpack
+<slug> [rev]` writes the change to `/tmp/opencode/review/<slug>.md`; dispatch
+`"Read /tmp/opencode/review/<slug>.md ..."` so the diff stays in the reviewer's
 session and never in yours. Ask for correctness, security and architecture, with
 corrections on concrete findings only. A review that says "looks good" without
 reading the diff is not a review.
@@ -580,6 +699,8 @@ casually mid-task; model identity is part of the contract you rely on.
 | "I'll call it chart-ish, close enough" | A loose slug is a second family and a second context bill. Use the registry. |
 | "The old attempt is close enough to continue" | Abandoned or failed means fresh: `-2`. Re-litigating a dead plan is paid twice. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
+| "Four foremen at once, why not" | The cap is three. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
+| "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
 | "The worker said it's done" | Done is an acceptance command output, not a sentence. |
