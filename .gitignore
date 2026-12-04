@@ -6,3 +6,5 @@
 !/skills/herdr-orchestration/**
 /skills/herdr-orchestration/scripts/*.log
 /skills/herdr-orchestration/scripts/review-*.md
+!/skills/trader-ops/
+!/skills/trader-ops/**
