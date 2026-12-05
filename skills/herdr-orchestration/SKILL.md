@@ -518,10 +518,13 @@ honest.
   N children settling at once cost one turn, not N. A `blocked` never waits, and
   a child that starts `working` again drops its held settle. Single-chain work
   sees no difference: nobody else is working, so it sends immediately. A wake
-  that cannot be delivered is retried once, then written to
-  `/tmp/opencode/wake-inbox.<pane>.md` instead of being dropped. `orq watch
-  --selftest` proves the batching, hold, quiet-net, reconciliation and
-  once-per-report rules, single-level and two-level, without a model turn.
+  that cannot be delivered (the pane is blocked on a question prompt) is kept
+  in an outbox persisted at `/tmp/opencode/wake-inbox.<pane>.md` and retried
+  until the prompt lands; a report is marked announced only after delivery.
+  `orq watch --restart` reloads the outbox, so a settle queued before a
+  restart is delivered after it. `orq watch --selftest` proves the batching,
+  hold, quiet-net, reconciliation, once-per-report and retry rules,
+  single-level and two-level, without a model turn.
 - **Conversation only.** If the user is willing to nudge you, say so plainly
   once, and never pretend the turn ended in a wait that will resume on its own.
 

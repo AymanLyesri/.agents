@@ -869,6 +869,12 @@ class Watcher:
         self.buf = ""
         self.subscribed: list[str] = []
         self.pending: dict[str, str] = {}
+        # Wakes the pane could not accept (blocked on a question, prompt
+        # failed). They keep retrying from here; the inbox file is the durable
+        # copy and is reloaded by loop() after a restart.
+        self.outbox: list[dict] = []
+        self.retry_after = 5.0
+        self.pane_missing = 0
         self.flush_at: float | None = None
         self.stalls: dict[str, list] = {}
         self.family_at_hold: dict[str, dict] = {}
@@ -1050,14 +1056,14 @@ class Watcher:
 
     # -- delivery ------------------------------------------------------------
 
-    def _deliver(self, message: str) -> None:
+    def _deliver(self, message: str) -> bool:
         error = ""
         for attempt in (1, 2):
             try:
                 proc = run(["herdr", "agent", "prompt", self.pane, message], timeout=120)
                 if proc.returncode == 0:
                     log(f"prompted {self.pane} ({len(message)}B)", self.pane)
-                    return
+                    return True
                 error = (proc.stderr or proc.stdout).strip()[:300]
             except (OrqError, subprocess.SubprocessError) as caught:
                 error = str(caught)[:300]
@@ -1065,10 +1071,63 @@ class Watcher:
                 time.sleep(1)
         log(f"prompt failed: {error}; queued to {self.inbox_path}", self.pane)
         try:
-            with self.inbox_path.open("a") as handle:
-                handle.write(f"\n---\n{message}\n")
+            already = self.inbox_path.exists() and message in self.inbox_path.read_text(errors="replace")
+            if not already:
+                with self.inbox_path.open("a") as handle:
+                    handle.write(f"\n---\n{message}\n")
         except OSError as write_error:
             log(f"inbox write failed: {write_error}", self.pane)
+        return False
+
+    def _load_outbox(self) -> None:
+        """Reload wakes queued before a restart, so a block that cost us the
+        prompt does not cost us the settle too (scout-exec-clmm, 2026-12-05:
+        prompted while the orchestrator pane was blocked on a question, the
+        wake landed in the inbox, and nothing ever re-sent it)."""
+        self.outbox = []
+        try:
+            text = self.inbox_path.read_text(errors="replace")
+        except OSError:
+            return
+        for part in text.split("\n---\n"):
+            message = part.strip("\n")
+            if message.strip():
+                self.outbox.append({"message": message, "announced": [], "next": now()})
+        if self.outbox:
+            log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
+
+    def _forget_inbox(self, message: str) -> None:
+        try:
+            text = self.inbox_path.read_text(errors="replace")
+        except OSError:
+            return
+        block = f"\n---\n{message}\n"
+        if block in text:
+            text = text.replace(block, "\n", 1)
+        elif message in text:
+            text = text.replace(message, "", 1)
+        else:
+            return
+        try:
+            if text.strip():
+                self.inbox_path.write_text(text)
+            else:
+                self.inbox_path.unlink(missing_ok=True)
+        except OSError as error:
+            log(f"inbox prune failed: {error}", self.pane)
+
+    def drain_outbox(self) -> None:
+        while self.outbox and self.outbox[0]["next"] <= now():
+            item = self.outbox.pop(0)
+            if self.deliver(item["message"]) is not False:
+                for name, mtime in item.get("announced", []):
+                    self.announced[name] = mtime
+                self._forget_inbox(item["message"])
+                log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
+            else:
+                item["next"] = now() + self.retry_after
+                self.outbox.insert(0, item)
+                break
 
     # -- state machine -------------------------------------------------------
 
@@ -1087,9 +1146,16 @@ class Watcher:
             message, announced = self.compose_batch(items)
         summary = ",".join(f"{item['name']}:{item['status']}" for item in items)
         log(f"flush {summary} ({len(message)}B)", self.pane)
-        for name, mtime in announced:
-            self.announced[name] = mtime
-        self.deliver(message)
+        if self.deliver(message) is not False:
+            for name, mtime in announced:
+                self.announced[name] = mtime
+        else:
+            # Not delivered, not announced: marking it announced here is what
+            # swallowed scout-exec-clmm - the settle was recorded as told, the
+            # inbox copy was never re-sent, and reconciliation stayed silent.
+            self.outbox.append({"message": message, "announced": announced,
+                                "next": now() + self.retry_after})
+            log(f"wake queued for retry ({summary})", self.pane)
 
     def enqueue(self, name: str, status: str) -> None:
         self.pending[name] = status
@@ -1272,10 +1338,13 @@ class Watcher:
         deadlines = [self.next_tick_at]
         if self.flush_at is not None:
             deadlines.append(self.flush_at)
+        if self.outbox:
+            deadlines.append(self.outbox[0]["next"])
         deadlines.extend(timer[0] for timer in self.stalls.values())
         return max(0.0, min(1.0, min(deadlines) - now()))
 
     def run_timers(self) -> None:
+        self.drain_outbox()
         if self.flush_at is not None and now() >= self.flush_at:
             self.flush()
         if self.sweep_at <= now():
@@ -1317,6 +1386,16 @@ class Watcher:
         if allow != self.allow:
             self.allow = allow
         self.reconcile()
+        if self.pane in self.panes:
+            self.pane_missing = 0
+        else:
+            # A watcher whose own pane is gone (retired foreman) must not
+            # wander on prompting a dead target and queueing noise forever.
+            self.pane_missing += 1
+            if self.pane_missing >= 6:
+                log(f"own pane {self.pane} gone from snapshot - watcher exiting", self.pane)
+                self.stop = True
+                return
         if self.watched_ids() != self.subscribed:
             self.subscribe()
 
@@ -1415,6 +1494,7 @@ class Watcher:
         signal.signal(signal.SIGINT, self._stop)
         pid_file(self.pane).write_text(str(os.getpid()))
         log(f"watcher start pid={os.getpid()}", self.pane)
+        self._load_outbox()
         while not self.stop:
             try:
                 events = self.sel.select(self.next_timeout())
@@ -1825,6 +1905,23 @@ def selftest() -> int:
     globals()["run"] = real_run
     kept = watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
     check("an undelivered wake lands in the inbox", kept, str(watcher.inbox_path))
+    check("an undelivered wake stays queued for retry", len(watcher.outbox) == 1,
+          f"{len(watcher.outbox)} queued")
+    # 16. ...and it is actually re-sent once the pane can take a prompt, then
+    # forgotten. This is the scout-exec-clmm hole: blocked pane, prompt
+    # refused, wake in the inbox, silence forever.
+    watcher.deliver = lambda message: sent.append(message)
+    watcher.retry_after = 0.0
+    if watcher.outbox:
+        watcher.outbox[0]["next"] = 0.0
+    before_retry = len(sent)
+    watcher.run_timers()
+    check("a queued wake is delivered on retry",
+          len(sent) == before_retry + 1 and "worker-a" in sent[-1],
+          f"{len(sent) - before_retry} prompt(s)")
+    check("a delivered retry leaves the outbox and the inbox",
+          not watcher.outbox
+          and not (watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()))
     watcher.inbox_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
