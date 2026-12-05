@@ -1180,6 +1180,24 @@ class Watcher:
         if self.outbox:
             log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
 
+    def _announce_preexisting_blocked(self) -> None:
+        """A pane blocked before this watcher first ran has no transition to
+        reconcile: with no persisted baseline there is no previous status, so
+        the tick never ingests it and a foreman sitting on a question is
+        invisible until it happens to move. Announce it once at startup,
+        unless the persisted baseline already recorded it blocked."""
+        known = {pid: entry["status"] for pid, entry in self.panes.items()}
+        try:
+            self.refresh()
+        except (OrqError, KeyError, TypeError) as error:
+            log(f"startup blocked check failed: {error}", self.pane)
+            return
+        for pid, entry in list(self.panes.items()):
+            if (entry["named"] and entry["status"] == "blocked"
+                    and known.get(pid) != "blocked"):
+                log(f"{entry['name']}: blocked before this watcher started (wake)", self.pane)
+                self.enqueue(entry["name"], "blocked")
+
     def _forget_inbox(self, message: str) -> None:
         try:
             text = self.inbox_path.read_text(errors="replace")
@@ -1597,6 +1615,7 @@ class Watcher:
         log(f"watcher start pid={os.getpid()}", self.pane)
         self._load_state()
         self._load_outbox()
+        self._announce_preexisting_blocked()
         while not self.stop:
             try:
                 events = self.sel.select(self.next_timeout())
@@ -2027,6 +2046,25 @@ def selftest() -> int:
           not watcher.outbox
           and not (watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()))
     watcher.inbox_path.unlink(missing_ok=True)
+
+    # 17. a pane blocked before this watcher first ran is still announced:
+    # no baseline, no transition, nothing to reconcile against.
+    watcher.deliver = lambda message: sent.append(message)
+
+    def refresh_preblocked() -> None:
+        watcher.panes = {"w9:pZ": {"name": "foreman-preblocked", "status": "blocked",
+                                   "named": True}}
+
+    watcher.refresh = refresh_preblocked
+    watcher.panes = {}
+    before_pre = len(sent)
+    watcher._announce_preexisting_blocked()
+    check("a pre-existing block is announced at startup",
+          len(sent) == before_pre + 1 and "foreman-preblocked" in sent[-1]
+          and "blocked" in sent[-1], f"{len(sent) - before_pre} prompt(s)")
+    watcher._announce_preexisting_blocked()
+    check("a block already in the baseline is not re-announced",
+          len(sent) == before_pre + 1, f"{len(sent) - before_pre} prompt(s)")
 
     # 17. own-pane absence is not death on the old 6-tick rule; only a grace
     # of healthy snapshots with no sign of the pane stops the watcher. The
