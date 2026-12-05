@@ -339,9 +339,8 @@ when it cannot resolve the agent's permission rules, and it does not parse the
 V2 `permissions:` list - `rtk hook opencode --agent foreman ls` answers `{}`.
 So the profiles enforce it instead: every role denies bare `ls`, `cat`, `rg`,
 `grep`, `git` and `cargo` by `permissions`, and the agent retries with `rtk`.
-A remote command is not rewritten at all, so the rtk goes inside the ssh
-(`ssh host 'rtk cargo test'`), and a file that will be edited is read with the
-`read` tool and a range, never compressed. Agent definitions are read when a
+A file that will be edited is read with the `read` tool and a range, never
+compressed. Agent definitions are read when a
 session starts: a long-lived service keeps the old ones until restart or
 `/reload`.
 

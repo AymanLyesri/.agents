@@ -328,8 +328,7 @@ SHELL_RULE = """
 
 Every shell command starts with `rtk`: the bare `ls`, `cat`, `rg`, `grep`, `git`
 and `cargo` are denied by this profile's permissions. `rtk ls`, `rtk rg <pat>`,
-`rtk git status`, `rtk cargo test`, `rtk read <file>`. Over ssh the rewrite does
-not happen, so the rtk goes inside: `ssh host 'rtk cargo test -p dex'`. Exact
+`rtk git status`, `rtk cargo test`, `rtk read <file>`. Exact
 bytes - a `test result:` line, a hash, an exit code - come from
 `rtk bypass <cmd>`; never paste a compressed summary as proof. A file you will
 edit is read with the `read` tool and a range, never compressed.

@@ -1,31 +1,22 @@
 ---
 name: trader-ops
-description: Access and orient on the trader-skill paper trading system. Use when starting any work on the trading system, when you need the host/repo/data map, before running a probe or a service command, or when a task mentions the laptop, 192.168.1.103, the live tape, the research tape, the paper book or the corpus.
+description: Access and orient on the trader-skill paper trading system. Use when starting any work on the trading system, when you need the repo/data map, before running a probe or a service command, or when a task mentions the laptop, 192.168.1.103, the live tape, the research tape, the paper book or the corpus.
 ---
 
 # trader-ops
 
-## Two machines
+## Where it runs
 
-| machine | role |
-|---|---|
-| the laptop (where this agent runs) | orchestrator, Hermes scheduler, **no trader checkout** |
-| `ayman@192.168.1.103` | the trading system: repo, data, services, corpus |
-
-There is no local checkout of `trader-skill` on the laptop. Every repo read and write goes
-through ssh; a path like `crates/...` means the remote repo, not the local cwd.
+The repo is local at `~/Projects/trader-skill` and the services run on this machine, so
+normal work needs no ssh. The host map and the second checkout are in the project's
+`AGENTS.md`, under "Hosts".
 
 ## Access
 
-```bash
-ssh ayman@192.168.1.103 'cd ~/Projects/trader-skill && ...'
-```
-
-- Key auth, `BatchMode=yes` works. User `ayman`.
 - Repo `~/Projects/trader-skill`, branch `master`, origin
   `git@github.com:AymanLyesri/trading.git`.
 - `cb` is the cargo wrapper: `export PATH="$HOME/.local/bin:$PATH"` first.
-- Dashboard `http://192.168.1.103:5173` (`sig-web`); the API is `127.0.0.1:8788`.
+- Dashboard `http://127.0.0.1:5173` (`sig-web`); the API is `127.0.0.1:8788`.
 - **Read-only by default.** The only permitted live write is a book's own store
   (`data/trader-skill/<book>.sqlite`). Never write `bars.sqlite`, `book.sqlite` or
   `data/research/bars-5y.sqlite`.
@@ -57,7 +48,7 @@ confuse `positioning_open_interest_v0` (legacy table, 10 symbols) with the
 `positioning_open_interest` view over `positioning_bucket` (52 symbols) — that mistake
 already cost S60 one read.
 
-## Services (systemd --user, remote)
+## Services (systemd --user, local)
 
 `sig-api` (live API + paper writer), `sig-web` (dashboard), `sig-book`, `sig-book-perp`,
 `sig-positioning`, `trader-tape` and `trader-xs` (timers), `trader-ci` and `trader-backup`
@@ -73,13 +64,13 @@ cd web && ./node_modules/.bin/vitest run && ./node_modules/.bin/tsc --noEmit
 PATH="$PWD/target/release:$PATH" sig ledger --check
 ```
 
-## Laptop tooling
+## This machine's tooling
 
 - Orchestrator families: `~/.agents/skills/herdr-orchestration/agents/*.md`; `spawn.sh`
   reads the `model:` line.
 - OpenCode V2 stores the model on the **session**: a primary agent's `model:` does not
   change it. The default comes from `~/.config/opencode/opencode.json` `"model"`.
-- Hermes runs on the laptop; the loop runbook lives in the repo, and the remote is the
+- Hermes runs on this machine; the loop runbook lives in the repo, and the repo is the
   only system of record.
 
 ## Rules

@@ -75,18 +75,13 @@ so the prefix has to be yours. Inspect a file with `rtk read <file>`; a file
 you are about to **edit** is read with the `read` tool and a range, because a
 compressed read drops the lines an exact `old_string` needs.
 
-A remote command is not rewritten either, so put rtk inside the ssh:
-`ssh host 'rtk cargo test -p dex'`. When the exact bytes are the evidence - a
-`test result:` line, a hash, an exit code, an error you will quote - run
-`rtk bypass <cmd>` and paste that. A compressed summary is never proof.
+When the exact bytes are the evidence - a `test result:` line, a hash, an exit
+code, an error you will quote - run `rtk bypass <cmd>` and paste that. A
+compressed summary is never proof.
 
-## This machine is not the build host
+## Build where the project says
 
-The repository lives on the laptop. **No `cargo`, `npm`, `npx`, `tsc` or test
-runner ever runs on this machine**, and the repo is never cloned, copied or
-rsynced here - a local copy burns the owner's desktop CPU and proves nothing
-about the tree that ships. Every build, test and edit is
-`ssh ayman@192.168.1.103 'cd ~/Projects/trader-skill && ...'`; copy files over
-that one connection when you must (a scratch copy under `/tmp/opencode` is for
-reading, never for building). If the brief does not name the host, ask before
-the first build.
+The project's `AGENTS.md` owns its toolchain rules: the build wrapper, the test
+commands and the machine they run on. Read it before the first build and follow
+it. If it names another host, run there and put `rtk` inside the command you
+send. If the brief and that file disagree, ask instead of choosing.
