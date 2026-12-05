@@ -512,7 +512,16 @@ honest.
   its pane list, snapshots the workspace and synthesizes any transition the
   socket did not deliver - a settle during a reconnect, or a child spawned after
   the last subscribe. That is why a dropped connection loses nothing and why the
-  pane list can change without restarting anything.
+  pane list can change without restarting anything. The snapshot is taken
+  defensively: a subset or empty snapshot keeps the last-known baseline instead
+  of resetting it, the own pane is never required to be in the allow-filtered
+  set (spawn appends children, never self), and the watcher exits only after
+  10 minutes of healthy snapshots with no sign of its own pane. Pane statuses
+  and announced reports persist to `herdr-watch-state.<pane>.json`, so a
+  restart reconciles settles that landed while it was down instead of
+  re-baselining them away. (All three rules exist because the opposite logic
+  lost a scout settle on 2026-12-05: list rewrite without the own pane, a
+  subset snapshot, then a restart.)
 - **Settles are batched.** With another child still `working`, a settle is held
   `COALESCE_MS` (3 s) and shipped together with anything that lands behind it, so
   N children settling at once cost one turn, not N. A `blocked` never waits, and

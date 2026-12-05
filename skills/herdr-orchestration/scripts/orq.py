@@ -54,6 +54,12 @@ QUIET_ROUNDS = 4
 MAX_PENDING = 6
 BATCH_CAP = 1800
 TICK = 10.0
+# Own-pane absence in a snapshot is not death: snapshots arrive as subsets
+# (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
+# workspace exited on it). Only a long run of healthy snapshots with no sign
+# of the own pane means the pane really was retired under us.
+PANE_MISSING_GRACE = float(os.environ.get("HERDR_WATCH_PANE_MISSING_S", 600))
+ABSENT_TICKS = 60  # healthy ticks a missing pane is retained in the baseline
 SWEEP = 1800.0  # how often the watcher looks for families nobody is using
 IDLE = 2.0      # hours untouched before such a family is retired
 HOLD = "hold"
@@ -124,6 +130,10 @@ def pid_file(pane: str) -> Path:
 
 def inbox_file(pane: str) -> Path:
     return TMP / f"wake-inbox.{pane_slug(pane)}.md"
+
+
+def state_file(pane: str) -> Path:
+    return TMP / f"herdr-watch-state.{pane_slug(pane)}.json"
 
 
 def read_allow(pane: str) -> list[str]:
@@ -338,14 +348,15 @@ def cmd_brief(args) -> int:
         return 2
 
     body = sys.stdin.read()
-    if role != "scout":
-        body += report_convention(report)
+    # Every role, scout included: the wake reads the report file, and a scout
+    # briefed without the convention settles in-pane with nothing to read
+    # (scout-stablepairs, 2026-12-05).
+    body += report_convention(report)
     body += SHELL_RULE
     brief.write_text(body)
 
     print(f"brief:  {brief} ({len(body)} B)")
-    if role != "scout":
-        print(f"report: {report}")
+    print(f"report: {report}")
     print("dispatch:")
     print(f"  orq dispatch {role} {slug}")
     print()
@@ -632,7 +643,8 @@ def cmd_prune(args) -> int:
             lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
         except OSError:
             continue
-        kept = [line for line in lines if line in now_live]
+        own = path.stem.removeprefix("herdr-watch-panes.").replace("-", ":", 1)
+        kept = [line for line in lines if line in now_live or line == own]
         if len(kept) != len(lines):
             pruned += len(lines) - len(kept)
             path.write_text("".join(f"{line}\n" for line in kept))
@@ -874,7 +886,11 @@ class Watcher:
         # copy and is reloaded by loop() after a restart.
         self.outbox: list[dict] = []
         self.retry_after = 5.0
-        self.pane_missing = 0
+        self.pane_missing_grace = PANE_MISSING_GRACE
+        self.own_seen_at = now()
+        self.last_snapshot_count = 1  # unknown yet; 0 means the snapshot was empty
+        self.absent: dict[str, int] = {}
+        self.state_path = state_file(pane)
         self.flush_at: float | None = None
         self.stalls: dict[str, list] = {}
         self.family_at_hold: dict[str, dict] = {}
@@ -922,19 +938,87 @@ class Watcher:
 
     def _refresh(self) -> None:
         agents = herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
-        refreshed: dict[str, dict] = {}
+        self.last_snapshot_count = len(
+            [a for a in agents if not self.ws or a.get("workspace_id") == self.ws])
+        present: dict[str, dict] = {}
         for agent in agents:
             if self.ws and agent.get("workspace_id") != self.ws:
                 continue
-            if self.allow and agent.get("pane_id") not in self.allow:
+            pane_id = agent.get("pane_id")
+            if not pane_id:
+                continue
+            if pane_id == self.pane:
+                self.own_seen_at = now()
+            # The own pane is never in the allow list by construction: spawn
+            # appends children to the list of the spawner, never the spawner
+            # itself. Filtering it out here made tick() read its permanent
+            # absence as death and exit ~60s after any list rewrite.
+            if self.allow and pane_id not in self.allow and pane_id != self.pane:
                 continue
             name = agent.get("name") or ""
-            refreshed[agent["pane_id"]] = {
+            present[pane_id] = {
                 "name": name or (agent.get("terminal_title") or "").split("|")[-1].strip(),
                 "status": agent.get("agent_status"),
                 "named": bool(name),
             }
-        self.panes = refreshed
+        # Merge, do not replace: a snapshot that returns a subset must not
+        # wipe the baseline the next transition is diffed against (a pane
+        # seen working before the subset, idle after it, is a settle - with
+        # replace semantics it reappeared as never-seen and was dropped).
+        # Absent panes keep their last status for ABSENT_TICKS healthy
+        # snapshots, then drop. A pane removed from the allow list (retire)
+        # drops at once: membership is the list file to give.
+        merged: dict[str, dict] = {}
+        for pid, entry in self.panes.items():
+            if pid in present:
+                continue  # present wins below
+            if self.allow and pid not in self.allow and pid != self.pane:
+                continue
+            self.absent[pid] = self.absent.get(pid, 0) + 1
+            if self.absent[pid] <= ABSENT_TICKS:
+                merged[pid] = entry
+        for pid in present:
+            self.absent.pop(pid, None)
+        merged.update(present)
+        self.panes = merged
+
+    def _save_state(self) -> None:
+        # Persist the baseline so a restart reconciles, not resets. Without
+        # this, a restarted watcher re-baselines every child at its current
+        # status on the first tick: a settle that landed while we were down
+        # has no working->idle edge left to announce. The persisted status
+        # is that edge.
+        try:
+            payload = {
+                "panes": {pid: {"name": entry["name"], "status": entry["status"],
+                                "named": entry["named"]}
+                          for pid, entry in self.panes.items()},
+                "announced": self.announced,
+            }
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload))
+            tmp.replace(self.state_path)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _load_state(self) -> None:
+        try:
+            payload = json.loads(self.state_path.read_text())
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        panes = payload.get("panes")
+        if isinstance(panes, dict):
+            self.panes = {
+                pid: {"name": str(entry.get("name") or ""), "status": entry.get("status"),
+                      "named": bool(entry.get("named"))}
+                for pid, entry in panes.items() if isinstance(entry, dict)
+            }
+        announced = payload.get("announced")
+        if isinstance(announced, dict):
+            self.announced = {name: int(mtime) for name, mtime in announced.items()
+                              if isinstance(mtime, (int, float))}
 
     def watched_ids(self) -> list[str]:
         return sorted(pid for pid, entry in self.panes.items() if entry["named"] and pid != self.pane)
@@ -1122,6 +1206,7 @@ class Watcher:
             if self.deliver(item["message"]) is not False:
                 for name, mtime in item.get("announced", []):
                     self.announced[name] = mtime
+                self._save_state()
                 self._forget_inbox(item["message"])
                 log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
             else:
@@ -1149,6 +1234,7 @@ class Watcher:
         if self.deliver(message) is not False:
             for name, mtime in announced:
                 self.announced[name] = mtime
+            self._save_state()
         else:
             # Not delivered, not announced: marking it announced here is what
             # swallowed scout-exec-clmm - the settle was recorded as told, the
@@ -1304,6 +1390,7 @@ class Watcher:
         name = known["name"]
         previous = known["status"] or "unknown"
         self.panes[pane_id] = {**known, "status": status}
+        self._save_state()
 
         if self.retired_family(name):
             self.pending.pop(name, None)
@@ -1367,10 +1454,17 @@ class Watcher:
         subscribe, are found here within one tick.
         """
         before = {pid: entry["status"] for pid, entry in self.panes.items()}
+        kept = {pid: dict(entry) for pid, entry in self.panes.items()}
         try:
             self.refresh()
         except (OrqError, KeyError, TypeError) as error:
             log(f"snapshot failed: {error}", self.pane)
+            return
+        if self.last_snapshot_count == 0 and before:
+            # An empty snapshot is a snapshot fault, not a mass retirement:
+            # keep the baseline and report that nothing happened.
+            self.panes = kept
+            log(f"empty snapshot - keeping {len(kept)} known pane(s)", self.pane)
             return
         for pid, entry in self.panes.items():
             previous = before.get(pid)
@@ -1386,16 +1480,23 @@ class Watcher:
         if allow != self.allow:
             self.allow = allow
         self.reconcile()
-        if self.pane in self.panes:
-            self.pane_missing = 0
-        else:
-            # A watcher whose own pane is gone (retired foreman) must not
-            # wander on prompting a dead target and queueing noise forever.
-            self.pane_missing += 1
-            if self.pane_missing >= 6:
-                log(f"own pane {self.pane} gone from snapshot - watcher exiting", self.pane)
-                self.stop = True
-                return
+        if self.stop:
+            return
+        # A watcher whose own pane is gone (retired foreman) must not wander
+        # on prompting a dead target forever - but absence from a snapshot
+        # is not death. Snapshots arrive as subsets, prune rewrites the
+        # lists from whatever snapshot it caught, and the own pane is
+        # normally absent from the allow-filtered set altogether: the old
+        # 6-tick rule exited a healthy watcher ~60s after any such rewrite
+        # (foreman-stablepairs watcher, 2026-12-05 11:00Z - scout settle
+        # missed). Exit only after a grace of healthy snapshots in which
+        # the own pane never appeared. own_seen_at moves only in _refresh,
+        # on a snapshot that actually contains the pane.
+        if now() - self.own_seen_at > self.pane_missing_grace:
+            log(f"own pane {self.pane} absent from snapshot for "
+                f"{round(now() - self.own_seen_at)}s - watcher exiting", self.pane)
+            self.stop = True
+            return
         if self.watched_ids() != self.subscribed:
             self.subscribe()
 
@@ -1494,6 +1595,7 @@ class Watcher:
         signal.signal(signal.SIGINT, self._stop)
         pid_file(self.pane).write_text(str(os.getpid()))
         log(f"watcher start pid={os.getpid()}", self.pane)
+        self._load_state()
         self._load_outbox()
         while not self.stop:
             try:
@@ -1712,6 +1814,8 @@ def selftest() -> int:
     pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
     globals()["LOG"] = TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
     watcher = Watcher(pane, "", allow=[])
+    watcher.state_path = TMP / "herdr-watch-state.selftest.json"
+    watcher.state_path.unlink(missing_ok=True)
     watcher.coalesce = 0.3
     watcher.inbox_path = TMP / "wake-inbox.selftest.md"
     sent: list[str] = []
@@ -1923,6 +2027,49 @@ def selftest() -> int:
           not watcher.outbox
           and not (watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()))
     watcher.inbox_path.unlink(missing_ok=True)
+
+    # 17. own-pane absence is not death on the old 6-tick rule; only a grace
+    # of healthy snapshots with no sign of the pane stops the watcher. The
+    # own pane is absent from the allow-filtered set by construction (spawn
+    # appends children, never self), so the old rule fired on healthy
+    # watchers: foreman-stablepairs, 2026-12-05, scout settle missed.
+    real_refresh2 = watcher.refresh
+    watcher.refresh = lambda: None
+    watcher.subscribed = watcher.watched_ids()
+    watcher.own_seen_at = now()
+    watcher.pane_missing_grace = 600.0
+    for _ in range(10):
+        watcher.tick()
+    check("own pane absent under the grace keeps the watcher alive", not watcher.stop)
+    watcher.own_seen_at = now() - watcher.pane_missing_grace - 1
+    watcher.tick()
+    check("own pane absent past the grace stops the watcher", watcher.stop)
+    watcher.stop = False
+    watcher.own_seen_at = now()
+    watcher.refresh = real_refresh2
+
+    # 18. a restart reconciles a settle that landed while down instead of
+    # re-baselining it away: the persisted working status is the edge.
+    watcher.state_path.unlink(missing_ok=True)
+    seed("w9:pZ", "worker-restart", "working")
+    watcher._save_state()
+    restarted = Watcher(pane, "", allow=[])
+    restarted.state_path = watcher.state_path
+    restarted._load_state()
+    restarted.coalesce = 0.3
+    restarted.inbox_path = TMP / "wake-inbox.selftest.md"
+    sent2: list[str] = []
+    restarted.deliver = lambda message: sent2.append(message)
+
+    def landed() -> None:
+        restarted.panes = {"w9:pZ": {"name": "worker-restart", "status": "idle", "named": True}}
+
+    restarted.refresh = landed
+    restarted.reconcile()
+    check("restart announces a settle that landed while down",
+          len(sent2) == 1 and "worker-restart" in sent2[0],
+          f"{len(sent2)} prompt(s)")
+    restarted.state_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
