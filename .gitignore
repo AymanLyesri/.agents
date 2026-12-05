@@ -8,3 +8,5 @@
 /skills/herdr-orchestration/scripts/review-*.md
 !/skills/trader-ops/
 !/skills/trader-ops/**
+!/skills/herdr/
+!/skills/herdr/**
