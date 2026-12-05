@@ -1,7 +1,7 @@
 ---
 description: Reviews a diff or artifact against its stated intent
 mode: primary
-model: opencode/tinsel-alpha-free
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: edit
     resource: "*"

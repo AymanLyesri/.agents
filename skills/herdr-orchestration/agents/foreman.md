@@ -1,7 +1,7 @@
 ---
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
 mode: primary
-model: opencode/tinsel-alpha-free
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: edit
     resource: "*"
