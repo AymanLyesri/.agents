@@ -1,7 +1,7 @@
 ---
 description: Executes a scoped brief; implements, tests, reports evidence
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode/tinsel-alpha-free
 permissions:
   - action: skill
     resource: ponytail

@@ -1,7 +1,7 @@
 ---
 description: Plans before implementation; returns decisions, not code
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode/tinsel-alpha-free
 permissions:
   - action: edit
     resource: "*"
