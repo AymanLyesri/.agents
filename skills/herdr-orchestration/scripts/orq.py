@@ -1270,6 +1270,29 @@ class Watcher:
             self.flush_at = now() + self.coalesce
             log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
 
+    def family_record(self, name: str, registry: dict | None = None) -> dict | None:
+        """The registry record that owns this agent, most specific name first.
+
+        `reviewer-stablepairs-2` is the second attempt at a family, and
+        `stablepairs-2` can be a record of its own beside the retired
+        `stablepairs`. Stripping the numeric suffix unconditionally landed on
+        the retired parent and filed every settle of the live family as
+        "family retired, not delivered" (2026-12-05T12:13Z, reviewer wake
+        missed). A slice without its own record still falls back to the base
+        slug, which is why both names are tried.
+        """
+        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name)
+        if registry is None:
+            try:
+                registry = load_registry()
+            except OrqError:
+                return None
+        for slug in (stem, re.sub(r"-\d+$", "", stem)):
+            record = registry.get(slug)
+            if record is not None:
+                return record
+        return None
+
     def retired_family(self, name: str, registry: dict | None = None) -> bool:
         """The registry is the ledger: a family it no longer marks live is not news.
 
@@ -1279,13 +1302,7 @@ class Watcher:
         on one restarts work the owner already stopped. Only a record this
         session's own registry still marks live may reach the orchestrator.
         """
-        slug = re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name))
-        if registry is None:
-            try:
-                registry = load_registry()
-            except OrqError:
-                return False
-        record = registry.get(slug)
+        record = self.family_record(name, registry)
         # `shipped` is how a family ends on its own: the foreman writes the
         # report, marks the ledger, then goes idle. Treating it as retired
         # swallowed the one settle that says the work is done - foreman-universe
@@ -1299,14 +1316,9 @@ class Watcher:
             "shipped",
         )
 
-    def shipped_family(self, name: str) -> bool:
+    def shipped_family(self, name: str, registry: dict | None = None) -> bool:
         """The family closed itself: its report is the settle, not a step."""
-        slug = re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name))
-        try:
-            registry = load_registry()
-        except OrqError:
-            return False
-        record = registry.get(slug)
+        record = self.family_record(name, registry)
         return record is not None and record.get("stage") == "shipped"
 
     def should_speak(self, previous: str, status: str, name: str) -> bool | str:
@@ -1853,6 +1865,18 @@ def selftest() -> int:
     # `shipped` is the family ending by itself: its settle must be delivered.
     assert not watcher.retired_family("worker-zz", {"zz": {"stage": "shipped"}})
     assert not watcher.retired_family("worker-zz", {})
+    # A numbered family attempt is its own record: the retired parent must not
+    # swallow its settles (reviewer-stablepairs-2, 2026-12-05T12:13Z).
+    assert not watcher.retired_family(
+        "reviewer-zz-2", {"zz": {"stage": "retired"}, "zz-2": {"stage": "working"}})
+    assert watcher.retired_family(
+        "reviewer-zz-2", {"zz-2": {"stage": "retired"}})
+    assert watcher.retired_family(
+        "worker-zz-2", {"zz": {"stage": "retired"}})
+    assert watcher.shipped_family(
+        "foreman-zz-2", {"zz": {"stage": "retired"}, "zz-2": {"stage": "shipped"}})
+    assert not watcher.shipped_family(
+        "foreman-zz-2", {"zz": {"stage": "shipped"}, "zz-2": {"stage": "working"}})
     family: dict[str, str] = {}
     watcher.live_family = lambda slug: [
         {"name": name, "status": status} for name, status in family.items()
