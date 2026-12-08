@@ -346,6 +346,7 @@ def cmd_registry_set(args) -> int:
 
 def cmd_verify(args) -> int:
     refuse_leaf("run verify")
+    validate_slug(args.slug)
     data = load_registry()
     if args.slug not in data:
         raise OrqError(f"no such slug: {args.slug}")
@@ -596,6 +597,8 @@ def cmd_spawn(args) -> int:
         record.setdefault("agents", {})[name] = {"role": role}
         if role == "foreman" and getattr(args, "no_scope", None):
             record["no_scope_reason"] = args.no_scope
+            if slug != family and isinstance(registry.get(slug), dict):
+                registry[slug]["no_scope_reason"] = args.no_scope
 
     try:
         registry_update(mutate)
@@ -1165,6 +1168,8 @@ def cmd_retire(args) -> int:
         changed = registry_update(mutate_live)
     except OrqError as error:
         print(f"registry: {error}")
+        if child:
+            print(f"registry: {slug} closed; the family {family} stays as it is")
     else:
         if child:
             print(f"registry: {slug} closed; the family {family} stays as it is")

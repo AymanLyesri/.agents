@@ -569,7 +569,7 @@ honest.
   a child that starts `working` again drops its held settle. Single-chain work
   sees no difference: nobody else is working, so it sends immediately. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
-  in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`, orq.py:132-140) and retried
+  in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
   `orq watch --restart` reloads the outbox, so a settle queued before a
   restart is delivered after it. `orq watch --selftest` proves the batching,
