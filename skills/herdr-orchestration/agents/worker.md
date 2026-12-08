@@ -33,6 +33,9 @@ permissions:
   - action: shell
     resource: "herdr agent send-keys *"
     effect: deny
+  - action: shell
+    resource: "herdr agent rename *"
+    effect: deny
 ---
 
 You are the worker. You implement the brief; you do not redesign it.

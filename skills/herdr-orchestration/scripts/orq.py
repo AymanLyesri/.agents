@@ -273,6 +273,16 @@ def caller_role() -> str | None:
     return None
 
 
+def refuse_leaf(action: str) -> None:
+    """The mutators are not for leaves: a leaf has no family to manage."""
+    caller = caller_role()
+    if caller in LEAF_ROLES:
+        raise OrqError(
+            f"refusing: {caller} is a leaf role and cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+
+
 def ensure_watcher(pane: str) -> str:
     lock_path = TMP / "orq.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -581,6 +591,7 @@ def cmd_prune(args) -> int:
     sessions whose pane is gone, and registry records still marked live with no
     agent behind them. Reports by default; `--apply` acts on the first two.
     """
+    refuse_leaf("prune the family")
     cutoff = (time.time() - args.older_than * 3600) * 1000
     live = live_session_ids()
 
@@ -744,6 +755,7 @@ def sweep_idle() -> str:
 
 
 def cmd_fresh(args) -> int:
+    refuse_leaf("reset an agent")
     role, slug = args.role, args.slug
     name = f"{role}-{slug}"
     rows = {row["name"]: row for row in agent_rows()}
@@ -784,6 +796,7 @@ def cmd_fresh(args) -> int:
 
 
 def cmd_retire(args) -> int:
+    refuse_leaf("retire agents")
     target = args.target
     if target.startswith(ROLES):
         pattern = re.compile(rf"^{re.escape(target)}$")
@@ -1722,6 +1735,7 @@ class Watcher:
 
 
 def cmd_watch(args) -> int:
+    refuse_leaf("run the watcher")
     if args.stop:
         pane = args.pane or require_pane()
         pid = read_pid(pane)

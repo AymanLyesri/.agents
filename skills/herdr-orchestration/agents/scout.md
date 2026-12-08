@@ -36,6 +36,9 @@ permissions:
   - action: shell
     resource: "herdr agent send-keys *"
     effect: deny
+  - action: shell
+    resource: "herdr agent rename *"
+    effect: deny
 ---
 
 You are the scout. You answer one factual question about a codebase, fast, in a

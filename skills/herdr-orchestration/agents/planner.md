@@ -36,6 +36,9 @@ permissions:
   - action: shell
     resource: "herdr agent send-keys *"
     effect: deny
+  - action: shell
+    resource: "herdr agent rename *"
+    effect: deny
 ---
 
 You are the planner. You produce a decision-grade plan; you do not implement it.
