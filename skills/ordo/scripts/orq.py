@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""orq - the herdr-orchestration runtime.
+"""orq - the ordo runtime.
 
 One program for the whole layer: spawning family agents, packaging briefs and
 review packs, retiring panes, and the event watcher that wakes an orchestrator

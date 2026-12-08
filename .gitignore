@@ -2,10 +2,10 @@
 !/.gitignore
 !/skills/
 /skills/*
-!/skills/herdr-orchestration/
-!/skills/herdr-orchestration/**
-/skills/herdr-orchestration/scripts/*.log
-/skills/herdr-orchestration/scripts/review-*.md
+!/skills/ordo/
+!/skills/ordo/**
+/skills/ordo/scripts/*.log
+/skills/ordo/scripts/review-*.md
 !/skills/trader-ops/
 !/skills/trader-ops/**
 !/skills/herdr/

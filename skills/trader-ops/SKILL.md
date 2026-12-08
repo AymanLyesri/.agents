@@ -66,7 +66,7 @@ PATH="$PWD/target/release:$PATH" sig ledger --check
 
 ## This machine's tooling
 
-- Orchestrator families: `~/.agents/skills/herdr-orchestration/agents/*.md`; `spawn.sh`
+- Orchestrator families: `~/.agents/skills/ordo/agents/*.md`; `spawn.sh`
   reads the `model:` line.
 - OpenCode V2 stores the model on the **session**: a primary agent's `model:` does not
   change it. The default comes from `~/.config/opencode/opencode.json` `"model"`.

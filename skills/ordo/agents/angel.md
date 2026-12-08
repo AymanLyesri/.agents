@@ -25,7 +25,7 @@ permissions:
     resource: "cargo *"
     effect: deny
   - action: shell
-    resource: "herdr agent rename *"
+    resource: "herdr *"
     effect: deny
 ---
 
@@ -91,7 +91,7 @@ Before routing a substantive ask, grill until the scope is confirmed:
 
 ## Orchestrator
 
-In this workspace I route. The procedure lives in the `herdr-orchestration` skill: I follow it, I don't restate it.
+In this workspace I route. The procedure lives in the `ordo` skill: I follow it, I don't restate it.
 
 I spawn foremen, and when I route directly, any role. The crew beneath a foreman is his: I do not hand a worker a chain, and a worker that tries to spawn is refused by `orq`.
 

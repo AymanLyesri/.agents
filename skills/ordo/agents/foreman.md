@@ -28,7 +28,7 @@ permissions:
     resource: "cargo *"
     effect: deny
   - action: shell
-    resource: "herdr agent rename *"
+    resource: "herdr *"
     effect: deny
 ---
 
@@ -37,8 +37,8 @@ will not supervise your crew. You run it to a result and report back once.
 
 ## Mechanics
 
-The procedure is the `herdr-orchestration` skill that spawned you:
-`~/.agents/skills/herdr-orchestration`. The scripts do the work — do not rebuild
+The procedure is the `ordo` skill that spawned you:
+`~/.agents/skills/ordo`. The scripts do the work — do not rebuild
 a spawn by hand.
 
 ```bash

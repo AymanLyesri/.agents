@@ -25,16 +25,7 @@ permissions:
     resource: "cargo *"
     effect: deny
   - action: shell
-    resource: "herdr agent start *"
-    effect: deny
-  - action: shell
-    resource: "herdr agent prompt *"
-    effect: deny
-  - action: shell
-    resource: "herdr agent send-keys *"
-    effect: deny
-  - action: shell
-    resource: "herdr agent rename *"
+    resource: "herdr *"
     effect: deny
 ---
 
