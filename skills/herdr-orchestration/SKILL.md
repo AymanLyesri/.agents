@@ -169,7 +169,7 @@ ends up trusting your grep instead of the file.
 them. A foreman who rebuilds a spawn by hand is how a pane ends up outside
 the watch list.
 
-**The deliverable path is written once, at close.** `/tmp/opencode/out/<name>.md`
+**The deliverable path is written once, at close.** `~/.local/state/angel/out/<name>.md`
 is the result; a running commentary goes to `<name>.progress.md`. The orchestrator's
 watcher treats the first file as a finished answer, so a provisional report written
 to it reads as a task that is done. If he must stop mid-task, the progress file
@@ -539,7 +539,7 @@ honest.
   a child that starts `working` again drops its held settle. Single-chain work
   sees no difference: nobody else is working, so it sends immediately. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
-  in an outbox persisted at `/tmp/opencode/wake-inbox.<pane>.md` and retried
+  in an outbox persisted at `~/.local/state/angel/wake-inbox.<pane>.md` and retried
   until the prompt lands; a report is marked announced only after delivery.
   `orq watch --restart` reloads the outbox, so a settle queued before a
   restart is delivered after it. `orq watch --selftest` proves the batching,
@@ -553,10 +553,10 @@ fallback, not the default: it costs a process per tick and adds up to a minute o
 latency for a notification the socket gives you immediately.
 
 Read the result when you need it or the user asks. The child writes its report
-to `/tmp/opencode/out/<agent-name>.md`; read its first 20 lines, not the pane:
+to `~/.local/state/angel/out/<agent-name>.md`; read its first 20 lines, not the pane:
 
 ```bash
-head -20 /tmp/opencode/out/worker-3dchart.md    # the summary the wake quoted
+head -20 ~/.local/state/angel/out/worker-3dchart.md    # the summary the wake quoted
 herdr agent read worker-3dchart --source recent-unwrapped --lines 40  # only if that is not enough
 ```
 
@@ -611,9 +611,9 @@ you can see what it did not look at. Where it says `recalled`, go measure.
 
 ## Briefs
 
-A brief is a file, not a message. Compose it in `/tmp/opencode/briefs/<agent-name>.md`
-and dispatch the path; the body then costs you 60 bytes per turn instead of its
-own size. `orq brief` allocates the file and appends the report section
+A brief is a file, not a message. Compose it in `~/.local/state/angel/briefs/<agent-name>.md`
+(`$ORQ_TMP` moves the root) and dispatch the path; the body then costs you 60 bytes
+per turn instead of its own size. `orq brief` allocates the file and appends the report section
 below, so the convention never has to be remembered at dispatch time.
 
 A brief is not a vibe. Give the agent three parts:
@@ -669,8 +669,8 @@ mid-commit, land the tail yourself.
 ## Review
 
 Send `reviewer-<slug>` the pack's path, not the diff's text. `orq reviewpack
-<slug> [rev]` writes the change to `/tmp/opencode/review/<slug>.md`; dispatch
-`"Read /tmp/opencode/review/<slug>.md ..."` so the diff stays in the reviewer's
+<slug> [rev]` writes the change to `~/.local/state/angel/review/<slug>.md`; dispatch
+`"Read ~/.local/state/angel/review/<slug>.md ..."` so the diff stays in the reviewer's
 session and never in yours. Ask for correctness, security and architecture, with
 corrections on concrete findings only. A review that says "looks good" without
 reading the diff is not a review.

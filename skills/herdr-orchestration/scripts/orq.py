@@ -39,12 +39,16 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 AGENTS = SKILL / "agents"
-TMP = Path("/tmp/opencode")
-LOG = TMP / "herdr-watch.log"
+# The control plane lives on durable storage; only the watcher log stays in
+# /tmp. LEGACY is the fallback root for files written before the move, so the
+# watcher running now keeps working until it restarts.
+TMP = Path(os.environ.get("ORQ_TMP") or Path.home() / ".local/state/angel")
+LEGACY = Path("/tmp/opencode")
+LOG = LEGACY / "herdr-watch.log"
 OUT = TMP / "out"
 BRIEFS = TMP / "briefs"
 REVIEWS = TMP / "review"
-STATE = Path.home() / ".local/state/angel/tasks.json"
+STATE = TMP / "tasks.json"
 SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
 ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
 # The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
@@ -125,20 +129,38 @@ def pane_slug(pane: str) -> str:
     return pane.replace(":", "-")
 
 
+def control_file(name: str) -> Path:
+    """A per-pane control file: the legacy one while it exists, else the new root.
+
+    The watcher running now holds the old paths in memory until it restarts, so
+    reads and writes stay on the legacy file it knows. Nothing migrates it away:
+    `watch --restart` only unlinks the pid file, as it always did.
+    """
+    legacy = LEGACY / name
+    return legacy if legacy.exists() else TMP / name
+
+
+def input_file(root: Path, name: str) -> Path:
+    """A file written under the new root, read from the legacy copy if absent."""
+    path = root / name
+    legacy = LEGACY / root.name / name
+    return legacy if not path.exists() and legacy.exists() else path
+
+
 def list_file(pane: str) -> Path:
-    return TMP / f"herdr-watch-panes.{pane_slug(pane)}"
+    return control_file(f"herdr-watch-panes.{pane_slug(pane)}")
 
 
 def pid_file(pane: str) -> Path:
-    return TMP / f"herdr-watch.{pane_slug(pane)}.pid"
+    return control_file(f"herdr-watch.{pane_slug(pane)}.pid")
 
 
 def inbox_file(pane: str) -> Path:
-    return TMP / f"wake-inbox.{pane_slug(pane)}.md"
+    return control_file(f"wake-inbox.{pane_slug(pane)}.md")
 
 
 def state_file(pane: str) -> Path:
-    return TMP / f"herdr-watch-state.{pane_slug(pane)}.json"
+    return control_file(f"herdr-watch-state.{pane_slug(pane)}.json")
 
 
 def read_allow(pane: str) -> list[str]:
@@ -426,7 +448,7 @@ def cmd_dispatch(args) -> int:
             print(f"refusing: {caller} is a leaf and does not drive another agent. "
                   f"Only {' and '.join(SPAWNERS)} dispatch; report the need upward.")
             return 1
-    brief = BRIEFS / f"{name}.md"
+    brief = input_file(BRIEFS, f"{name}.md")
     if not brief.exists():
         print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")
         return 2
@@ -583,7 +605,7 @@ def cmd_prune(args) -> int:
     except (OrqError, KeyError, TypeError):
         live_panes = set()
     stale_entries = 0
-    for path in sorted(TMP.glob("herdr-watch-panes.*")):
+    for path in sorted({*TMP.glob("herdr-watch-panes.*"), *LEGACY.glob("herdr-watch-panes.*")}):
         try:
             lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
         except OSError:
@@ -689,7 +711,7 @@ def cmd_prune(args) -> int:
     except (OrqError, KeyError, TypeError):
         now_live = live_panes
     pruned = 0
-    for path in sorted(TMP.glob("herdr-watch-panes.*")):
+    for path in sorted({*TMP.glob("herdr-watch-panes.*"), *LEGACY.glob("herdr-watch-panes.*")}):
         try:
             lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
         except OSError:
@@ -1077,7 +1099,7 @@ class Watcher:
     # -- report files --------------------------------------------------------
 
     def report_head(self, name: str) -> dict | None:
-        path = OUT / f"{name}.md"
+        path = input_file(OUT, f"{name}.md")
         try:
             stat = path.stat()
         except OSError:
@@ -1878,6 +1900,7 @@ def selftest() -> int:
     quiet net, the `-2` slice suffix, snapshot reconciliation, and one announce
     per report. Port them before changing the daemon.
     """
+    OUT.mkdir(parents=True, exist_ok=True)
     for name in ("foreman-solo", "foreman-stall", "foreman-report", "foreman-stale",
                  "foreman-quiet", "foreman-busy", "foreman-sliced", "foreman-report2",
                  "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d"):
