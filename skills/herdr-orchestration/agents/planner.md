@@ -1,7 +1,7 @@
 ---
 description: Plans before implementation; returns decisions, not code
 mode: primary
-model: opencode/subq-savant-1.4-free
+model: opencode/muse-ember-1.1-free
 permissions:
   - action: edit
     resource: "*"

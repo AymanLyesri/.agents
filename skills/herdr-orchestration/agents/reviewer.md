@@ -1,7 +1,7 @@
 ---
 description: Reviews a diff or artifact against its stated intent
 mode: primary
-model: opencode/subq-savant-1.4-free
+model: opencode/muse-ember-1.1-free
 permissions:
   - action: edit
     resource: "*"

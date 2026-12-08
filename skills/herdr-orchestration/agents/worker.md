@@ -1,7 +1,7 @@
 ---
 description: Executes a scoped brief; implements, tests, reports evidence
 mode: primary
-model: opencode/subq-savant-1.4-free
+model: opencode/muse-ember-1.1-free
 permissions:
   - action: skill
     resource: ponytail

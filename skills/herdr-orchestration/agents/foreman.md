@@ -1,7 +1,7 @@
 ---
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
 mode: primary
-model: opencode/subq-savant-1.4-free
+model: opencode/muse-ember-1.1-free
 permissions:
   - action: edit
     resource: "*"
@@ -26,6 +26,9 @@ permissions:
     effect: deny
   - action: shell
     resource: "cargo *"
+    effect: deny
+  - action: shell
+    resource: "herdr agent rename *"
     effect: deny
 ---
 
