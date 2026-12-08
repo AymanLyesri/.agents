@@ -228,10 +228,63 @@ def load_registry() -> dict:
 
 
 def save_registry(data: dict) -> None:
-    tmp = STATE.with_suffix(".json.tmp")
+    tmp = STATE.with_name(f"{STATE.name}.{os.getpid()}.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(STATE)
+
+
+@contextlib.contextmanager
+def registry_lock():
+    lock_path = TMP / "registry.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("a")
+    except OSError as error:
+        # A read-only TMP must not kill a reader (get/status); writers fail at save.
+        print(f"orq: warning: registry lock unavailable ({lock_path}: {error})", file=sys.stderr)
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def cmd_registry_get(args) -> int:
+    with registry_lock():
+        data = load_registry()
+    if args.slug not in data:
+        raise OrqError(f"no such slug: {args.slug}")
+    record = data[args.slug]
+    if args.key is None:
+        value = record
+    elif not isinstance(record, dict) or args.key not in record:
+        raise OrqError(f"no such key: {args.slug}.{args.key}")
+    else:
+        value = record[args.key]
+    print(json.dumps(value, indent=2))
+    return 0
+
+
+def cmd_registry_set(args) -> int:
+    try:
+        value = json.loads(args.value)
+    except json.JSONDecodeError as error:
+        raise OrqError(f"invalid JSON value: {error}") from error
+    with registry_lock():
+        data = load_registry()
+        if args.slug not in data:
+            raise OrqError(f"no such slug: {args.slug}")
+        record = data[args.slug]
+        if not isinstance(record, dict):
+            raise OrqError(f"registry record is not an object: {args.slug}")
+        record[args.key] = value
+        try:
+            save_registry(data)
+        except OSError as error:
+            raise OrqError(f"registry unwritable: {STATE}: {error}") from error
+    print(f"set {args.slug}.{args.key}")
+    return 0
 
 
 # --- one-shot commands ------------------------------------------------------
@@ -379,14 +432,15 @@ def cmd_spawn(args) -> int:
     # The watcher drops a settle from any family the registry does not mark live,
     # so spawn has to write the record it is about to depend on.
     try:
-        registry = load_registry()
-        # A slice (`3dchart-2`) is the same family: its record is the family's,
-        # and its agent lives in that record's agents map under the full name.
-        family = re.sub(r"-\d+$", "", slug)
-        record = registry.setdefault(family, {"task": "", "created": iso()})
-        record["stage"] = "working"
-        record.setdefault("agents", {})[name] = {"role": role}
-        save_registry(registry)
+        with registry_lock():
+            registry = load_registry()
+            # A slice (`3dchart-2`) is the same family: its record is the family's,
+            # and its agent lives in that record's agents map under the full name.
+            family = re.sub(r"-\d+$", "", slug)
+            record = registry.setdefault(family, {"task": "", "created": iso()})
+            record["stage"] = "working"
+            record.setdefault("agents", {})[name] = {"role": role}
+            save_registry(registry)
     except OrqError as error:
         print(f"registry: {error}")
     print(f"spawned {name} pane={pane_id}")
@@ -437,6 +491,8 @@ def cmd_brief(args) -> int:
     # (scout-stablepairs, 2026-12-05).
     body += report_convention(report)
     body += SHELL_RULE
+    if report.exists():
+        report.replace(report.with_suffix(".prev.md"))
     brief.write_text(body)
 
     print(f"brief:  {brief} ({len(body)} B)")
@@ -832,19 +888,20 @@ def cmd_retire(args) -> int:
     rows = [row for row in agent_rows(self_ws() or None) if pattern.match(row["name"])]
     if not rows:
         # A thread whose panes are already gone still needs closing in the record.
-        try:
-            registry = load_registry()
-        except OrqError:
-            registry = {}
-        if child:
-            print(f"no live agents; {slug} is a child, the family stays as it is")
-            return 0
-        if slug in registry and registry[slug].get("stage") != "retired":
-            registry[slug]["stage"] = "retired"
-            registry[slug]["retired"] = iso()
-            save_registry(registry)
-            print(f"no live agents; registry: {slug} -> retired")
-            return 0
+        with registry_lock():
+            try:
+                registry = load_registry()
+            except OrqError:
+                registry = {}
+            if child:
+                print(f"no live agents; {slug} is a child, the family stays as it is")
+                return 0
+            if slug in registry and registry[slug].get("stage") != "retired":
+                registry[slug]["stage"] = "retired"
+                registry[slug]["retired"] = iso()
+                save_registry(registry)
+                print(f"no live agents; registry: {slug} -> retired")
+                return 0
         print(f"no agents match {pattern.pattern}")
         return 1
     busy = [row for row in rows if row.get("agent_status") in ("working", "blocked")]
@@ -879,18 +936,19 @@ def cmd_retire(args) -> int:
         if gone:
             print(f"sessions deleted: {gone} (keep them next time with --keep-sessions)")
 
-    try:
-        registry = load_registry()
-    except OrqError as error:
-        print(f"registry: {error}")
-    else:
-        if child:
-            print(f"registry: {slug} closed; the family {family} stays as it is")
-        elif slug in registry:
-            registry[slug]["stage"] = "retired"
-            registry[slug]["retired"] = iso()
-            save_registry(registry)
-            print(f"registry: {slug} -> retired")
+    with registry_lock():
+        try:
+            registry = load_registry()
+        except OrqError as error:
+            print(f"registry: {error}")
+        else:
+            if child:
+                print(f"registry: {slug} closed; the family {family} stays as it is")
+            elif slug in registry:
+                registry[slug]["stage"] = "retired"
+                registry[slug]["retired"] = iso()
+                save_registry(registry)
+                print(f"registry: {slug} -> retired")
     return 0
 
 
@@ -2304,6 +2362,18 @@ def main(argv: list[str] | None = None) -> int:
 
     doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
     doctor.set_defaults(func=cmd_doctor)
+
+    registry = sub.add_parser("registry", help="read or update one registry record (locked)")
+    regsub = registry.add_subparsers(dest="registry_command", required=True)
+    reg_get = regsub.add_parser("get", help="print a record, or one key of it, as JSON")
+    reg_get.add_argument("slug")
+    reg_get.add_argument("key", nargs="?", default=None)
+    reg_get.set_defaults(func=cmd_registry_get)
+    reg_set = regsub.add_parser("set", help="set one field of a record from a JSON value")
+    reg_set.add_argument("slug")
+    reg_set.add_argument("key")
+    reg_set.add_argument("value", metavar="json-value")
+    reg_set.set_defaults(func=cmd_registry_set)
 
     args = parser.parse_args(argv)
     try:
