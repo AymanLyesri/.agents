@@ -218,7 +218,12 @@ def load_registry() -> dict:
                 del agents[key]
                 changed = True
     if changed:
-        save_registry(data)
+        try:
+            save_registry(data)
+        except OSError as error:
+            # A read-only registry must not kill a reader: the migrated dict
+            # still works in memory, it just is not persisted.
+            print(f"orq: warning: registry migration not saved ({STATE}: {error})", file=sys.stderr)
     return data
 
 
@@ -466,9 +471,14 @@ def cmd_dispatch(args) -> int:
         print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")
         return 2
     try:
-        record = load_registry().get(args.slug)
+        registry = load_registry()
     except OrqError:
         record = None
+    else:
+        # A slice (`3dchart-2`) keys on its family record, as `family_record` does.
+        record = registry.get(args.slug)
+        if record is None:
+            record = registry.get(re.sub(r"-\d+$", "", args.slug))
     if record is not None and record.get("stage") not in ("planning", "working", "review", "shipped"):
         print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
               f"spawn it first:\n  orq spawn {args.role} {args.slug}")
