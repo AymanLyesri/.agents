@@ -2,6 +2,7 @@
 description: Plans before implementation; returns decisions, not code
 mode: primary
 model: opencode/muse-ember-1.1-free
+thinking: max
 permissions:
   - action: edit
     resource: "*"

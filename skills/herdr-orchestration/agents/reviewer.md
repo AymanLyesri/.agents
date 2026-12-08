@@ -2,6 +2,7 @@
 description: Reviews a diff or artifact against its stated intent
 mode: primary
 model: opencode/muse-ember-1.1-free
+thinking: max
 permissions:
   - action: edit
     resource: "*"
