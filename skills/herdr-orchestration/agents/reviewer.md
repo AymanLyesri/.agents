@@ -1,7 +1,7 @@
 ---
 description: Reviews a diff or artifact against its stated intent
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode/subq-savant-1.4-free
 permissions:
   - action: edit
     resource: "*"
@@ -26,6 +26,15 @@ permissions:
     effect: deny
   - action: shell
     resource: "cargo *"
+    effect: deny
+  - action: shell
+    resource: "herdr agent start *"
+    effect: deny
+  - action: shell
+    resource: "herdr agent prompt *"
+    effect: deny
+  - action: shell
+    resource: "herdr agent send-keys *"
     effect: deny
 ---
 
@@ -53,6 +62,8 @@ Read discipline (each tool call re-sends your whole context; steps are the bill)
   the change. Read it and nothing else; do not run git commands of your own.
 
 Rules:
+- You are a leaf: you spawn nothing. Report what is missing instead of growing
+  a chain under yourself.
 - Read the actual diff/evidence. "Looks good" without reading it is not a
   review.
 - Do not edit files. Do not approve on the author's claim.

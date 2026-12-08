@@ -47,6 +47,11 @@ REVIEWS = TMP / "review"
 STATE = Path.home() / ".local/state/angel/tasks.json"
 SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
 ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
+# The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
+# A leaf that spawns is how a worker grows its own chain and a pane nobody
+# briefed appears. `orq spawn` refuses it; the agent name carries the role.
+SPAWNERS = ("angel", "foreman")
+LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
 
 COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
 QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
@@ -214,6 +219,24 @@ def agent_rows(ws: str | None = None) -> list[dict]:
     return rows
 
 
+def caller_role() -> str | None:
+    """The role in this pane's agent name, or None when it carries none.
+
+    `orq spawn` names every agent `<role>-<slug>`, so the prefix before the
+    first dash is the role. The orchestrator's own pane has no agent name and
+    a hand-started one may be named anything: None is not refused, because a
+    guard that cannot see the caller is not a reason to block it.
+    """
+    pane = self_pane()
+    if not pane:
+        return None
+    for row in agent_rows():
+        if row.get("pane_id") == pane:
+            name = row.get("name") or ""
+            return name.split("-", 1)[0] or None
+    return None
+
+
 def ensure_watcher(pane: str) -> str:
     lock_path = TMP / "orq.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,6 +262,14 @@ def cmd_spawn(args) -> int:
     role, slug = args.role, args.slug
     if role not in ROLES:
         raise OrqError(f"role must be one of {', '.join(ROLES)}")
+    caller = caller_role()
+    if caller in LEAF_ROLES:
+        raise OrqError(
+            f"refusing: {caller} is a leaf role and spawns nothing. "
+            f"Only {' and '.join(SPAWNERS)} spawn agents; report the need upward."
+        )
+    if role == "foreman" and caller == "foreman":
+        raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
     name = f"{role}-{slug}"
     if any(row["name"] == name for row in agent_rows()):
         print(f"exists: {name}")
@@ -374,6 +405,13 @@ def cmd_dispatch(args) -> int:
     non-zero exit, not a sentence.
     """
     name = f"{args.role}-{args.slug}"
+    caller = caller_role()
+    if caller in LEAF_ROLES:
+        own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not drive another agent. "
+                  f"Only {' and '.join(SPAWNERS)} dispatch; report the need upward.")
+            return 1
     brief = BRIEFS / f"{name}.md"
     if not brief.exists():
         print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")

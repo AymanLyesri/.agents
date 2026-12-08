@@ -147,6 +147,17 @@ escalation. A foreman who asks Angel which slice to cut first has misread the jo
 and nothing above himself. Recursion is an unattributable bill and a pane nobody
 can read. Any number of foremen run side by side; that is the point.
 
+**Only Angel and a foreman spawn.** The family is two levels, so
+`planner`, `worker`, `reviewer` and `scout` are leaves: a leaf that spawns is how
+a worker grows its own chain and a pane nobody briefed appears. A foreman never
+spawns a foreman. This is enforced, not just written: `orq spawn` reads the
+caller's agent name and refuses a leaf (and refuses a foreman spawning a
+foreman). The name carries the role because `orq spawn` names every agent
+`<role>-<slug>`; an unnamed pane, like Angel's, is not refused. `herdr agent
+start` called directly would bypass `orq`, so the leaf profiles also deny
+`herdr agent start|prompt|send-keys` at the shell: the guard makes the mistake
+impossible, the prose makes it unattractive.
+
 **Brief him like a task, not like a step.** Decisions, boundaries, the worktree
 you created for him, the acceptance command and what green looks like. No dossier:
 gathering facts is his scout's job, and a dossier from the wrong pane is how he
@@ -681,8 +692,8 @@ Role profiles are the single source of truth in this repo:
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
 a family *works on*. Any number of families share the same three profiles.
-All roles pin `opencode-go/deepseek-v4.1-flash`; planner and reviewer deny edits; the reviewer is
-effectively read-only. `worker` executes; `angel` carries the orchestrator's
+All roles pin `opencode/subq-savant-1.4-free`; planner and reviewer deny
+edits; the reviewer is effectively read-only. `worker` executes; `angel` carries the orchestrator's
 soul and role.
 
 ```bash
@@ -711,6 +722,7 @@ casually mid-task; model identity is part of the contract you rely on.
 | "The old attempt is close enough to continue" | Abandoned or failed means fresh: `-2`. Re-litigating a dead plan is paid twice. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
 | "Four foremen at once, why not" | The cap is three. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
+| "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it. |
 | "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |

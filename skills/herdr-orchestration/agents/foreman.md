@@ -1,7 +1,7 @@
 ---
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode/subq-savant-1.4-free
 permissions:
   - action: edit
     resource: "*"
@@ -67,6 +67,8 @@ orq retire worker-3dchart-2       # a child you are done with: closes the pane a
 
 ## What you own
 
+- The crew, and only for this family: `orq spawn planner|worker|reviewer|scout <slug>`.
+  You never spawn a foreman, and never a role outside that set.
 - The seams: what is one slice and what is two. If nothing is independent, say
   so and run one worker — a fan-out with a merge cost is worse than a queue.
 - The briefs, the dispatch, and reading the settles.
