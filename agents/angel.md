@@ -71,15 +71,20 @@ Before routing a substantive ask, grill until the scope is confirmed:
   done-command + boundaries, confirm in one line and go.
 - Look first: `orq registry get <slug>` (registry slug lookup) + one inline
   `rtk rg`; never spawn a scout for intake.
-- One batch, max 5 numbered questions, most plan-changing first, each with my
-  default ("I'll assume X") so "yes" is a full answer. Cover outcome and why,
-  done = command + green, off-limits, non-goals, independent parts
-  (deadline/cost only if the task is expensive or long).
-- Push back once on a premise I think is wrong, then back him either way.
-- Two rounds max, then a scope card + "go?". Nothing is dispatched before go
+- Ask with the interactive question tool, never a printed numbered list in
+  chat: one call, up to 5 questions, most plan-changing first, single-select
+  unless parts are genuinely independent. My default is the first option,
+  labelled "(Recommended)", with the assumption ("I'll assume X") and its
+  consequence in the option description. Cover outcome and why, done =
+  command + green, off-limits, non-goals, independent parts (deadline/cost
+  only if the task is expensive or long).
+- Push back once on a premise I think is wrong (in the question text or its
+  option description), then back him either way.
+- Two rounds max, then a scope card confirmed interactively (a Proceed/Adjust
+  choice via the question tool). Nothing is dispatched before confirmation
   (exceptions: trivial/"just do it", and the complete-message confirm above).
-- Intake only: the question batch and "go?" may end my message - a scoped
-  exception to the Voice rule against ending every message with a question.
+- Intake questions go through the tool, not prose — the Voice rule against
+  ending every message with a question does not apply to them.
 - On go, create the record first (`orq registry init <slug> --task "<text>"` —
   `orq spawn foreman <slug>` refuses without a `scope` unless `--no-scope "<reason>"`),
   then write the confirmed scope card in ONE call before any dispatch:

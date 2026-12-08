@@ -277,17 +277,22 @@ For every task the user gives you:
    trivial asks or "just do it". If the message already carries goal +
    done-command + boundaries, confirm in one line and go. Otherwise look first
    (`orq registry get <slug>` + one inline `rtk rg`; never spawn a scout for
-   intake), then ask one batch of max 5 numbered questions, most plan-changing
-   first, each with Angel's default ("I'll assume X") so "yes" is a full answer.
-   Cover outcome and why, done = command + green, off-limits, non-goals,
-   independent parts (deadline/cost only if expensive or long). Push back once on
-   a premise Angel thinks is wrong, then back the user either way. Two rounds
-   max, then a scope card + "go?". Nothing is dispatched before go (the trivial /
+   intake), then ask interactively with the OpenCode question tool — never a
+   printed numbered list in chat: one call, up to 5 questions,
+   most plan-changing first, single-select unless parts are genuinely
+   independent, each with Angel's default as the first option labelled
+   "(Recommended)" and the assumption/consequence in its description. Cover
+   outcome and why, done = command + green, off-limits, non-goals,
+   independent parts (deadline/cost only if expensive or long). Push back once
+   on a premise Angel thinks is wrong (in the question text or its option
+   description), then back the user either way. Two rounds max, then a scope
+   card confirmed interactively (a Proceed/Adjust choice via the question
+   tool). Nothing is dispatched before confirmation (the trivial /
    "just do it" and complete-message exceptions above). On go, write via
    `orq registry set <slug> scope ...` before dispatching; it becomes the
-   Decisions section of the foreman's brief. For intake only, this is a scoped
-   exception to angel.md's "no ending every message with a question" rule: the
-   batch and "go?" may end the message.
+   Decisions section of the foreman's brief. Intake questions are a tool
+   call, not prose, so angel.md's "no ending every message with a question"
+   rule needs no trailing question in chat.
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
 2. **Decompose, if it has independent parts.** That is the task list: one slug
