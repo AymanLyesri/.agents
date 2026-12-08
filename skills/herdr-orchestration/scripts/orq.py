@@ -375,7 +375,10 @@ def cmd_spawn(args) -> int:
     # so spawn has to write the record it is about to depend on.
     try:
         registry = load_registry()
-        record = registry.setdefault(slug, {"task": "", "created": iso()})
+        # A slice (`3dchart-2`) is the same family: its record is the family's,
+        # and its agent lives in that record's agents map under the full name.
+        family = re.sub(r"-\d+$", "", slug)
+        record = registry.setdefault(family, {"task": "", "created": iso()})
         record["stage"] = "working"
         record.setdefault("agents", {})[name] = {"role": role}
         save_registry(registry)
@@ -466,7 +469,7 @@ def cmd_dispatch(args) -> int:
         record = load_registry().get(args.slug)
     except OrqError:
         record = None
-    if record is not None and record.get("stage") not in ("planning", "working", "review"):
+    if record is not None and record.get("stage") not in ("planning", "working", "review", "shipped"):
         print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
               f"spawn it first:\n  orq spawn {args.role} {args.slug}")
         return 1
