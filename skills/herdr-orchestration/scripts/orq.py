@@ -179,11 +179,25 @@ def read_pid(pane: str) -> int | None:
 
 def load_registry() -> dict:
     try:
-        return json.loads(STATE.read_text())
+        data = json.loads(STATE.read_text())
     except FileNotFoundError:
         return {}
     except (OSError, json.JSONDecodeError) as error:
         raise OrqError(f"registry unreadable: {STATE}: {error}") from error
+    # `agents` is keyed by agent name; the legacy form was role -> name.
+    changed = False
+    for record in data.values():
+        agents = record.get("agents") if isinstance(record, dict) else None
+        if not isinstance(agents, dict):
+            continue
+        for key, value in list(agents.items()):
+            if key in ROLES and isinstance(value, str):
+                agents[value] = agents.get(value) or {"role": key}
+                del agents[key]
+                changed = True
+    if changed:
+        save_registry(data)
+    return data
 
 
 def save_registry(data: dict) -> None:
@@ -331,7 +345,7 @@ def cmd_spawn(args) -> int:
         registry = load_registry()
         record = registry.setdefault(slug, {"task": "", "created": iso()})
         record["stage"] = "working"
-        record.setdefault("agents", {})[role] = name
+        record.setdefault("agents", {})[name] = {"role": role}
         save_registry(registry)
     except OrqError as error:
         print(f"registry: {error}")

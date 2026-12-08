@@ -81,7 +81,8 @@ record per slug:
 
 `agents` is keyed by **agent name**, so a sliced worker, a second scout or a
 child you spawned yourself needs no schema change. Records written as
-`role -> name` are legacy: readable, and rewritten when you touch them.
+`role -> name` are legacy: readable, and migrated to the name-keyed form when
+the registry is loaded.
 
 Update `stage` on every transition (`planning` → `working` → `review` →
 `shipped` | `abandoned` | `retired`), and `outcome` when the task closes. Write
