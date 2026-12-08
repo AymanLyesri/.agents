@@ -127,8 +127,8 @@ never retire leaks disk and clutter for every slice it ever ran. `orq prune`
 reports what is loose - agent sessions with no live agent, idle agents whose
 slug is not a live record, watch-list entries for panes that are gone - and
 `--apply` deletes the sessions and prunes the lists, while `--close-orphans`
-also closes the panes. It never touches a working agent or a family marked
-`planning`/`working`/`review`, and it prints everything before it acts.
+also closes the panes. It never touches a working agent, and it prints
+everything before it acts.
 
 ## Foreman (one per task)
 

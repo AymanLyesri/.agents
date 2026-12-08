@@ -633,11 +633,11 @@ def cmd_prune(args) -> int:
     busy = {
         re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"]))
         for row in agents
-        if row.get("agent_status") == "working"
+        if row.get("agent_status") in ("working", "blocked")
     }
     orphans: dict[str, list[dict]] = {}
     for row in agents:
-        if row.get("agent_status") == "working":
+        if row.get("agent_status") in ("working", "blocked"):
             continue  # busy is not orphaned, whatever the registry says
         slug = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"])
         slug = re.sub(r"-\d+$", "", slug)
@@ -834,10 +834,10 @@ def cmd_retire(args) -> int:
             return 0
         print(f"no agents match {pattern.pattern}")
         return 1
-    working = [row for row in rows if row.get("agent_status") == "working"]
-    if working and not args.force:
-        print("refusing: still working (re-run with --force if you mean it):")
-        for row in working:
+    busy = [row for row in rows if row.get("agent_status") in ("working", "blocked")]
+    if busy and not args.force:
+        print("refusing: still working or blocked (re-run with --force if you mean it):")
+        for row in busy:
             print(f"  {row['name']} {row['pane_id']}")
         return 1
 
