@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,7 @@ ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
 # briefed appears. `orq spawn` refuses it; the agent name carries the role.
 SPAWNERS = ("angel", "foreman")
 LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
+SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
 
 COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
 QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
@@ -207,7 +209,7 @@ def load_registry() -> dict:
     except (OSError, json.JSONDecodeError) as error:
         raise OrqError(f"registry unreadable: {STATE}: {error}") from error
     # `agents` is keyed by agent name; the legacy form was role -> name.
-    changed = False
+    # Migration is in-memory only; the next locked registry_update persists it.
     for record in data.values():
         agents = record.get("agents") if isinstance(record, dict) else None
         if not isinstance(agents, dict):
@@ -216,14 +218,6 @@ def load_registry() -> dict:
             if key in ROLES and isinstance(value, str):
                 agents[value] = agents.get(value) or {"role": key}
                 del agents[key]
-                changed = True
-    if changed:
-        try:
-            save_registry(data)
-        except OSError as error:
-            # A read-only registry must not kill a reader: the migrated dict
-            # still works in memory, it just is not persisted.
-            print(f"orq: warning: registry migration not saved ({STATE}: {error})", file=sys.stderr)
     return data
 
 
@@ -250,9 +244,60 @@ def registry_lock():
         yield
 
 
-def cmd_registry_get(args) -> int:
+def registry_update(mutate):
+    """Run mutate(data) under the registry lock; save only if mutate returns. Returns mutate's result."""
     with registry_lock():
         data = load_registry()
+        result = mutate(data)
+        try:
+            save_registry(data)
+        except OSError as error:
+            raise OrqError(f"registry unwritable: {STATE}: {error}") from error
+        return result
+
+
+def validate_slug(slug: str) -> None:
+    if not SLUG_RE.match(slug):
+        raise OrqError(f"refusing: invalid slug {slug!r}: must match ^[a-z0-9]{{4,16}}(v\\d+)?(-\\d+)?$")
+
+
+def git_head(worktree) -> str | None:
+    if not worktree:
+        return None
+    try:
+        proc = run(["git", "-C", str(worktree), "rev-parse", "HEAD"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    head = (proc.stdout or "").strip()
+    return head or None if proc.returncode == 0 else None
+
+
+def git_dirty(worktree) -> bool:
+    if not worktree:
+        return False
+    try:
+        proc = run(["git", "-C", str(worktree), "status", "--porcelain"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+def cmd_registry_init(args) -> int:
+    refuse_leaf("create a registry record")
+    validate_slug(args.slug)
+
+    def mutate(data):
+        if args.slug in data:
+            raise OrqError(f"refusing: registry record already exists: {args.slug}")
+        data[args.slug] = {"task": args.task, "stage": "planning", "created": iso(), "agents": {}}
+
+    registry_update(mutate)
+    print(f"init {args.slug}")
+    return 0
+
+
+def cmd_registry_get(args) -> int:
+    data = load_registry()
     if args.slug not in data:
         raise OrqError(f"no such slug: {args.slug}")
     record = data[args.slug]
@@ -267,24 +312,87 @@ def cmd_registry_get(args) -> int:
 
 
 def cmd_registry_set(args) -> int:
+    refuse_leaf("set a registry field")
     try:
         value = json.loads(args.value)
     except json.JSONDecodeError as error:
         raise OrqError(f"invalid JSON value: {error}") from error
-    with registry_lock():
-        data = load_registry()
+    force = getattr(args, "force", False)
+
+    def mutate(data):
         if args.slug not in data:
             raise OrqError(f"no such slug: {args.slug}")
         record = data[args.slug]
         if not isinstance(record, dict):
             raise OrqError(f"registry record is not an object: {args.slug}")
+        if args.key == "stage" and value == "shipped" and not force:
+            cur = git_head(record.get("worktree"))
+            ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
+            ok = ver.get("exit") == 0 and bool(ver.get("head")) and bool(cur) and ver.get("head") == cur
+            if not ok:
+                raise OrqError(
+                    f"refusing: {args.slug} stage shipped requires a passing verify at current HEAD "
+                    f"(verify exit={ver.get('exit')!r} head={ver.get('head')!r} current={cur!r}); "
+                    f"run orq verify {args.slug} or pass --force"
+                )
         record[args.key] = value
-        try:
-            save_registry(data)
-        except OSError as error:
-            raise OrqError(f"registry unwritable: {STATE}: {error}") from error
+        if force:
+            record["last_force"] = {"key": args.key, "value": value, "ts": iso()}
+
+    registry_update(mutate)
     print(f"set {args.slug}.{args.key}")
     return 0
+
+
+def cmd_verify(args) -> int:
+    refuse_leaf("run verify")
+    data = load_registry()
+    if args.slug not in data:
+        raise OrqError(f"no such slug: {args.slug}")
+    record = data[args.slug]
+    if not isinstance(record, dict):
+        raise OrqError(f"registry record is not an object: {args.slug}")
+    cmd = record.get("acceptance_cmd")
+    if not isinstance(cmd, str) or not cmd:
+        message = (
+            f"refusing: {args.slug} has no acceptance_cmd; set it with: "
+            f"orq registry set {args.slug} acceptance_cmd '\"<command>\"'"
+        )
+        scope = record.get("scope") if isinstance(record.get("scope"), dict) else {}
+        if scope.get("acceptance"):
+            message += " (scope.acceptance is prose, not runnable)"
+        raise OrqError(message)
+    wt = record.get("worktree")
+    if not wt:
+        raise OrqError(f"refusing: {args.slug} has no worktree in registry; verify needs one")
+    if not Path(wt).is_dir():
+        raise OrqError(f"refusing: worktree for {args.slug} does not exist: {wt}")
+    head = git_head(wt)
+    dirty = git_dirty(wt)
+    proc = run(["/bin/sh", "-c", cmd], timeout=None, cwd=Path(wt))
+    output = (proc.stdout or "") + (proc.stderr or "")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"{args.slug}.verify.log").write_text(output)
+    digest = hashlib.sha256(output.encode()).hexdigest()
+    exit_code = proc.returncode
+
+    def mutate(data):
+        if args.slug not in data:
+            raise OrqError(f"no such slug: {args.slug}")
+        data[args.slug]["verify"] = {
+            "cmd": cmd,
+            "exit": exit_code,
+            "head": head,
+            "dirty": dirty,
+            "sha256": digest,
+            "ts": iso(),
+        }
+
+    registry_update(mutate)
+    print(f"verify {args.slug}: exit {exit_code}")
+    for line in output.splitlines()[-5:]:
+        print(line)
+    return exit_code
 
 
 # --- one-shot commands ------------------------------------------------------
@@ -339,6 +447,11 @@ def refuse_leaf(action: str) -> None:
             f"refusing: {caller} is a leaf role and cannot {action}. "
             f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
         )
+    if caller is not None and caller not in ("angel", "foreman"):
+        raise OrqError(
+            f"refusing: unknown caller role {caller!r} cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
 
 
 def ensure_watcher(pane: str) -> str:
@@ -367,13 +480,35 @@ def cmd_spawn(args) -> int:
     if role not in ROLES:
         raise OrqError(f"role must be one of {', '.join(ROLES)}")
     caller = caller_role()
-    if caller in LEAF_ROLES:
-        raise OrqError(
-            f"refusing: {caller} is a leaf role and spawns nothing. "
-            f"Only {' and '.join(SPAWNERS)} spawn agents; report the need upward."
-        )
+    refuse_leaf("spawn agents")
     if role == "foreman" and caller == "foreman":
         raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
+    validate_slug(slug)
+    if role == "foreman":
+        try:
+            record = load_registry().get(slug)
+        except OrqError:
+            record = None
+        if record is None:
+            raise OrqError(
+                f"refusing: no registry record for {slug}; create it first: "
+                f"orq registry init {slug} --task \"<text>\""
+            )
+        if (
+            isinstance(record, dict)
+            and not record.get("scope")
+            and not getattr(args, "no_scope", None)
+            and not record.get("no_scope_reason")
+        ):
+            raise OrqError(
+                f"refusing: {slug} has no scope; add one to the record, "
+                f"or pass --no-scope \"<reason>\""
+            )
+        if not isinstance(record, dict) and not getattr(args, "no_scope", None):
+            raise OrqError(
+                f"refusing: {slug} has no scope; add one to the record, "
+                f"or pass --no-scope \"<reason>\""
+            )
     name = f"{role}-{slug}"
     if any(row["name"] == name for row in agent_rows()):
         print(f"exists: {name}")
@@ -403,27 +538,47 @@ def cmd_spawn(args) -> int:
     if not sid:
         raise OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
 
-    pane = herdr_json("pane", "split", "--current", "--direction", "down", "--cwd", str(workdir), "--no-focus")
-    pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
-    moved = herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
-    pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
+    pane_id = None
+    try:
+        pane = herdr_json("pane", "split", "--current", "--direction", "down", "--cwd", str(workdir), "--no-focus")
+        pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
+        moved = herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
+        pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
 
-    last = ""
-    for _ in range(5):
-        started = run(
-            ["herdr", "agent", "start", name, "--kind", "opencode", "--pane", pane_id,
-             "--timeout", "60000", "--", "--session", sid],
-            timeout=120,
-        )
-        last = (started.stderr or started.stdout).strip()
+        last = ""
+        for _ in range(5):
+            started = run(
+                ["herdr", "agent", "start", name, "--kind", "opencode", "--pane", pane_id,
+                 "--timeout", "60000", "--", "--session", sid],
+                timeout=120,
+            )
+            last = (started.stderr or started.stdout).strip()
+            try:
+                if json.loads(started.stdout).get("result", {}).get("agent"):
+                    break
+            except json.JSONDecodeError:
+                pass
+            time.sleep(1)
+        else:
+            raise OrqError(f"start failed: {last[:300]}")
+    except Exception:
         try:
-            if json.loads(started.stdout).get("result", {}).get("agent"):
-                break
-        except json.JSONDecodeError:
+            if pane_id:
+                run(["herdr", "pane", "close", pane_id], timeout=30)
+        except Exception:
             pass
-        time.sleep(1)
-    else:
-        raise OrqError(f"start failed: {last[:300]}")
+        try:
+            if sid:
+                delete_session({"id": sid, "directory": str(workdir)})
+        except Exception:
+            pass
+        try:
+            if pane_id:
+                remaining = [p for p in read_allow(require_pane()) if p != pane_id]
+                list_file(require_pane()).write_text("".join(f"{p}\n" for p in remaining))
+        except Exception:
+            pass
+        raise
 
     existing = read_allow(require_pane())
     if pane_id not in existing:
@@ -431,16 +586,19 @@ def cmd_spawn(args) -> int:
             handle.write(f"{pane_id}\n")
     # The watcher drops a settle from any family the registry does not mark live,
     # so spawn has to write the record it is about to depend on.
+    # A slice (`3dchart-2`) is the same family: its record is the family's,
+    # and its agent lives in that record's agents map under the full name.
+    family = re.sub(r"-\d+$", "", slug)
+
+    def mutate(registry):
+        record = registry.setdefault(family, {"task": "", "created": iso()})
+        record["stage"] = "working"
+        record.setdefault("agents", {})[name] = {"role": role}
+        if role == "foreman" and getattr(args, "no_scope", None):
+            record["no_scope_reason"] = args.no_scope
+
     try:
-        with registry_lock():
-            registry = load_registry()
-            # A slice (`3dchart-2`) is the same family: its record is the family's,
-            # and its agent lives in that record's agents map under the full name.
-            family = re.sub(r"-\d+$", "", slug)
-            record = registry.setdefault(family, {"task": "", "created": iso()})
-            record["stage"] = "working"
-            record.setdefault("agents", {})[name] = {"role": role}
-            save_registry(registry)
+        registry_update(mutate)
     except OrqError as error:
         print(f"registry: {error}")
     print(f"spawned {name} pane={pane_id}")
@@ -477,6 +635,16 @@ edit is read with the `read` tool and a range, never compressed.
 def cmd_brief(args) -> int:
     role, slug = args.role, args.slug
     name = f"{role}-{slug}"
+    caller = caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not brief agents.")
+        return 1
+    if caller in LEAF_ROLES:
+        own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not brief another agent. "
+                  f"Only {' and '.join(SPAWNERS)} brief; report the need upward.")
+            return 1
     brief = BRIEFS / f"{name}.md"
     report = OUT / f"{name}.md"
     brief.parent.mkdir(parents=True, exist_ok=True)
@@ -516,6 +684,10 @@ def cmd_dispatch(args) -> int:
     """
     name = f"{args.role}-{args.slug}"
     caller = caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not dispatch. "
+              f"Only angel and foreman dispatch; report the need upward.")
+        return 1
     if caller in LEAF_ROLES:
         own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
         if name != own:
@@ -535,7 +707,11 @@ def cmd_dispatch(args) -> int:
         record = registry.get(args.slug)
         if record is None:
             record = registry.get(re.sub(r"-\d+$", "", args.slug))
-    if record is not None and record.get("stage") not in ("planning", "working", "review", "shipped"):
+    if record is None:
+        print(f"refusing: no registry record for {args.slug}; spawn it first:\n"
+              f"  orq spawn {args.role} {args.slug}")
+        return 1
+    if record.get("stage") not in ("planning", "working", "review", "shipped"):
         print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
               f"spawn it first:\n  orq spawn {args.role} {args.slug}")
         return 1
@@ -558,8 +734,9 @@ def cmd_dispatch(args) -> int:
         if row and row.get("agent_status") == "working":
             print(f"dispatched {name} ({row['pane_id']}) working")
             return 0
-    print(f"prompt returned but {name} is not working\n  check: herdr agent list")
-    return 1
+    print(f"prompt returned but {name} is not working")
+    print("delivered, not yet working — check herdr agent get, do not resubmit")
+    return 3
 
 
 def meter(body: str, role: str) -> None:
@@ -721,6 +898,26 @@ def cmd_prune(args) -> int:
         if record.get("stage") in ("planning", "working", "review")
         and not any(name in live_agents for name in (record.get("agents") or {}))
     ]
+    ghosts: list[str] = []
+    now_ms = time.time() * 1000
+    for slug in lingering:
+        record = registry.get(slug) or {}
+        agents_map = record.get("agents") or {} if isinstance(record, dict) else {}
+        pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+        recent = False
+        for session in sessions.values():
+            title = session.get("title") or ""
+            if not (pattern.match(title) or title in agents_map):
+                continue
+            try:
+                updated = float(session.get("updated") or 0)
+            except (TypeError, ValueError):
+                updated = 0
+            if now_ms - updated <= args.idle_hours * 3600 * 1000:
+                recent = True
+                break
+        if not recent:
+            ghosts.append(slug)
 
     print(f"agent sessions: {len(sessions)} scanned, {len(live)} live, "
           f"{len(dead_sessions)} dead and older than {args.older_than:g}h")
@@ -745,6 +942,8 @@ def cmd_prune(args) -> int:
               f"{', '.join(sorted(untouched))}")
     if lingering:
         print(f"registry records still marked live with no agent: {', '.join(lingering)}")
+    print(f"registry ghosts (no live agent, no session touch in {args.idle_hours}h) "
+          f"--apply retires: {', '.join(ghosts) or 'none'}")
 
     if not args.apply:
         print("\ndry run: nothing changed. `--apply` deletes old sessions and prunes the"
@@ -759,7 +958,7 @@ def cmd_prune(args) -> int:
             print(f"  could not delete {session['id']}")
 
     closed = 0
-    retired: list[str] = []
+    retire_plan: list[str] = []
     orphan_sessions: list[dict] = []
     for slug, rows_ in (orphans.items() if args.close_orphans else []):
         for row in rows_:
@@ -770,12 +969,23 @@ def cmd_prune(args) -> int:
             sid = (row.get("agent_session") or {}).get("value")
             if sid:
                 orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
-        if slug in registry and registry[slug].get("stage") != "retired":
-            registry[slug]["stage"] = "retired"
-            registry[slug]["retired"] = iso()
-            retired.append(slug)
-    if retired:
-        save_registry(registry)
+        retire_plan.append(slug)
+    retire_plan.extend(ghosts)
+
+    def apply_plan(data):
+        changed = []
+        for slug in retire_plan:
+            rec = data.get(slug)
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("stage") == "retired":
+                continue
+            rec["stage"] = "retired"
+            rec["retired"] = iso()
+            changed.append(slug)
+        return changed
+
+    retired: list[str] = registry_update(apply_plan) if retire_plan else []
     still_live = live_session_ids()
     swept = sum(
         1 for session in orphan_sessions
@@ -804,7 +1014,8 @@ def cmd_prune(args) -> int:
 
     print(f"\ndeleted {deleted}/{len(dead_sessions)} old session(s), closed {closed} orphan pane(s), "
           f"swept {swept} orphan session(s), retired {len(retired)} record(s), pruned {pruned} pane id(s)")
-    if lingering:
+    remaining = [slug for slug in lingering if slug not in retired]
+    if remaining:
         print("registry: run `orq retire <slug>` for the records above once you are done with them")
     return 0
 
@@ -867,7 +1078,7 @@ def cmd_fresh(args) -> int:
 def cmd_retire(args) -> int:
     refuse_leaf("retire agents")
     target = args.target
-    if target.startswith(ROLES):
+    if any(target.startswith(role + "-") for role in ROLES):
         pattern = re.compile(rf"^{re.escape(target)}$")
         slug = target.split("-", 1)[1]
     else:
@@ -884,24 +1095,29 @@ def cmd_retire(args) -> int:
     # foreman retired its one worker, the family was marked retired, and its own
     # settle was dropped as "family retired, not delivered" a minute later.
     family = re.sub(r"-\d+$", "", slug)
-    child = target.split("-", 1)[0] in ("worker", "planner", "reviewer", "scout")
+    child = target.split("-", 1)[0] in LEAF_ROLES
     rows = [row for row in agent_rows(self_ws() or None) if pattern.match(row["name"])]
     if not rows:
         # A thread whose panes are already gone still needs closing in the record.
-        with registry_lock():
-            try:
-                registry = load_registry()
-            except OrqError:
-                registry = {}
+        def mutate_no_live(registry):
             if child:
-                print(f"no live agents; {slug} is a child, the family stays as it is")
-                return 0
-            if slug in registry and registry[slug].get("stage") != "retired":
+                return False
+            if slug in registry and isinstance(registry[slug], dict) and registry[slug].get("stage") != "retired":
                 registry[slug]["stage"] = "retired"
                 registry[slug]["retired"] = iso()
-                save_registry(registry)
-                print(f"no live agents; registry: {slug} -> retired")
-                return 0
+                return True
+            return False
+
+        try:
+            changed = registry_update(mutate_no_live)
+        except OrqError:
+            changed = False
+        if child:
+            print(f"no live agents; {slug} is a child, the family stays as it is")
+            return 0
+        if changed:
+            print(f"no live agents; registry: {slug} -> retired")
+            return 0
         print(f"no agents match {pattern.pattern}")
         return 1
     busy = [row for row in rows if row.get("agent_status") in ("working", "blocked")]
@@ -936,19 +1152,24 @@ def cmd_retire(args) -> int:
         if gone:
             print(f"sessions deleted: {gone} (keep them next time with --keep-sessions)")
 
-    with registry_lock():
-        try:
-            registry = load_registry()
-        except OrqError as error:
-            print(f"registry: {error}")
-        else:
-            if child:
-                print(f"registry: {slug} closed; the family {family} stays as it is")
-            elif slug in registry:
-                registry[slug]["stage"] = "retired"
-                registry[slug]["retired"] = iso()
-                save_registry(registry)
-                print(f"registry: {slug} -> retired")
+    def mutate_live(registry):
+        if child:
+            return False
+        if slug in registry and isinstance(registry[slug], dict):
+            registry[slug]["stage"] = "retired"
+            registry[slug]["retired"] = iso()
+            return True
+        return False
+
+    try:
+        changed = registry_update(mutate_live)
+    except OrqError as error:
+        print(f"registry: {error}")
+    else:
+        if child:
+            print(f"registry: {slug} closed; the family {family} stays as it is")
+        elif changed:
+            print(f"registry: {slug} -> retired")
     return 0
 
 
@@ -1921,13 +2142,15 @@ def cmd_doctor(_args) -> int:
     check(rtk is not None, f"rtk on PATH ({rtk or 'missing'})")
     plugin = Path.home() / ".config/opencode/plugins" / "rtk.ts"
     check(plugin.exists(), f"rtk OpenCode plugin ({plugin})")
+    DOCTOR_ROLES = (*ROLES, "angel")
     missing_rtk = [
-        role for role in ROLES
+        role for role in DOCTOR_ROLES
         if "rtk " not in (AGENTS / f"{role}.md").read_text()
     ]
     warn(not missing_rtk, f"role profiles without an rtk rule: {', '.join(missing_rtk) or 'none'}")
 
-    for role in ROLES:
+    models: dict[str, str] = {}
+    for role in DOCTOR_ROLES:
         link = Path.home() / ".config/opencode/agents" / f"{role}.md"
         target = link.resolve() if link.exists() else None
         check(
@@ -1935,9 +2158,12 @@ def cmd_doctor(_args) -> int:
             f"agent profile {role}.md -> {AGENTS / f'{role}.md'}",
         )
         try:
-            role_model(role)
+            model = role_model(role)
+            models[role] = model
+            print(f"model {role}: {model}")
         except OrqError as error:
             check(False, f"{role}.md model line ({error})")
+    warn(len(set(models.values())) <= 1, "all role models identical" if len(set(models.values())) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
 
     try:
         registry = load_registry()
@@ -2307,6 +2533,7 @@ def main(argv: list[str] | None = None) -> int:
     spawn.add_argument("role", choices=ROLES)
     spawn.add_argument("slug")
     spawn.add_argument("--dry-run", action="store_true")
+    spawn.add_argument("--no-scope", metavar="REASON", default=None)
     spawn.set_defaults(func=cmd_spawn)
 
     brief = sub.add_parser("brief", help="write a brief file and print the dispatch line")
@@ -2373,7 +2600,16 @@ def main(argv: list[str] | None = None) -> int:
     reg_set.add_argument("slug")
     reg_set.add_argument("key")
     reg_set.add_argument("value", metavar="json-value")
+    reg_set.add_argument("--force", action="store_true")
     reg_set.set_defaults(func=cmd_registry_set)
+    reg_init = regsub.add_parser("init", help="create a planning registry record")
+    reg_init.add_argument("slug")
+    reg_init.add_argument("--task", required=True)
+    reg_init.set_defaults(func=cmd_registry_init)
+
+    verify = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
+    verify.add_argument("slug")
+    verify.set_defaults(func=cmd_verify)
 
     args = parser.parse_args(argv)
     try:

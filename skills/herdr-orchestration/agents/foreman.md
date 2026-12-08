@@ -60,7 +60,7 @@ orq retire worker-3dchart-2       # a child you are done with: closes the pane a
 - Retire each child as its slice lands. A finished worker left open is a pane,
   a session and a tab you are paying for.
 - A finished worker does not get a second brief. Reset it:
-  `orq fresh worker-3dchart 3dchart` - new session, same pane, old session
+  `orq fresh worker 3dchart` - new session, same pane, old session
   deleted. Settled facts go in the brief's "already decided" paragraph; the
   history stays gone instead of being re-paid every turn.
 - Route shell noise through `rtk` (`rtk git log|diff`, `rtk log <file>`,
@@ -81,7 +81,7 @@ orq retire worker-3dchart-2       # a child you are done with: closes the pane a
 ## What you do not do
 
 - You do not implement. No project file is edited by you; your writes go to
-  `/tmp/opencode` (briefs, reports) through shell redirects.
+  the briefs/reports dir under `$ORQ_TMP` (default `~/.local/state/angel`) — the paths `orq brief` prints — through shell redirects.
 - You do not review. The reviewer judges the diff, and you pass his findings on
   only after they are fixed or explicitly deferred.
 - You do not spawn another foreman, and you do not answer a `blocked` child on
@@ -90,7 +90,8 @@ orq retire worker-3dchart-2       # a child you are done with: closes the pane a
 
 ## Report
 
-Write `/tmp/opencode/out/foreman-<slug>.md`. Its first 20 lines are what Angel
+Write to the report path `orq brief` printed for its own spawn
+(`<name>.md` under the briefs/reports dir). Its first 20 lines are what Angel
 reads, and they must be evidence, not a summary of your opinion:
 
 1. `status: shipped | blocked | abandoned`

@@ -74,7 +74,7 @@ record per slug:
       "worker-3dchart-2": {"role": "worker", "pane": "w3:p4"},
       "reviewer-3dchart": {"role": "reviewer", "pane": "w3:p3"}
     },
-    "artifacts": ["/tmp/opencode/plan-3d.md"]
+    "artifacts": ["plan-3d.md"]
   }
 }
 ```
@@ -88,7 +88,13 @@ Update `stage` on every transition (`planning` → `working` → `review` →
 the record before dispatching anything, so a crash mid-task still leaves the
 thread findable. Update stage/scope/outcome via `orq registry set <slug> <key>
 <json-value>`, never by hand-editing `tasks.json`; `orq registry get <slug>
-[key]` is the intake lookup read.
+[key]` is the intake lookup read. Create the record first with
+`orq registry init <slug> --task "<text>"`; `orq spawn foreman <slug>` refuses
+without a `scope` unless `--no-scope "<reason>"` is passed. Set
+`acceptance_cmd` (a runnable top-level JSON string) and `green` (prose,
+top-level) separately. Legacy `scope.acceptance` prose still parses via
+`orq registry get`, but is never run — `orq verify <slug>` runs
+`acceptance_cmd` in the record worktree and gates `stage: "shipped"`.
 
 ### Reuse policy
 
@@ -172,7 +178,7 @@ ends up trusting your grep instead of the file.
 them. A foreman who rebuilds a spawn by hand is how a pane ends up outside
 the watch list.
 
-**The deliverable path is written once, at close.** `/tmp/opencode/out/<name>.md`
+**The deliverable path is written once, at close.** The report path `orq brief` prints
 is the result; a running commentary goes to `<name>.progress.md`. The orchestrator's
 watcher treats the first file as a finished answer, so a provisional report written
 to it reads as a task that is done. If he must stop mid-task, the progress file
@@ -200,7 +206,7 @@ three things:
 3. **one quiet wake** — after `HERDR_WATCH_QUIET_MS` (default 20 min) in which
    *all* of these hold: no report, nothing of his working, his own Herdr
    `state_change_seq` frozen, and every one of his children's frozen. Then it
-   re-arms up to four times (~80 min) and nudges once. It never repeats.
+   re-arms up to four times (four more 20-min rounds) and nudges once — 100 min after the original arm if something moves every round, 20 min if nothing does. It never repeats.
 
 Pane status alone is not progress and must not be read as death: a foreman waits
 on a 20-minute dry run, and a child can end its turn while a long command keeps
@@ -336,14 +342,16 @@ Every tool call re-sends the role's whole context, so **steps are the bill**, an
 role made to discover facts is paying twice. Measured on this machine in one
 session's work:
 
-| role / session | input tokens | of which cached |
+| role / session | input tokens | cached tokens (whole session) |
 |---|---|---|
-| planner, three plans carried in one session | 403,856 | 2.52M |
-| planner given a scout dossier | 49,372 | 574k |
-| reviewer, allowed to read dependency source | 281,420 | 2.41M |
-| reviewer given the diff and five questions | 168,996 | 1.36M |
+| planner, three plans carried in one session (n=1) | 403,856 | 2.52M |
+| planner given a scout dossier (n=1) | 49,372 | 574k |
+| reviewer, allowed to read dependency source (n=1) | 281,420 | 2.41M |
+| reviewer given the diff and five questions (n=1) | 168,996 | 1.36M |
 
-Same job class, ~8x apart. Four rules follow:
+Cached figures are session totals, not a subset of the input column.
+
+Same job class: planner ~8x apart (403,856 vs 49,372), reviewer ~1.7x apart (281,420 vs 168,996). Four rules follow:
 
 1. **Facts from scout, judgement from planner.** A brief that names `file:line`
    turns a planning turn into a few steps. A brief that says "look around" turns
@@ -383,7 +391,11 @@ symlinked into `~/.local/bin`). It exists for conditions a command can see, neve
 for judgement:
 
 ```bash
-orq spawn <role> <slug>       # new family agent, own tab, honours $HERDR_SPAWN_CWD
+orq spawn <role> <slug>       # new family agent, own tab, honours $HERDR_SPAWN_CWD; foreman needs a scoped record or --no-scope "<reason>"
+orq registry init <slug> --task "<text>"   # create a planning record (slug validated)
+orq registry get <slug> [key]              # print a record or one key; never writes
+orq registry set <slug> <key> <json-value> [--force]   # locked update; --force recorded as last_force
+orq verify <slug>                          # run acceptance_cmd in the record worktree; gates stage=shipped
 orq brief <role> <slug>       # brief file + report convention + meter, body on stdin
 orq dispatch <role> <slug>    # prompt a live agent; non-zero unless it is working
 orq fresh <role> <slug>       # new session in the same pane, old session deleted
@@ -557,7 +569,7 @@ honest.
   a child that starts `working` again drops its held settle. Single-chain work
   sees no difference: nobody else is working, so it sends immediately. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
-  in an outbox persisted at `/tmp/opencode/wake-inbox.<pane>.md` and retried
+  in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`, orq.py:132-140) and retried
   until the prompt lands; a report is marked announced only after delivery.
   `orq watch --restart` reloads the outbox, so a settle queued before a
   restart is delivered after it. `orq watch --selftest` proves the batching,
@@ -571,10 +583,10 @@ fallback, not the default: it costs a process per tick and adds up to a minute o
 latency for a notification the socket gives you immediately.
 
 Read the result when you need it or the user asks. The child writes its report
-to `/tmp/opencode/out/<agent-name>.md`; read its first 20 lines, not the pane:
+to the report path `orq brief` printed for that agent; read its first 20 lines, not the pane:
 
 ```bash
-head -20 /tmp/opencode/out/worker-3dchart.md    # the summary the wake quoted
+head -20 <the report path orq brief printed>    # the summary the wake quoted
 herdr agent read worker-3dchart --source recent-unwrapped --lines 40  # only if that is not enough
 ```
 
@@ -633,10 +645,11 @@ you can see what it did not look at. Where it says `recalled`, go measure.
 
 ## Briefs
 
-A brief is a file, not a message. Compose it in `/tmp/opencode/briefs/<agent-name>.md`
-and dispatch the path; the body then costs you 60 bytes per turn instead of its
-own size. `orq brief` allocates the file and appends the report section
-below, so the convention never has to be remembered at dispatch time.
+A brief is a file, not a message. Compose it, then hand it to `orq brief <role> <slug>`
+(stdin); briefs live at the path `orq brief` prints, and dispatch the path; the body then
+costs you 60 bytes per turn instead of its own size. `orq brief` allocates the file and
+appends the report section below, so the convention never has to be remembered at
+dispatch time.
 
 A brief is not a vibe. Give the agent three parts:
 
@@ -692,8 +705,8 @@ mid-commit, land the tail yourself.
 ## Review
 
 Send `reviewer-<slug>` the pack's path, not the diff's text. `orq reviewpack
-<slug> [rev]` writes the change to `/tmp/opencode/review/<slug>.md`; dispatch
-`"Read /tmp/opencode/review/<slug>.md ..."` so the diff stays in the reviewer's
+<slug> [rev]` writes the change to the review path `orq reviewpack` prints; dispatch
+`"Read <the review path orq reviewpack printed> ..."` so the diff stays in the reviewer's
 session and never in yours. Ask for correctness, security and architecture, with
 corrections on concrete findings only. A review that says "looks good" without
 reading the diff is not a review.
@@ -761,3 +774,8 @@ casually mid-task; model identity is part of the contract you rely on.
 | "Nothing else to do, so I'll idle on it" | Tell the user it's running and stop. Silence is the correct behaviour. |
 | "It'll wake me when it's done" | Only if a subscriber is armed. Check `herdr-watch.log` before assuming. |
 | "The user will nudge me" | Say that out loud once; never leave a stalled turn looking like progress. |
+
+## Incident log
+
+- Provider-capacity deaths: a free-tier session can die mid-turn — pane goes idle, turn unfinished. Respawn the same session (`herdr agent start ... --session <sid>`) and re-dispatch the brief; do not write a fresh brief.
+- Build-profile respawn trap: a hand-run `herdr agent start` without `--session` from an `opencode run --agent <role> --model <model>` spawn starts a default Build session with no model or brief. Create sessions through `orq spawn` (opencode run --agent --model, then attach --session).

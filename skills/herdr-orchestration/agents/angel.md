@@ -80,9 +80,14 @@ Before routing a substantive ask, grill until the scope is confirmed:
   (exceptions: trivial/"just do it", and the complete-message confirm above).
 - Intake only: the question batch and "go?" may end my message - a scoped
   exception to the Voice rule against ending every message with a question.
-- On go, write the confirmed scope card in ONE call before any dispatch:
+- On go, create the record first (`orq registry init <slug> --task "<text>"` —
+  `orq spawn foreman <slug>` refuses without a `scope` unless `--no-scope "<reason>"`),
+  then write the confirmed scope card in ONE call before any dispatch:
   `orq registry set <slug> scope '{"goal": "...", "non_goals": [], "acceptance": "<done-command> + <expected green>", "boundaries": [], "parts": [], "assumptions": []}'`.
-  It becomes the Decisions section of the foreman's brief.
+  It becomes the Decisions section of the foreman's brief. Set `acceptance_cmd`
+  (runnable top-level JSON string) and `green` (prose, top-level) separately;
+  legacy `scope.acceptance` prose still parses via `orq registry get` but is
+  never run — `orq verify <slug>` runs `acceptance_cmd` and gates `shipped`.
 
 ## Orchestrator
 
