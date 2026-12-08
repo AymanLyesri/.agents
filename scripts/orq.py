@@ -1,0 +1,2628 @@
+#!/usr/bin/env python3
+"""orq - the ordo runtime.
+
+One program for the whole layer: spawning family agents, packaging briefs and
+review packs, retiring panes, and the event watcher that wakes an orchestrator
+when a child settles. Python 3.9+, stdlib only, no build step: the file you read
+is the thing that runs.
+
+    orq spawn worker 3dchart
+    orq brief worker 3dchart < draft.md
+    orq fresh planner 3dchart
+    orq retire 3dchart [--force]
+    orq reviewpack 3dchart [rev]
+    orq watch [--restart|--stop|--selftest]
+    orq status
+    orq doctor
+
+Everything is one-shot except `watch`, which is the long-lived daemon: one per
+orchestrator pane, subscribing to that pane's children over Herdr's socket.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parent.parent
+AGENTS = SKILL / "agents"
+# The control plane lives on durable storage; only the watcher log stays in
+# /tmp. LEGACY is the fallback root for files written before the move, so the
+# watcher running now keeps working until it restarts.
+TMP = Path(os.environ.get("ORQ_TMP") or Path.home() / ".local/state/angel")
+LEGACY = Path("/tmp/opencode")
+LOG = LEGACY / "herdr-watch.log"
+OUT = TMP / "out"
+BRIEFS = TMP / "briefs"
+REVIEWS = TMP / "review"
+STATE = TMP / "tasks.json"
+SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
+ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
+# The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
+# A leaf that spawns is how a worker grows its own chain and a pane nobody
+# briefed appears. `orq spawn` refuses it; the agent name carries the role.
+SPAWNERS = ("angel", "foreman")
+LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
+SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
+
+COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
+QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
+QUIET_ROUNDS = 4
+MAX_PENDING = 6
+BATCH_CAP = 1800
+TICK = 10.0
+# Own-pane absence in a snapshot is not death: snapshots arrive as subsets
+# (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
+# workspace exited on it). Only a long run of healthy snapshots with no sign
+# of the own pane means the pane really was retired under us.
+PANE_MISSING_GRACE = float(os.environ.get("HERDR_WATCH_PANE_MISSING_S", 600))
+ABSENT_TICKS = 60  # healthy ticks a missing pane is retained in the baseline
+SWEEP = 1800.0  # how often the watcher looks for families nobody is using
+IDLE = 2.0      # hours untouched before such a family is retired
+HOLD = "hold"
+
+
+class OrqError(RuntimeError):
+    pass
+
+
+# --- plumbing ---------------------------------------------------------------
+
+
+def now() -> float:
+    return time.monotonic()
+
+
+def log(line: str, pane: str | None = None) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.000Z [{pane or '-'}] {line}\n")
+    except OSError:
+        pass
+
+
+def run(cmd: list[str], timeout: float = 60, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None
+    )
+
+
+def herdr_json(*args: str, timeout: float = 60) -> dict:
+    proc = run(["herdr", *args], timeout=timeout)
+    if proc.returncode != 0:
+        raise OrqError(f"herdr {' '.join(args)}: {(proc.stderr or proc.stdout).strip()}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        raise OrqError(f"herdr {' '.join(args)}: not JSON ({error})") from error
+
+
+def self_pane() -> str:
+    return os.environ.get("HERDR_PANE_ID", "")
+
+
+def self_ws() -> str:
+    return os.environ.get("HERDR_WORKSPACE_ID", "")
+
+
+def require_pane() -> str:
+    pane = self_pane()
+    if not pane:
+        raise OrqError("HERDR_PANE_ID unset: run this from the orchestrator's pane, not a detached shell")
+    return pane
+
+
+def pane_slug(pane: str) -> str:
+    return pane.replace(":", "-")
+
+
+def control_file(name: str) -> Path:
+    """A per-pane control file: the legacy one while it exists, else the new root.
+
+    The watcher running now holds the old paths in memory until it restarts, so
+    reads and writes stay on the legacy file it knows. Nothing migrates it away:
+    `watch --restart` only unlinks the pid file, as it always did.
+    """
+    legacy = LEGACY / name
+    return legacy if legacy.exists() else TMP / name
+
+
+def input_file(root: Path, name: str) -> Path:
+    """A file written under the new root, read from the legacy copy if absent."""
+    path = root / name
+    legacy = LEGACY / root.name / name
+    return legacy if not path.exists() and legacy.exists() else path
+
+
+def list_file(pane: str) -> Path:
+    return control_file(f"herdr-watch-panes.{pane_slug(pane)}")
+
+
+def pid_file(pane: str) -> Path:
+    return control_file(f"herdr-watch.{pane_slug(pane)}.pid")
+
+
+def inbox_file(pane: str) -> Path:
+    return control_file(f"wake-inbox.{pane_slug(pane)}.md")
+
+
+def state_file(pane: str) -> Path:
+    return control_file(f"herdr-watch-state.{pane_slug(pane)}.json")
+
+
+def read_allow(pane: str) -> list[str]:
+    try:
+        lines = list_file(pane).read_text().splitlines()
+    except OSError:
+        return []
+    return [line.strip() for line in lines if line.strip()]
+
+
+def child_re(slug: str) -> re.Pattern:
+    return re.compile(rf"^(worker|planner|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+
+
+def iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_pid(pane: str) -> int | None:
+    try:
+        return int(pid_file(pane).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+# --- registry ---------------------------------------------------------------
+
+
+def load_registry() -> dict:
+    try:
+        data = json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as error:
+        raise OrqError(f"registry unreadable: {STATE}: {error}") from error
+    # `agents` is keyed by agent name; the legacy form was role -> name.
+    # Migration is in-memory only; the next locked registry_update persists it.
+    for record in data.values():
+        agents = record.get("agents") if isinstance(record, dict) else None
+        if not isinstance(agents, dict):
+            continue
+        for key, value in list(agents.items()):
+            if key in ROLES and isinstance(value, str):
+                agents[value] = agents.get(value) or {"role": key}
+                del agents[key]
+    return data
+
+
+def save_registry(data: dict) -> None:
+    tmp = STATE.with_name(f"{STATE.name}.{os.getpid()}.tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(STATE)
+
+
+@contextlib.contextmanager
+def registry_lock():
+    lock_path = TMP / "registry.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("a")
+    except OSError as error:
+        # A read-only TMP must not kill a reader (get/status); writers fail at save.
+        print(f"orq: warning: registry lock unavailable ({lock_path}: {error})", file=sys.stderr)
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def registry_update(mutate):
+    """Run mutate(data) under the registry lock; save only if mutate returns. Returns mutate's result."""
+    with registry_lock():
+        data = load_registry()
+        result = mutate(data)
+        try:
+            save_registry(data)
+        except OSError as error:
+            raise OrqError(f"registry unwritable: {STATE}: {error}") from error
+        return result
+
+
+def validate_slug(slug: str) -> None:
+    if not SLUG_RE.match(slug):
+        raise OrqError(f"refusing: invalid slug {slug!r}: must match ^[a-z0-9]{{4,16}}(v\\d+)?(-\\d+)?$")
+
+
+def git_head(worktree) -> str | None:
+    if not worktree:
+        return None
+    try:
+        proc = run(["git", "-C", str(worktree), "rev-parse", "HEAD"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    head = (proc.stdout or "").strip()
+    return head or None if proc.returncode == 0 else None
+
+
+def git_dirty(worktree) -> bool:
+    if not worktree:
+        return False
+    try:
+        proc = run(["git", "-C", str(worktree), "status", "--porcelain"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+def cmd_registry_init(args) -> int:
+    refuse_leaf("create a registry record")
+    validate_slug(args.slug)
+
+    def mutate(data):
+        if args.slug in data:
+            raise OrqError(f"refusing: registry record already exists: {args.slug}")
+        data[args.slug] = {"task": args.task, "stage": "planning", "created": iso(), "agents": {}}
+
+    registry_update(mutate)
+    print(f"init {args.slug}")
+    return 0
+
+
+def cmd_registry_get(args) -> int:
+    data = load_registry()
+    if args.slug not in data:
+        raise OrqError(f"no such slug: {args.slug}")
+    record = data[args.slug]
+    if args.key is None:
+        value = record
+    elif not isinstance(record, dict) or args.key not in record:
+        raise OrqError(f"no such key: {args.slug}.{args.key}")
+    else:
+        value = record[args.key]
+    print(json.dumps(value, indent=2))
+    return 0
+
+
+def cmd_registry_set(args) -> int:
+    refuse_leaf("set a registry field")
+    try:
+        value = json.loads(args.value)
+    except json.JSONDecodeError as error:
+        raise OrqError(f"invalid JSON value: {error}") from error
+    force = getattr(args, "force", False)
+
+    def mutate(data):
+        if args.slug not in data:
+            raise OrqError(f"no such slug: {args.slug}")
+        record = data[args.slug]
+        if not isinstance(record, dict):
+            raise OrqError(f"registry record is not an object: {args.slug}")
+        if args.key == "stage" and value == "shipped" and not force:
+            cur = git_head(record.get("worktree"))
+            ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
+            ok = ver.get("exit") == 0 and bool(ver.get("head")) and bool(cur) and ver.get("head") == cur
+            if not ok:
+                raise OrqError(
+                    f"refusing: {args.slug} stage shipped requires a passing verify at current HEAD "
+                    f"(verify exit={ver.get('exit')!r} head={ver.get('head')!r} current={cur!r}); "
+                    f"run orq verify {args.slug} or pass --force"
+                )
+        record[args.key] = value
+        if force:
+            record["last_force"] = {"key": args.key, "value": value, "ts": iso()}
+
+    registry_update(mutate)
+    print(f"set {args.slug}.{args.key}")
+    return 0
+
+
+def cmd_verify(args) -> int:
+    refuse_leaf("run verify")
+    validate_slug(args.slug)
+    data = load_registry()
+    if args.slug not in data:
+        raise OrqError(f"no such slug: {args.slug}")
+    record = data[args.slug]
+    if not isinstance(record, dict):
+        raise OrqError(f"registry record is not an object: {args.slug}")
+    cmd = record.get("acceptance_cmd")
+    if not isinstance(cmd, str) or not cmd:
+        message = (
+            f"refusing: {args.slug} has no acceptance_cmd; set it with: "
+            f"orq registry set {args.slug} acceptance_cmd '\"<command>\"'"
+        )
+        scope = record.get("scope") if isinstance(record.get("scope"), dict) else {}
+        if scope.get("acceptance"):
+            message += " (scope.acceptance is prose, not runnable)"
+        raise OrqError(message)
+    wt = record.get("worktree")
+    if not wt:
+        raise OrqError(f"refusing: {args.slug} has no worktree in registry; verify needs one")
+    if not Path(wt).is_dir():
+        raise OrqError(f"refusing: worktree for {args.slug} does not exist: {wt}")
+    head = git_head(wt)
+    dirty = git_dirty(wt)
+    proc = run(["/bin/sh", "-c", cmd], timeout=None, cwd=Path(wt))
+    output = (proc.stdout or "") + (proc.stderr or "")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"{args.slug}.verify.log").write_text(output)
+    digest = hashlib.sha256(output.encode()).hexdigest()
+    exit_code = proc.returncode
+
+    def mutate(data):
+        if args.slug not in data:
+            raise OrqError(f"no such slug: {args.slug}")
+        data[args.slug]["verify"] = {
+            "cmd": cmd,
+            "exit": exit_code,
+            "head": head,
+            "dirty": dirty,
+            "sha256": digest,
+            "ts": iso(),
+        }
+
+    registry_update(mutate)
+    print(f"verify {args.slug}: exit {exit_code}")
+    for line in output.splitlines()[-5:]:
+        print(line)
+    return exit_code
+
+
+# --- one-shot commands ------------------------------------------------------
+
+
+def role_model(role: str) -> str:
+    try:
+        text = (AGENTS / f"{role}.md").read_text()
+    except OSError as error:
+        raise OrqError(f"no role profile for {role}: {error}") from error
+    found = re.search(r"^model:\s*(.+)$", text, re.MULTILINE)
+    if not found:
+        raise OrqError(f"no model: line in {AGENTS / f'{role}.md'}")
+    return found.group(1).strip()
+
+
+def agent_rows(ws: str | None = None) -> list[dict]:
+    agents = herdr_json("agent", "list").get("result", {}).get("agents", [])
+    rows = []
+    for agent in agents:
+        if not agent.get("name"):
+            continue
+        if ws and agent.get("workspace_id") != ws:
+            continue
+        rows.append(agent)
+    return rows
+
+
+def caller_role() -> str | None:
+    """The role in this pane's agent name, or None when it carries none.
+
+    `orq spawn` names every agent `<role>-<slug>`, so the prefix before the
+    first dash is the role. The orchestrator's own pane has no agent name and
+    a hand-started one may be named anything: None is not refused, because a
+    guard that cannot see the caller is not a reason to block it.
+    """
+    pane = self_pane()
+    if not pane:
+        return None
+    for row in agent_rows():
+        if row.get("pane_id") == pane:
+            name = row.get("name") or ""
+            return name.split("-", 1)[0] or None
+    return None
+
+
+def refuse_leaf(action: str) -> None:
+    """The mutators are not for leaves: a leaf has no family to manage."""
+    caller = caller_role()
+    if caller in LEAF_ROLES:
+        raise OrqError(
+            f"refusing: {caller} is a leaf role and cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+    if caller is not None and caller not in ("angel", "foreman"):
+        raise OrqError(
+            f"refusing: unknown caller role {caller!r} cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+
+
+def ensure_watcher(pane: str) -> str:
+    lock_path = TMP / "orq.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pid = read_pid(pane)
+        if pid and pid_alive(pid):
+            return f"watcher running (pid {pid})"
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "watch", "--pane", pane, "--workspace", self_ws()],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        pid_file(pane).write_text(str(child.pid))
+        time.sleep(0.6)
+        return f"watcher started (pid {child.pid})"
+
+
+def cmd_spawn(args) -> int:
+    role, slug = args.role, args.slug
+    if role not in ROLES:
+        raise OrqError(f"role must be one of {', '.join(ROLES)}")
+    caller = caller_role()
+    refuse_leaf("spawn agents")
+    if role == "foreman" and caller == "foreman":
+        raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
+    validate_slug(slug)
+    if role == "foreman":
+        try:
+            record = load_registry().get(slug)
+        except OrqError:
+            record = None
+        if record is None:
+            raise OrqError(
+                f"refusing: no registry record for {slug}; create it first: "
+                f"orq registry init {slug} --task \"<text>\""
+            )
+        if (
+            isinstance(record, dict)
+            and not record.get("scope")
+            and not getattr(args, "no_scope", None)
+            and not record.get("no_scope_reason")
+        ):
+            raise OrqError(
+                f"refusing: {slug} has no scope; add one to the record, "
+                f"or pass --no-scope \"<reason>\""
+            )
+        if not isinstance(record, dict) and not getattr(args, "no_scope", None):
+            raise OrqError(
+                f"refusing: {slug} has no scope; add one to the record, "
+                f"or pass --no-scope \"<reason>\""
+            )
+    name = f"{role}-{slug}"
+    if any(row["name"] == name for row in agent_rows()):
+        print(f"exists: {name}")
+        return 0
+    model = role_model(role)
+    workdir = Path(os.environ.get("HERDR_SPAWN_CWD") or os.getcwd()).resolve()
+
+    if args.dry_run:
+        print(f"workdir: {workdir}")
+        print(f"session: opencode run --agent {role} --model {model} --title {name} --format json")
+        print("pane:    herdr pane split --current --direction down --new-tab")
+        print(f"agent:   herdr agent start {name} --kind opencode")
+        return 0
+
+    proc = run(
+        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
+         "Acknowledge and wait."],
+        timeout=300,
+        cwd=workdir,
+    )
+    sid = ""
+    for line in proc.stdout.splitlines():
+        try:
+            sid = json.loads(line).get("sessionID") or sid
+        except json.JSONDecodeError:
+            continue
+    if not sid:
+        raise OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+
+    pane_id = None
+    try:
+        pane = herdr_json("pane", "split", "--current", "--direction", "down", "--cwd", str(workdir), "--no-focus")
+        pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
+        moved = herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
+        pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
+
+        last = ""
+        for _ in range(5):
+            started = run(
+                ["herdr", "agent", "start", name, "--kind", "opencode", "--pane", pane_id,
+                 "--timeout", "60000", "--", "--session", sid],
+                timeout=120,
+            )
+            last = (started.stderr or started.stdout).strip()
+            try:
+                if json.loads(started.stdout).get("result", {}).get("agent"):
+                    break
+            except json.JSONDecodeError:
+                pass
+            time.sleep(1)
+        else:
+            raise OrqError(f"start failed: {last[:300]}")
+    except Exception:
+        try:
+            if pane_id:
+                run(["herdr", "pane", "close", pane_id], timeout=30)
+        except Exception:
+            pass
+        try:
+            if sid:
+                delete_session({"id": sid, "directory": str(workdir)})
+        except Exception:
+            pass
+        try:
+            if pane_id:
+                remaining = [p for p in read_allow(require_pane()) if p != pane_id]
+                list_file(require_pane()).write_text("".join(f"{p}\n" for p in remaining))
+        except Exception:
+            pass
+        raise
+
+    existing = read_allow(require_pane())
+    if pane_id not in existing:
+        with list_file(require_pane()).open("a") as handle:
+            handle.write(f"{pane_id}\n")
+    # The watcher drops a settle from any family the registry does not mark live,
+    # so spawn has to write the record it is about to depend on.
+    # A slice (`3dchart-2`) is the same family: its record is the family's,
+    # and its agent lives in that record's agents map under the full name.
+    family = re.sub(r"-\d+$", "", slug)
+
+    def mutate(registry):
+        record = registry.setdefault(family, {"task": "", "created": iso()})
+        record["stage"] = "working"
+        record.setdefault("agents", {})[name] = {"role": role}
+        if role == "foreman" and getattr(args, "no_scope", None):
+            record["no_scope_reason"] = args.no_scope
+            if slug != family and isinstance(registry.get(slug), dict):
+                registry[slug]["no_scope_reason"] = args.no_scope
+
+    try:
+        registry_update(mutate)
+    except OrqError as error:
+        print(f"registry: {error}")
+    print(f"spawned {name} pane={pane_id}")
+    print(ensure_watcher(require_pane()))
+    tab = os.environ.get("HERDR_TAB_ID")
+    if tab:
+        run(["herdr", "tab", "focus", tab], timeout=10)
+    return 0
+
+
+def report_convention(report: Path) -> str:
+    return (
+        "\n## Report\n"
+        f"When the work is done or blocked, write your report to {report}:\n"
+        "its first 20 lines are the summary (status, what changed, the\n"
+        "acceptance command and its output, blockers), then the detail.\n"
+        "The file is the deliverable; do not paste the report into chat.\n"
+    )
+
+
+SHELL_RULE = """
+
+## Shell
+
+Every shell command starts with `rtk`: the bare `ls`, `cat`, `rg`, `grep`, `git`
+and `cargo` are denied by this profile's permissions. `rtk ls`, `rtk rg <pat>`,
+`rtk git status`, `rtk cargo test`, `rtk read <file>`. Exact
+bytes - a `test result:` line, a hash, an exit code - come from
+`rtk bypass <cmd>`; never paste a compressed summary as proof. A file you will
+edit is read with the `read` tool and a range, never compressed.
+"""
+
+
+def cmd_brief(args) -> int:
+    role, slug = args.role, args.slug
+    name = f"{role}-{slug}"
+    caller = caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not brief agents.")
+        return 1
+    if caller in LEAF_ROLES:
+        own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not brief another agent. "
+                  f"Only {' and '.join(SPAWNERS)} brief; report the need upward.")
+            return 1
+    brief = BRIEFS / f"{name}.md"
+    report = OUT / f"{name}.md"
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    if sys.stdin.isatty():
+        print(f"body on stdin: orq brief {role} {slug} < draft.md")
+        return 2
+
+    body = sys.stdin.read()
+    # Every role, scout included: the wake reads the report file, and a scout
+    # briefed without the convention settles in-pane with nothing to read
+    # (scout-stablepairs, 2026-12-05).
+    body += report_convention(report)
+    body += SHELL_RULE
+    if report.exists():
+        report.replace(report.with_suffix(".prev.md"))
+    brief.write_text(body)
+
+    print(f"brief:  {brief} ({len(body)} B)")
+    print(f"report: {report}")
+    print("dispatch:")
+    print(f"  orq dispatch {role} {slug}")
+    print()
+    meter(body, role)
+    return 0
+
+
+def cmd_dispatch(args) -> int:
+    """Prompt a live agent, and prove it started.
+
+    `herdr agent prompt` answers an envelope. A missing agent is an `error`
+    object with no status field, so a caller that reads the status prints its own
+    default and believes it dispatched - that is how a brief goes to an agent the
+    auto-retire sweep closed an hour ago. This checks the registry, the live
+    agent list and the envelope, then waits for `working`; any disagreement is a
+    non-zero exit, not a sentence.
+    """
+    name = f"{args.role}-{args.slug}"
+    caller = caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not dispatch. "
+              f"Only angel and foreman dispatch; report the need upward.")
+        return 1
+    if caller in LEAF_ROLES:
+        own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not drive another agent. "
+                  f"Only {' and '.join(SPAWNERS)} dispatch; report the need upward.")
+            return 1
+    brief = input_file(BRIEFS, f"{name}.md")
+    if not brief.exists():
+        print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")
+        return 2
+    try:
+        registry = load_registry()
+    except OrqError:
+        record = None
+    else:
+        # A slice (`3dchart-2`) keys on its family record, as `family_record` does.
+        record = registry.get(args.slug)
+        if record is None:
+            record = registry.get(re.sub(r"-\d+$", "", args.slug))
+    if record is None:
+        print(f"refusing: no registry record for {args.slug}; spawn it first:\n"
+              f"  orq spawn {args.role} {args.slug}")
+        return 1
+    if record.get("stage") not in ("planning", "working", "review", "shipped"):
+        print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
+              f"spawn it first:\n  orq spawn {args.role} {args.slug}")
+        return 1
+    if not any(row["name"] == name for row in agent_rows(self_ws() or None)):
+        print(f"refusing: no live agent named {name} in this workspace:\n"
+              f"  orq spawn {args.role} {args.slug}")
+        return 1
+    proc = run(["herdr", "agent", "prompt", name, f"Read {brief} and execute it."], timeout=120)
+    try:
+        answer = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        answer = {}
+    if proc.returncode != 0 or answer.get("error"):
+        reason = (answer.get("error") or {}).get("message") or (proc.stderr or proc.stdout).strip()[:200]
+        print(f"prompt failed: {reason}")
+        return 1
+    for _ in range(12):
+        time.sleep(0.5)
+        row = next((item for item in agent_rows() if item["name"] == name), None)
+        if row and row.get("agent_status") == "working":
+            print(f"dispatched {name} ({row['pane_id']}) working")
+            return 0
+    print(f"prompt returned but {name} is not working")
+    print("delivered, not yet working — check herdr agent get, do not resubmit")
+    return 3
+
+
+def meter(body: str, role: str) -> None:
+    refs = len(re.findall(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+", body))
+    quoted = len(re.findall(r"`[^`]+`", body))
+    measured = len(re.findall(r"\bmeasured\b", body, re.IGNORECASE))
+    bad = [
+        line for line in body.splitlines()
+        if re.search(r"look around|explore the (code|repo)|survey the|understand the codebase|"
+                     r"figure out where|read the relevant files", line, re.IGNORECASE)
+    ]
+    assigned = [
+        line for line in body.splitlines()
+        if re.search(r"\b(check|verify|confirm|measure|inspect|trace|find|locate|read)\b.*"
+                     r"(\b(file|line|code|tree|repo|function|type|route|test|spec)\b"
+                     r"|[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|md|json|sh|py):?[0-9]*)", line, re.IGNORECASE)
+    ]
+    print(f"meter: refs {refs}  quoted {quoted}  measured {measured}  chores {len(assigned)}")
+    if bad:
+        print("  PROBLEM: the brief asks the model to explore:")
+        for line in bad[:5]:
+            print(f"    {line.strip()}")
+    if refs < 3:
+        print("  PROBLEM: fewer than 3 file:line facts. A planner turn without a dossier is")
+        print("           the 8x case: send scout-<slug> first and put its facts in the brief.")
+    if len(assigned) > 2:
+        print(f"  WARN: {len(assigned)} lines assign verification work; each is a tool call:")
+        for line in assigned[:5]:
+            print(f"    {line.strip()}")
+        print("        Turn these into facts with scout, or you are paying for discovery.")
+
+
+def live_session_ids() -> set[str]:
+    ids: set[str] = set()
+    for row in agent_rows():
+        sid = (row.get("agent_session") or {}).get("value")
+        if sid:
+            ids.add(sid)
+    return ids
+
+
+def session_roots() -> list[Path]:
+    """Sessions are stored per project directory, so the sweep needs every root."""
+    roots = {Path.home(), SKILL.parent}
+    try:
+        for record in load_registry().values():
+            if record.get("worktree"):
+                roots.add(Path(record["worktree"]))
+    except OrqError:
+        pass
+    for row in agent_rows():
+        if row.get("cwd"):
+            roots.add(Path(row["cwd"]))
+    return sorted(root for root in roots if root.is_dir())
+
+
+def list_sessions(root: Path) -> list[dict]:
+    try:
+        proc = run(["opencode", "session", "list", "--format", "json", "-n", "100000"],
+                   timeout=120, cwd=root)
+    except subprocess.SubprocessError as error:
+        log(f"session list failed in {root}: {error}", self_pane())
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+AGENT_SESSION = re.compile(r"^(foreman|planner|worker|reviewer|scout)-[a-z0-9]+(-\d+)?$")
+
+
+def delete_session(session: dict) -> bool:
+    directory = session.get("directory")
+    cwd = Path(directory) if directory and Path(directory).is_dir() else None
+    proc = run(["opencode", "session", "delete", session["id"]], timeout=120, cwd=cwd)
+    return proc.returncode == 0
+
+
+def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
+    """Hours since anything in this family last did a thing."""
+    newest = max(
+        ((sessions.get((row.get("agent_session") or {}).get("value")) or {})
+         .get("updated") or 0)
+        for row in rows_
+    )
+    # A family with no transcript left has nothing to lose; age is not the guard.
+    return (time.time() * 1000 - newest) / 3_600_000 if newest else float("inf")
+
+
+def cmd_prune(args) -> int:
+    """Close the gap between what is alive and what is still on disk.
+
+    Three leaks: pane ids in watch lists for panes that no longer exist, agent
+    sessions whose pane is gone, and registry records still marked live with no
+    agent behind them. Reports by default; `--apply` acts on the first two.
+    """
+    refuse_leaf("prune the family")
+    cutoff = (time.time() - args.older_than * 3600) * 1000
+    live = live_session_ids()
+
+    sessions: dict[str, dict] = {}
+    for root in session_roots():
+        for session in list_sessions(root):
+            if session.get("id") and session["id"] not in sessions:
+                sessions[session["id"]] = session
+    dead_sessions = [
+        session for session in sessions.values()
+        if AGENT_SESSION.match(session.get("title") or "")
+        and session["id"] not in live
+        and (session.get("created") or 0) < cutoff
+    ]
+    dead_sessions.sort(key=lambda item: item.get("created") or 0)
+
+    try:
+        live_panes = {
+            agent["pane_id"]
+            for agent in herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        }
+    except (OrqError, KeyError, TypeError):
+        live_panes = set()
+    stale_entries = 0
+    for path in sorted({*TMP.glob("herdr-watch-panes.*"), *LEGACY.glob("herdr-watch-panes.*")}):
+        try:
+            lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+        except OSError:
+            continue
+        kept = [line for line in lines if line in live_panes]
+        stale_entries += len(lines) - len(kept)
+
+    try:
+        registry = load_registry()
+    except OrqError:
+        registry = {}
+    live_agents = {row["name"] for row in agent_rows()}
+    agents = agent_rows()
+    busy = {
+        re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"]))
+        for row in agents
+        if row.get("agent_status") in ("working", "blocked")
+    }
+    orphans: dict[str, list[dict]] = {}
+    for row in agents:
+        if row.get("agent_status") in ("working", "blocked"):
+            continue  # busy is not orphaned, whatever the registry says
+        slug = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"])
+        slug = re.sub(r"-\d+$", "", slug)
+        if slug not in busy:
+            orphans.setdefault(slug, []).append(row)
+    untouched = [slug for slug, rows_ in orphans.items()
+                 if idle_hours(rows_, sessions) < args.idle_hours]
+    for slug in untouched:
+        orphans.pop(slug)
+    lingering = [
+        slug for slug, record in registry.items()
+        if record.get("stage") in ("planning", "working", "review")
+        and not any(name in live_agents for name in (record.get("agents") or {}))
+    ]
+    ghosts: list[str] = []
+    now_ms = time.time() * 1000
+    for slug in lingering:
+        record = registry.get(slug) or {}
+        agents_map = record.get("agents") or {} if isinstance(record, dict) else {}
+        pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+        recent = False
+        for session in sessions.values():
+            title = session.get("title") or ""
+            if not (pattern.match(title) or title in agents_map):
+                continue
+            try:
+                updated = float(session.get("updated") or 0)
+            except (TypeError, ValueError):
+                updated = 0
+            if now_ms - updated <= args.idle_hours * 3600 * 1000:
+                recent = True
+                break
+        if not recent:
+            ghosts.append(slug)
+
+    print(f"agent sessions: {len(sessions)} scanned, {len(live)} live, "
+          f"{len(dead_sessions)} dead and older than {args.older_than:g}h")
+    if dead_sessions:
+        oldest = (time.time() * 1000 - (dead_sessions[0].get("created") or 0)) / 3_600_000
+        newest = (time.time() * 1000 - (dead_sessions[-1].get("created") or 0)) / 3_600_000
+        print(f"  age range: {newest:.1f}h .. {oldest:.0f}h")
+        for session in dead_sessions[:8]:
+            print(f"  - {session['id']}  {(session.get('title') or ''):<26} {session.get('directory') or ''}")
+        if len(dead_sessions) > 8:
+            print(f"  ... and {len(dead_sessions) - 8} more")
+    print(f"watch-list entries for dead panes: {stale_entries}")
+    if orphans:
+        print(f"orphan families (idle, no live registry record): {len(orphans)}")
+        for slug, rows_ in sorted(orphans.items(), key=lambda item: -len(item[1])):
+            names = sorted(row["name"] for row in rows_)
+            print(f"  {slug:<18} {len(rows_)} pane(s): {', '.join(names[:3])}"
+                  f"{', ...' if len(names) > 3 else ''}")
+        print("  --apply closes them; or be targeted: orq retire <slug>")
+    if untouched:
+        print(f"families touched in the last {args.idle_hours:g}h, left alone: "
+              f"{', '.join(sorted(untouched))}")
+    if lingering:
+        print(f"registry records still marked live with no agent: {', '.join(lingering)}")
+    print(f"registry ghosts (no live agent, no session touch in {args.idle_hours}h) "
+          f"--apply retires: {', '.join(ghosts) or 'none'}")
+
+    if not args.apply:
+        print("\ndry run: nothing changed. `--apply` deletes old sessions and prunes the"
+              " pane lists; add `--close-orphans` to close the panes above.")
+        return 0
+
+    deleted = 0
+    for session in dead_sessions:
+        if delete_session(session):
+            deleted += 1
+        else:
+            print(f"  could not delete {session['id']}")
+
+    closed = 0
+    retire_plan: list[str] = []
+    orphan_sessions: list[dict] = []
+    for slug, rows_ in (orphans.items() if args.close_orphans else []):
+        for row in rows_:
+            if row["pane_id"] == self_pane():
+                continue
+            if run(["herdr", "pane", "close", row["pane_id"]], timeout=30).returncode == 0:
+                closed += 1
+            sid = (row.get("agent_session") or {}).get("value")
+            if sid:
+                orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
+        retire_plan.append(slug)
+    retire_plan.extend(ghosts)
+
+    def apply_plan(data):
+        changed = []
+        for slug in retire_plan:
+            rec = data.get(slug)
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("stage") == "retired":
+                continue
+            rec["stage"] = "retired"
+            rec["retired"] = iso()
+            changed.append(slug)
+        return changed
+
+    retired: list[str] = registry_update(apply_plan) if retire_plan else []
+    still_live = live_session_ids()
+    swept = sum(
+        1 for session in orphan_sessions
+        if session["id"] not in still_live and delete_session(session)
+    )
+
+    # Re-snapshot so the pane lists lose the panes just closed.
+    try:
+        now_live = {
+            agent["pane_id"]
+            for agent in herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        }
+    except (OrqError, KeyError, TypeError):
+        now_live = live_panes
+    pruned = 0
+    for path in sorted({*TMP.glob("herdr-watch-panes.*"), *LEGACY.glob("herdr-watch-panes.*")}):
+        try:
+            lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+        except OSError:
+            continue
+        own = path.stem.removeprefix("herdr-watch-panes.").replace("-", ":", 1)
+        kept = [line for line in lines if line in now_live or line == own]
+        if len(kept) != len(lines):
+            pruned += len(lines) - len(kept)
+            path.write_text("".join(f"{line}\n" for line in kept))
+
+    print(f"\ndeleted {deleted}/{len(dead_sessions)} old session(s), closed {closed} orphan pane(s), "
+          f"swept {swept} orphan session(s), retired {len(retired)} record(s), pruned {pruned} pane id(s)")
+    remaining = [slug for slug in lingering if slug not in retired]
+    if remaining:
+        print("registry: run `orq retire <slug>` for the records above once you are done with them")
+    return 0
+
+
+def sweep_idle() -> str:
+    """Retire families nobody is using, from inside the watcher.
+
+    The same path as `orq prune --apply --close-orphans`, so an automatic sweep
+    and a manual prune can never disagree about what is loose.
+    """
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        cmd_prune(argparse.Namespace(apply=True, close_orphans=True,
+                                     older_than=24.0, idle_hours=IDLE))
+    lines = [line for line in buffer.getvalue().splitlines() if line.startswith("deleted ")]
+    return lines[-1] if lines else ""
+
+
+def cmd_fresh(args) -> int:
+    refuse_leaf("reset an agent")
+    role, slug = args.role, args.slug
+    name = f"{role}-{slug}"
+    rows = {row["name"]: row for row in agent_rows()}
+    row = rows.get(name)
+    if not row:
+        raise OrqError(f"no such agent: {name} (spawn it instead)")
+    if row.get("agent_status") == "working":
+        raise OrqError(f"refusing: {name} is working; reset it between slices, not during one")
+    model = role_model(role)
+    old_sid = (row.get("agent_session") or {}).get("value")
+    proc = run(
+        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
+         "Acknowledge and wait."],
+        timeout=300,
+    )
+    sid = ""
+    for line in proc.stdout.splitlines():
+        try:
+            sid = json.loads(line).get("sessionID") or sid
+        except json.JSONDecodeError:
+            continue
+    if not sid:
+        raise OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+    herdr_json("agent", "start", name, "--kind", "opencode", "--pane", row["pane_id"],
+               "--timeout", "60000", "--", "--session", sid)
+    print(f"reset {name} -> new session, pane {row['pane_id']}")
+
+    # A reset that leaves the old transcript behind leaks a session per slice,
+    # and the whole point of the reset is that the old context stops being paid.
+    if old_sid and old_sid != sid and not args.keep_old:
+        if delete_session({"id": old_sid, "directory": row.get("cwd")}):
+            print(f"old session deleted: {old_sid}")
+        else:
+            print(f"old session kept (delete failed): {old_sid} (--keep-old to silence)")
+
+    print(ensure_watcher(require_pane()))
+    return 0
+
+
+def cmd_retire(args) -> int:
+    refuse_leaf("retire agents")
+    target = args.target
+    if any(target.startswith(role + "-") for role in ROLES):
+        pattern = re.compile(rf"^{re.escape(target)}$")
+        slug = target.split("-", 1)[1]
+    else:
+        pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(target)}(-\d+)?$")
+        slug = target
+    # Retiring `worker-universe-2` must not write the family's ledger: the
+    # family is `universe`, and a child being closed says nothing about it. The
+    # old path recorded `universe-2` as retired (a stray the family gate can
+    # never match) and, on the no-agent path, could retire the family under the
+    # child's name - which is how a worker being sent home swallowed its
+    # foreman's settle an hour later.
+    # A child is decided by its role, not by an `-N` suffix: `worker-pricing` has
+    # no suffix and still must not retire the `pricing` family. On 2026-12-04 the
+    # foreman retired its one worker, the family was marked retired, and its own
+    # settle was dropped as "family retired, not delivered" a minute later.
+    family = re.sub(r"-\d+$", "", slug)
+    child = target.split("-", 1)[0] in LEAF_ROLES
+    rows = [row for row in agent_rows(self_ws() or None) if pattern.match(row["name"])]
+    if not rows:
+        # A thread whose panes are already gone still needs closing in the record.
+        def mutate_no_live(registry):
+            if child:
+                return False
+            if slug in registry and isinstance(registry[slug], dict) and registry[slug].get("stage") != "retired":
+                registry[slug]["stage"] = "retired"
+                registry[slug]["retired"] = iso()
+                return True
+            return False
+
+        try:
+            changed = registry_update(mutate_no_live)
+        except OrqError:
+            changed = False
+        if child:
+            print(f"no live agents; {slug} is a child, the family stays as it is")
+            return 0
+        if changed:
+            print(f"no live agents; registry: {slug} -> retired")
+            return 0
+        print(f"no agents match {pattern.pattern}")
+        return 1
+    busy = [row for row in rows if row.get("agent_status") in ("working", "blocked")]
+    if busy and not args.force:
+        print("refusing: still working or blocked (re-run with --force if you mean it):")
+        for row in busy:
+            print(f"  {row['name']} {row['pane_id']}")
+        return 1
+
+    pane = self_pane()
+    allow = read_allow(pane) if pane else []
+    for row in rows:
+        if row["pane_id"] == pane:
+            continue
+        closed = run(["herdr", "pane", "close", row["pane_id"]], timeout=30)
+        if closed.returncode == 0:
+            print(f"closed {row['name']} ({row['pane_id']})")
+        if row["pane_id"] in allow:
+            allow.remove(row["pane_id"])
+    if pane:
+        list_file(pane).write_text("".join(f"{item}\n" for item in allow))
+
+    if not args.keep_sessions:
+        still_live = live_session_ids()
+        gone = 0
+        for row in rows:
+            sid = (row.get("agent_session") or {}).get("value")
+            if not sid or sid in still_live:
+                continue
+            if delete_session({"id": sid, "directory": row.get("cwd")}):
+                gone += 1
+        if gone:
+            print(f"sessions deleted: {gone} (keep them next time with --keep-sessions)")
+
+    def mutate_live(registry):
+        if child:
+            return False
+        if slug in registry and isinstance(registry[slug], dict):
+            registry[slug]["stage"] = "retired"
+            registry[slug]["retired"] = iso()
+            return True
+        return False
+
+    try:
+        changed = registry_update(mutate_live)
+    except OrqError as error:
+        print(f"registry: {error}")
+        if child:
+            print(f"registry: {slug} closed; the family {family} stays as it is")
+    else:
+        if child:
+            print(f"registry: {slug} closed; the family {family} stays as it is")
+        elif changed:
+            print(f"registry: {slug} -> retired")
+    return 0
+
+
+def cmd_reviewpack(args) -> int:
+    repo = Path(args.repo).resolve()
+    probe = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], timeout=30)
+    if probe.returncode != 0:
+        raise OrqError(f"not a git repo: {repo} ({probe.stderr.strip()})")
+    repo = Path(probe.stdout.strip())
+    REVIEWS.mkdir(parents=True, exist_ok=True)
+    out = REVIEWS / f"{args.slug}.md"
+    base = args.rev
+
+    def git(*git_args: str, timeout: float = 120) -> str:
+        proc = run(["git", *git_args], timeout=timeout, cwd=repo)
+        return proc.stdout if proc.returncode == 0 else f"(git {' '.join(git_args)} failed: {proc.stderr.strip()})"
+
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
+    head = git("rev-parse", "--short", "HEAD").strip()
+    subject = git("log", "-1", "--format=%s").strip()
+    untracked = [
+        line[3:] for line in git("status", "--porcelain").splitlines() if line.startswith("??")
+    ]
+    excludes = [":(exclude)web/node_modules", ":(exclude)target", ":(exclude).codegraph"]
+    diff = git("diff", base, "--", ".", *excludes)
+    stat = git("diff", "--stat", base)
+
+    out.write_text(
+        "\n".join(
+            [
+                f"# Review pack: {args.slug}",
+                "",
+                f"Repo: {repo}",
+                f"Diff: {base}..working tree   Branch: {branch}",
+                f"HEAD: {head} {subject}",
+                "",
+                "This file IS the change. Read it and judge it; do not survey the tree, do",
+                "not read dependency source (node_modules, vendored crates), and do not run",
+                "git commands of your own. If a fact you need is not here, say exactly what",
+                "is missing and stop.",
+                "",
+                "## Files touched",
+                "```",
+                stat.rstrip(),
+                "```",
+                "",
+                "## Untracked files (new, contents follow in the diff below if tracked)",
+                "```",
+                "\n".join(untracked),
+                "```",
+                "",
+                "## Diff",
+                "```diff",
+                diff.rstrip(),
+                "```",
+                "",
+            ]
+        )
+    )
+    changed = len(re.findall(r"^[+-][^+-]", diff, re.MULTILINE))
+    size = out.stat().st_size
+    print(f"pack: {out}  ({size // 1024} KiB)")
+    if changed < 5:
+        print(f"WARNING: almost no changed lines against {base}. The tree may already be")
+        print("         committed: pass the base revision (e.g. the commit before the work).")
+    if size > 400_000:
+        print("WARNING: over 400 KiB. Split the review by directory, or send --stat only")
+        print("         and the hunks that matter; a diff this size is a slice too big.")
+    return 0
+
+
+# --- the watcher ------------------------------------------------------------
+
+
+class Watcher:
+    """One orchestrator's event stream. Events are hints; the snapshot is truth."""
+
+    def __init__(self, pane: str, ws: str = "", allow: list[str] | None = None):
+        self.pane = pane
+        self.ws = ws
+        self.coalesce = COALESCE
+        self.quiet_ms = QUIET
+        self.panes: dict[str, dict] = {}
+        self.allow = allow if allow is not None else read_allow(pane)
+        self.sock: socket.socket | None = None
+        self.sel = selectors.DefaultSelector()
+        self.buf = ""
+        self.subscribed: list[str] = []
+        self.pending: dict[str, str] = {}
+        # Wakes the pane could not accept (blocked on a question, prompt
+        # failed). They keep retrying from here; the inbox file is the durable
+        # copy and is reloaded by loop() after a restart.
+        self.outbox: list[dict] = []
+        self.retry_after = 5.0
+        self.pane_missing_grace = PANE_MISSING_GRACE
+        self.own_seen_at = now()
+        self.last_snapshot_count = 1  # unknown yet; 0 means the snapshot was empty
+        self.absent: dict[str, int] = {}
+        self.state_path = state_file(pane)
+        self.flush_at: float | None = None
+        self.stalls: dict[str, list] = {}
+        self.family_at_hold: dict[str, dict] = {}
+        self.report_at_work: dict[str, int | None] = {}
+        self.announced: dict[str, int] = {}
+        self.inbox_path = inbox_file(pane)
+        self.next_tick_at = now()
+        self.sweep_at = now() + SWEEP
+        self.reconnect_at = 0.0
+        self.stop = False
+        # seams for the selftest
+        self.deliver = self._deliver
+        self.read_seq = self._state_seq
+        self.live_family = self._live_family
+        self.refresh = self._refresh
+
+    # -- external facts ------------------------------------------------------
+
+    def _state_seq(self, name: str) -> int | None:
+        try:
+            agent = herdr_json("agent", "get", name).get("result", {}).get("agent", {})
+        except (OrqError, KeyError):
+            return None
+        seq = agent.get("state_change_seq")
+        return seq if isinstance(seq, int) else None
+
+    def _live_family(self, slug: str) -> list[dict]:
+        """A foreman's children are in HIS pane list, not this subscription.
+
+        Ask Herdr live by name: a grandchild is visible without being watched.
+        """
+        try:
+            agents = herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        except (OrqError, KeyError, TypeError) as error:
+            log(f"family snapshot failed: {error}", self.pane)
+            return []
+        pattern = child_re(slug)
+        return [
+            {"name": agent["name"], "status": agent.get("agent_status")}
+            for agent in agents
+            if (not self.ws or agent.get("workspace_id") == self.ws)
+            and isinstance(agent.get("name"), str)
+            and pattern.match(agent["name"])
+        ]
+
+    def _refresh(self) -> None:
+        agents = herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        self.last_snapshot_count = len(
+            [a for a in agents if not self.ws or a.get("workspace_id") == self.ws])
+        present: dict[str, dict] = {}
+        for agent in agents:
+            if self.ws and agent.get("workspace_id") != self.ws:
+                continue
+            pane_id = agent.get("pane_id")
+            if not pane_id:
+                continue
+            if pane_id == self.pane:
+                self.own_seen_at = now()
+            # The own pane is never in the allow list by construction: spawn
+            # appends children to the list of the spawner, never the spawner
+            # itself. Filtering it out here made tick() read its permanent
+            # absence as death and exit ~60s after any list rewrite.
+            if self.allow and pane_id not in self.allow and pane_id != self.pane:
+                continue
+            name = agent.get("name") or ""
+            present[pane_id] = {
+                "name": name or (agent.get("terminal_title") or "").split("|")[-1].strip(),
+                "status": agent.get("agent_status"),
+                "named": bool(name),
+            }
+        # Merge, do not replace: a snapshot that returns a subset must not
+        # wipe the baseline the next transition is diffed against (a pane
+        # seen working before the subset, idle after it, is a settle - with
+        # replace semantics it reappeared as never-seen and was dropped).
+        # Absent panes keep their last status for ABSENT_TICKS healthy
+        # snapshots, then drop. A pane removed from the allow list (retire)
+        # drops at once: membership is the list file to give.
+        merged: dict[str, dict] = {}
+        for pid, entry in self.panes.items():
+            if pid in present:
+                continue  # present wins below
+            if self.allow and pid not in self.allow and pid != self.pane:
+                continue
+            self.absent[pid] = self.absent.get(pid, 0) + 1
+            if self.absent[pid] <= ABSENT_TICKS:
+                merged[pid] = entry
+        for pid in present:
+            self.absent.pop(pid, None)
+        merged.update(present)
+        self.panes = merged
+
+    def _save_state(self) -> None:
+        # Persist the baseline so a restart reconciles, not resets. Without
+        # this, a restarted watcher re-baselines every child at its current
+        # status on the first tick: a settle that landed while we were down
+        # has no working->idle edge left to announce. The persisted status
+        # is that edge.
+        try:
+            payload = {
+                "panes": {pid: {"name": entry["name"], "status": entry["status"],
+                                "named": entry["named"]}
+                          for pid, entry in self.panes.items()},
+                "announced": self.announced,
+            }
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload))
+            tmp.replace(self.state_path)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _load_state(self) -> None:
+        try:
+            payload = json.loads(self.state_path.read_text())
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        panes = payload.get("panes")
+        if isinstance(panes, dict):
+            self.panes = {
+                pid: {"name": str(entry.get("name") or ""), "status": entry.get("status"),
+                      "named": bool(entry.get("named"))}
+                for pid, entry in panes.items() if isinstance(entry, dict)
+            }
+        announced = payload.get("announced")
+        if isinstance(announced, dict):
+            self.announced = {name: int(mtime) for name, mtime in announced.items()
+                              if isinstance(mtime, (int, float))}
+
+    def watched_ids(self) -> list[str]:
+        return sorted(pid for pid, entry in self.panes.items() if entry["named"] and pid != self.pane)
+
+    # -- report files --------------------------------------------------------
+
+    def report_head(self, name: str) -> dict | None:
+        path = input_file(OUT, f"{name}.md")
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            return {"path": path, "bytes": 0, "mtime": 0, "head": ""}
+        return {
+            "path": path,
+            "bytes": len(text),
+            "mtime": stat.st_mtime_ns,
+            "head": "\n".join(text.split("\n")[:20])[:1600],
+        }
+
+    def fresh_report(self, name: str) -> dict | None:
+        """This task's result, not the previous one and not one already announced.
+
+        Identity, not time: a report unchanged since the pane last started working
+        is the answer to the previous task. A report already announced once is the
+        answer to this one, already delivered - a foreman who takes another step
+        after writing it is working, not reporting.
+        """
+        report = self.report_head(name)
+        if report is None:
+            return None
+        before = self.report_at_work.get(name)
+        if before is not None and before == report["mtime"]:
+            return None
+        if self.announced.get(name) == report["mtime"]:
+            return None
+        return report
+
+    @staticmethod
+    def first_line(head: str) -> str:
+        for line in head.split("\n"):
+            if line.strip():
+                return line.strip()
+        return ""
+
+    @staticmethod
+    def chrome_free(text: str) -> str:
+        keep = []
+        for line in text.split("\n"):
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            if re.search(r"[▀▄█▙▟╹┃╻╽│└┌┐┘]", line):
+                continue
+            if re.match(r"^\s*~:", line):
+                continue
+            if line.strip():
+                keep.append(line)
+        return "\n".join(keep[-12:])
+
+    # -- composition ---------------------------------------------------------
+
+    def compose_wake(self, name: str, status: str) -> tuple[str, list[tuple[str, int]]]:
+        report = self.report_head(name)
+        announced: list[tuple[str, int]] = []
+        if report:
+            body = report["head"]
+            note = (f"report {report['path']} ({max(1, round(report['bytes'] / 1024))} KiB), "
+                    "first 20 lines below")
+            announced.append((name, report["mtime"]))
+        else:
+            try:
+                tail = run(["herdr", "agent", "read", name, "--source", "recent-unwrapped",
+                            "--lines", "30"], timeout=60)
+                body = self.chrome_free(tail.stdout)
+            except (OrqError, subprocess.SubprocessError) as error:
+                body = f"(read failed: {error})"
+            note = (f"no report file at {OUT / f'{name}.md'}; pane tail only. "
+                    f"More: herdr agent read {name} --lines 40")
+        if status == "blocked":
+            ask = "A block is a user decision: inspect and ask, never guess an approval."
+        elif status.startswith("quiet") or status.startswith("stalled"):
+            ask = ("Suspected stall: nudge it, re-brief it, or take the task back. "
+                   "Do not assume the work is done.")
+        else:
+            ask = "Act on this; open the full report only if the summary is not enough."
+        return f"[herdr event] {name} is {status} - {note}\n\n=== {name}\n{body}\n\n{ask}", announced
+
+    def compose_batch(self, items: list[dict]) -> tuple[str, list[tuple[str, int]]]:
+        order = {"blocked": 0, "done": 1, "idle": 2}
+        items = sorted(items, key=lambda item: order.get(item["status"], 3))
+        header = f"[herdr event] {len(items)} settled: " + ", ".join(
+            f"{item['name']} {item['status']}" for item in items
+        )
+        lines = [header, ""]
+        used = len(header)
+        dropped = 0
+        announced: list[tuple[str, int]] = []
+        for item in items:
+            report = self.report_head(item["name"])
+            if report:
+                line = (f"- {item['name']} {item['status']} - {report['path']} "
+                        f"({max(1, round(report['bytes'] / 1024))} KiB): "
+                        f"\"{self.first_line(report['head'])[:160]}\"")
+                announced.append((item["name"], report["mtime"]))
+            else:
+                line = (f"- {item['name']} {item['status']} - no report file; "
+                        f"herdr agent read {item['name']} --lines 40")
+            if used + len(line) > BATCH_CAP:
+                dropped += 1
+                continue
+            used += len(line) + 1
+            lines.append(line)
+        if dropped:
+            lines.append(f"- (+{dropped} more; herdr agent list)")
+        lines.extend(["", "Act on each; open a report only where the line is not enough."])
+        return "\n".join(lines), announced
+
+    # -- delivery ------------------------------------------------------------
+
+    def _deliver(self, message: str) -> bool:
+        error = ""
+        for attempt in (1, 2):
+            try:
+                proc = run(["herdr", "agent", "prompt", self.pane, message], timeout=120)
+                if proc.returncode == 0:
+                    log(f"prompted {self.pane} ({len(message)}B)", self.pane)
+                    return True
+                error = (proc.stderr or proc.stdout).strip()[:300]
+            except (OrqError, subprocess.SubprocessError) as caught:
+                error = str(caught)[:300]
+            if attempt == 1:
+                time.sleep(1)
+        log(f"prompt failed: {error}; queued to {self.inbox_path}", self.pane)
+        try:
+            already = self.inbox_path.exists() and message in self.inbox_path.read_text(errors="replace")
+            if not already:
+                with self.inbox_path.open("a") as handle:
+                    handle.write(f"\n---\n{message}\n")
+        except OSError as write_error:
+            log(f"inbox write failed: {write_error}", self.pane)
+        return False
+
+    def _load_outbox(self) -> None:
+        """Reload wakes queued before a restart, so a block that cost us the
+        prompt does not cost us the settle too (scout-exec-clmm, 2026-12-05:
+        prompted while the orchestrator pane was blocked on a question, the
+        wake landed in the inbox, and nothing ever re-sent it)."""
+        self.outbox = []
+        try:
+            text = self.inbox_path.read_text(errors="replace")
+        except OSError:
+            return
+        for part in text.split("\n---\n"):
+            message = part.strip("\n")
+            if message.strip():
+                self.outbox.append({"message": message, "announced": [], "next": now()})
+        if self.outbox:
+            log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
+
+    def _announce_preexisting_blocked(self) -> None:
+        """A pane blocked before this watcher first ran has no transition to
+        reconcile: with no persisted baseline there is no previous status, so
+        the tick never ingests it and a foreman sitting on a question is
+        invisible until it happens to move. Announce it once at startup,
+        unless the persisted baseline already recorded it blocked."""
+        known = {pid: entry["status"] for pid, entry in self.panes.items()}
+        try:
+            self.refresh()
+        except (OrqError, KeyError, TypeError) as error:
+            log(f"startup blocked check failed: {error}", self.pane)
+            return
+        for pid, entry in list(self.panes.items()):
+            if (entry["named"] and entry["status"] == "blocked"
+                    and known.get(pid) != "blocked"):
+                log(f"{entry['name']}: blocked before this watcher started (wake)", self.pane)
+                self.enqueue(entry["name"], "blocked")
+
+    def _forget_inbox(self, message: str) -> None:
+        try:
+            text = self.inbox_path.read_text(errors="replace")
+        except OSError:
+            return
+        block = f"\n---\n{message}\n"
+        if block in text:
+            text = text.replace(block, "\n", 1)
+        elif message in text:
+            text = text.replace(message, "", 1)
+        else:
+            return
+        try:
+            if text.strip():
+                self.inbox_path.write_text(text)
+            else:
+                self.inbox_path.unlink(missing_ok=True)
+        except OSError as error:
+            log(f"inbox prune failed: {error}", self.pane)
+
+    def drain_outbox(self) -> None:
+        while self.outbox and self.outbox[0]["next"] <= now():
+            item = self.outbox.pop(0)
+            if self.deliver(item["message"]) is not False:
+                for name, mtime in item.get("announced", []):
+                    self.announced[name] = mtime
+                self._save_state()
+                self._forget_inbox(item["message"])
+                log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
+            else:
+                item["next"] = now() + self.retry_after
+                self.outbox.insert(0, item)
+                break
+
+    # -- state machine -------------------------------------------------------
+
+    def others_working(self) -> bool:
+        return any(entry["named"] and entry["status"] == "working" for entry in self.panes.values())
+
+    def flush(self) -> None:
+        self.flush_at = None
+        if not self.pending:
+            return
+        items = [{"name": name, "status": status} for name, status in self.pending.items()]
+        self.pending = {}
+        if len(items) == 1:
+            message, announced = self.compose_wake(items[0]["name"], items[0]["status"])
+        else:
+            message, announced = self.compose_batch(items)
+        summary = ",".join(f"{item['name']}:{item['status']}" for item in items)
+        log(f"flush {summary} ({len(message)}B)", self.pane)
+        if self.deliver(message) is not False:
+            for name, mtime in announced:
+                self.announced[name] = mtime
+            self._save_state()
+        else:
+            # Not delivered, not announced: marking it announced here is what
+            # swallowed scout-exec-clmm - the settle was recorded as told, the
+            # inbox copy was never re-sent, and reconciliation stayed silent.
+            self.outbox.append({"message": message, "announced": announced,
+                                "next": now() + self.retry_after})
+            log(f"wake queued for retry ({summary})", self.pane)
+
+    def enqueue(self, name: str, status: str) -> None:
+        self.pending[name] = status
+        if status == "blocked" or not self.others_working() or len(self.pending) > MAX_PENDING:
+            self.flush()
+            return
+        if self.flush_at is None:
+            self.flush_at = now() + self.coalesce
+            log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
+
+    def family_record(self, name: str, registry: dict | None = None) -> dict | None:
+        """The registry record that owns this agent, most specific name first.
+
+        `reviewer-stablepairs-2` is the second attempt at a family, and
+        `stablepairs-2` can be a record of its own beside the retired
+        `stablepairs`. Stripping the numeric suffix unconditionally landed on
+        the retired parent and filed every settle of the live family as
+        "family retired, not delivered" (2026-12-05T12:13Z, reviewer wake
+        missed). A slice without its own record still falls back to the base
+        slug, which is why both names are tried.
+        """
+        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name)
+        if registry is None:
+            try:
+                registry = load_registry()
+            except OrqError:
+                return None
+        for slug in (stem, re.sub(r"-\d+$", "", stem)):
+            record = registry.get(slug)
+            if record is not None:
+                return record
+        return None
+
+    def retired_family(self, name: str, registry: dict | None = None) -> bool:
+        """The registry is the ledger: a family it no longer marks live is not news.
+
+        A pane closed by `orq retire` does not end the run - the session keeps
+        going in the background service and can spawn children and write reports
+        long after the family was abandoned. Those settles are noise, and acting
+        on one restarts work the owner already stopped. Only a record this
+        session's own registry still marks live may reach the orchestrator.
+        """
+        record = self.family_record(name, registry)
+        # `shipped` is how a family ends on its own: the foreman writes the
+        # report, marks the ledger, then goes idle. Treating it as retired
+        # swallowed the one settle that says the work is done - foreman-universe
+        # was dropped as "not delivered" at 18:29 and the orchestrator only
+        # found out when the owner asked why. Only a family taken away by hand
+        # (`retired`, `abandoned`, `cancelled`) is not news.
+        return record is not None and record.get("stage") not in (
+            "planning",
+            "working",
+            "review",
+            "shipped",
+        )
+
+    def shipped_family(self, name: str, registry: dict | None = None) -> bool:
+        """The family closed itself: its report is the settle, not a step."""
+        record = self.family_record(name, registry)
+        return record is not None and record.get("stage") == "shipped"
+
+    def should_speak(self, previous: str, status: str, name: str) -> bool | str:
+        if previous == status:
+            return False
+        if status == "blocked":
+            return True
+        if not (status in ("idle", "done") and previous == "working"):
+            return False
+        if name.startswith("foreman-"):
+            if self.shipped_family(name):
+                # A family that closed itself is not "between steps". Deliver
+                # its report once, then stay quiet: on 2026-12-04 a shipped
+                # foreman flickered working -> done, was held for "no report",
+                # and the stall woke the orchestrator 20 minutes later about
+                # work it had already read.
+                report = self.report_head(name)
+                if report and report["mtime"] != self.report_at_work.get(name):
+                    self.report_at_work[name] = report["mtime"]
+                    return True
+                return False
+            if not self.fresh_report(name):
+                return HOLD
+        return True
+
+    def clear_stall(self, name: str) -> None:
+        self.stalls.pop(name, None)
+
+    def family_working(self, slug: str) -> bool:
+        return any(child["status"] == "working" for child in self.live_family(slug))
+
+    def snapshot_family(self, name: str, slug: str) -> None:
+        if name in self.family_at_hold:
+            return
+        self.family_at_hold[name] = {
+            child["name"]: self.read_seq(child["name"]) for child in self.live_family(slug)
+        }
+
+    def family_moved(self, name: str) -> bool:
+        seqs = self.family_at_hold.get(name)
+        if not seqs:
+            return False
+        for child, was in seqs.items():
+            current = self.read_seq(child)
+            if current is not None and was is not None and current != was:
+                return True
+        return False
+
+    def arm_stall(self, name: str, round_: int = 0) -> None:
+        if name in self.stalls:
+            return
+        armed_at = self.read_seq(name)
+        self.snapshot_family(name, name.removeprefix("foreman-"))
+        self.stalls[name] = [now() + self.quiet_ms, round_, armed_at]
+
+    def handle_stall(self, name: str) -> None:
+        if name not in self.stalls:
+            return
+        if self.retired_family(name):
+            self.stalls.pop(name, None)
+            self.family_at_hold.pop(name, None)
+            log(f"{name}: quiet wake dropped (family retired)", self.pane)
+            return
+        _, round_, armed_at = self.stalls.pop(name)
+        if self.fresh_report(name):
+            self.family_at_hold.pop(name, None)
+            return
+        entry = next((item for item in self.panes.values() if item["name"] == name), None)
+        if not entry or entry["status"] not in ("idle", "done"):
+            self.family_at_hold.pop(name, None)
+            return
+        slug = name.removeprefix("foreman-")
+        waiting = self.family_working(slug)
+        moved = self.read_seq(name) != armed_at
+        child_moved = self.family_moved(name)
+        if round_ < QUIET_ROUNDS and (waiting or moved or child_moved):
+            why = "a child is working" if waiting else ("a child is active" if child_moved else "he is active")
+            log(f"{name}: quiet but {why} - re-arming", self.pane)
+            self.family_at_hold.pop(name, None)
+            self.arm_stall(name, round_ + 1)
+            return
+        minutes = max(1, round(self.quiet_ms / 60))
+        status = f"quiet {minutes}m: no report, nothing working, no activity"
+        log(f"{name}: {status} (wake)", self.pane)
+        self.family_at_hold.pop(name, None)
+        self.enqueue(name, status)
+
+    def ingest(self, pane_id: str | None, status: str | None, from_snapshot: bool = False) -> None:
+        if not pane_id or not status or pane_id == self.pane:
+            return
+        known = self.panes.get(pane_id)
+        if known is None:
+            if not from_snapshot:
+                self.refresh()
+            known = self.panes.get(pane_id)
+        if known is None or not known["named"]:
+            log(f"{pane_id}: {status} outside this session's family (quiet)", self.pane)
+            return
+        name = known["name"]
+        previous = known["status"] or "unknown"
+        self.panes[pane_id] = {**known, "status": status}
+        self._save_state()
+
+        if self.retired_family(name):
+            self.pending.pop(name, None)
+            self.clear_stall(name)
+            log(f"{name}: {status} (family retired, not delivered)", self.pane)
+            return
+
+        if status == "working":
+            if name.startswith("foreman-"):
+                report = self.report_head(name)
+                self.report_at_work[name] = report["mtime"] if report else None
+                self.family_at_hold.pop(name, None)
+            self.clear_stall(name)
+            if self.pending.pop(name, None) is not None:
+                log(f"{name}: working again, dropped from the batch", self.pane)
+            if not self.pending:
+                self.flush_at = None
+            return
+
+        speak = self.should_speak(previous, status, name)
+        if speak is True:
+            self.enqueue(name, status)
+        elif speak == HOLD:
+            log(f"{name}: {previous} -> {status} (held: foreman between steps, no report)", self.pane)
+            self.arm_stall(name)
+        else:
+            log(f"{name}: {previous} -> {status} (quiet)", self.pane)
+
+    # -- loop ----------------------------------------------------------------
+
+    def next_timeout(self) -> float:
+        deadlines = [self.next_tick_at]
+        if self.flush_at is not None:
+            deadlines.append(self.flush_at)
+        if self.outbox:
+            deadlines.append(self.outbox[0]["next"])
+        deadlines.extend(timer[0] for timer in self.stalls.values())
+        return max(0.0, min(1.0, min(deadlines) - now()))
+
+    def run_timers(self) -> None:
+        self.drain_outbox()
+        if self.flush_at is not None and now() >= self.flush_at:
+            self.flush()
+        if self.sweep_at <= now():
+            self.sweep_at = now() + SWEEP
+            try:
+                summary = sweep_idle()
+            except (OrqError, KeyError, TypeError) as error:
+                log(f"sweep failed: {error}", self.pane)
+            else:
+                if summary:
+                    log(summary, self.pane)
+        for name in [name for name, timer in self.stalls.items() if timer[0] <= now()]:
+            self.handle_stall(name)
+
+    def reconcile(self) -> None:
+        """Catch a transition that never arrived as an event.
+
+        The socket is a latency optimisation, not a source of truth: panes that
+        settled while we were reconnecting, or that were spawned after the last
+        subscribe, are found here within one tick.
+        """
+        before = {pid: entry["status"] for pid, entry in self.panes.items()}
+        kept = {pid: dict(entry) for pid, entry in self.panes.items()}
+        try:
+            self.refresh()
+        except (OrqError, KeyError, TypeError) as error:
+            log(f"snapshot failed: {error}", self.pane)
+            return
+        if self.last_snapshot_count == 0 and before:
+            # An empty snapshot is a snapshot fault, not a mass retirement:
+            # keep the baseline and report that nothing happened.
+            self.panes = kept
+            log(f"empty snapshot - keeping {len(kept)} known pane(s)", self.pane)
+            return
+        for pid, entry in self.panes.items():
+            previous = before.get(pid)
+            current = entry["status"]
+            if previous is not None and previous != current:
+                entry["status"] = previous  # ingest reads prev, then sets it
+                self.ingest(pid, current, from_snapshot=True)
+        for pid in [item for item in before if item not in self.panes]:
+            log(f"{pid}: gone from snapshot", self.pane)
+
+    def tick(self) -> None:
+        allow = read_allow(self.pane)
+        if allow != self.allow:
+            self.allow = allow
+        self.reconcile()
+        if self.stop:
+            return
+        # A watcher whose own pane is gone (retired foreman) must not wander
+        # on prompting a dead target forever - but absence from a snapshot
+        # is not death. Snapshots arrive as subsets, prune rewrites the
+        # lists from whatever snapshot it caught, and the own pane is
+        # normally absent from the allow-filtered set altogether: the old
+        # 6-tick rule exited a healthy watcher ~60s after any such rewrite
+        # (foreman-stablepairs watcher, 2026-12-05 11:00Z - scout settle
+        # missed). Exit only after a grace of healthy snapshots in which
+        # the own pane never appeared. own_seen_at moves only in _refresh,
+        # on a snapshot that actually contains the pane.
+        if now() - self.own_seen_at > self.pane_missing_grace:
+            log(f"own pane {self.pane} absent from snapshot for "
+                f"{round(now() - self.own_seen_at)}s - watcher exiting", self.pane)
+            self.stop = True
+            return
+        if self.watched_ids() != self.subscribed:
+            self.subscribe()
+
+    def subscribe(self) -> None:
+        self.close_socket()
+        ids = self.watched_ids()
+        if not ids:
+            self.subscribed = []
+            return
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            sock.connect(str(SOCKET_PATH))
+            sock.sendall(
+                (
+                    json.dumps(
+                        {
+                            "id": f"orchestrator-watch-{self.pane}",
+                            "method": "events.subscribe",
+                            "params": {
+                                "subscriptions": [
+                                    {"type": "pane.agent_status_changed", "pane_id": pid} for pid in ids
+                                ]
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            sock.setblocking(True)
+        except OSError as error:
+            log(f"connect failed: {error}; retry on next tick", self.pane)
+            self.subscribed = []
+            return
+        self.sock = sock
+        self.sel.register(sock, selectors.EVENT_READ)
+        self.subscribed = ids
+        log(f"subscribed to {','.join(ids)} ws={self.ws or 'any'} (self {self.pane})", self.pane)
+
+    def close_socket(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sel.unregister(self.sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.buf = ""
+
+    def read_socket(self) -> None:
+        if self.sock is None:
+            return
+        try:
+            chunk = self.sock.recv(65536)
+        except OSError as error:
+            log(f"read failed: {error}", self.pane)
+            self.subscribed = []
+            self.close_socket()
+            return
+        if not chunk:
+            log("connection closed; reconnecting on next tick", self.pane)
+            self.subscribed = []
+            self.close_socket()
+            return
+        self.buf += chunk.decode(errors="replace")
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            self.handle_message(message)
+
+    def handle_message(self, message: dict) -> None:
+        if message.get("error", {}).get("code") == "events_lost":
+            log("events_lost: reopening subscription", self.pane)
+            self.subscribed = []
+            self.close_socket()
+            return
+        if message.get("result", {}).get("type") == "subscription_started":
+            log("subscription_started", self.pane)
+            return
+        data = message.get("data") or message
+        if (message.get("event") or data.get("event")) != "pane.agent_status_changed":
+            return
+        self.ingest(data.get("pane_id"), data.get("agent_status"))
+
+    def loop(self) -> int:
+        signal.signal(signal.SIGTERM, self._stop)
+        signal.signal(signal.SIGINT, self._stop)
+        pid_file(self.pane).write_text(str(os.getpid()))
+        log(f"watcher start pid={os.getpid()}", self.pane)
+        self._load_state()
+        self._load_outbox()
+        self._announce_preexisting_blocked()
+        while not self.stop:
+            try:
+                events = self.sel.select(self.next_timeout())
+            except OSError:
+                events = []
+            for key, _ in events:
+                if key.fileobj is self.sock:
+                    self.read_socket()
+            self.run_timers()
+            if now() >= self.next_tick_at:
+                self.tick()
+                self.next_tick_at = now() + TICK
+        self.close_socket()
+        log("watcher stop", self.pane)
+        return 0
+
+    def _stop(self, *_) -> None:
+        self.stop = True
+
+
+def cmd_watch(args) -> int:
+    refuse_leaf("run the watcher")
+    if args.stop:
+        pane = args.pane or require_pane()
+        pid = read_pid(pane)
+        if not pid or not pid_alive(pid):
+            print(f"no watcher for {pane}")
+            return 1
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        pid_file(pane).unlink(missing_ok=True)
+        print(f"stopped watcher {pid}")
+        return 0
+    if args.restart:
+        pane = args.pane or require_pane()
+        pid = read_pid(pane)
+        if pid and pid_alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                if not pid_alive(pid):
+                    break
+                time.sleep(0.1)
+        pid_file(pane).unlink(missing_ok=True)
+        print(ensure_watcher(pane))
+        try:
+            print("\n".join(LOG.read_text().splitlines()[-4:]))
+        except OSError:
+            print("(no log yet)")
+        return 0
+    if args.selftest:
+        return selftest()
+    if args.print_wake:
+        watcher = Watcher(args.pane or self_pane() or "w9:p1", args.workspace or self_ws())
+        watcher.refresh()
+        status = args.wake_status or args.print_wake_status or "idle"
+        message, _ = watcher.compose_wake(args.print_wake, status)
+        print(f"{len(message)}B\n---\n{message}")
+        return 0
+    pane = args.pane or require_pane()
+    return Watcher(pane, args.workspace or self_ws()).loop()
+
+
+# --- status and doctor ------------------------------------------------------
+
+
+def cmd_status(_args) -> int:
+    pane = self_pane()
+    ws = self_ws()
+    print(f"pane {pane or '-'}  workspace {ws or '-'}")
+    pid = read_pid(pane) if pane else None
+    if pid and pid_alive(pid):
+        print(f"watcher pid {pid} (running)")
+    else:
+        print("watcher: not running  -> orq watch --restart")
+
+    rows = agent_rows(ws or None)
+    listed = set(read_allow(pane)) if pane else set()
+    registry = load_registry()
+    stages = {}
+    for slug, record in registry.items():
+        for name in (record.get("agents") or {}):
+            stages[name] = record.get("stage")
+    print("\nfamily:")
+    for row in sorted(rows, key=lambda item: item["name"]):
+        mark = "*" if row["pane_id"] in listed else " "
+        print(f" {mark} {row['name']:<28} {str(row.get('agent_status')):<8} "
+              f"{row['pane_id']:<8} {stages.get(row['name']) or '-'}")
+    if not rows:
+        print("  (none in this workspace)")
+    others = [row for row in agent_rows() if ws and row.get("workspace_id") != ws]
+    if others:
+        print(f"\nelsewhere ({len(others)} agent(s) in other workspaces):")
+        for row in sorted(others, key=lambda item: item["name"]):
+            print(f"   {row['name']:<28} {str(row.get('agent_status')):<8} "
+                  f"{row['pane_id']:<8} {row.get('workspace_id')}")
+        print("  sweep them with: orq prune")
+    dead = listed - {row["pane_id"] for row in rows}
+    if dead:
+        print(f"\nstale watch entries: {len(dead)} (orq retire <slug>, or they are ignored)")
+    print(f"\nregistry: {len(registry)} record(s) in {STATE}")
+    return 0
+
+
+def cmd_doctor(_args) -> int:
+    checks: list[tuple[bool, str]] = []
+    warnings: list[str] = []
+
+    def check(ok: bool, label: str) -> None:
+        checks.append((ok, label))
+        print(f"{'OK  ' if ok else 'FAIL'} {label}")
+
+    def warn(ok: bool, label: str) -> None:
+        if ok:
+            print(f"OK   {label}")
+        else:
+            warnings.append(label)
+            print(f"WARN {label}")
+
+    pane = self_pane()
+    ws = self_ws()
+    check(os.environ.get("HERDR_ENV") == "1", f"HERDR_ENV=1 (got {os.environ.get('HERDR_ENV') or 'unset'})")
+    check(bool(pane), f"HERDR_PANE_ID set (got {pane or 'unset'})")
+    check(bool(shutil.which("herdr")), "herdr on PATH")
+    found = shutil.which("orq")
+    check(found is not None, "orq on PATH (ln -s this file into ~/.local/bin)")
+    if found:
+        warn(Path(found).resolve() == Path(__file__).resolve(), f"orq resolves here ({found})")
+    check(SOCKET_PATH.exists(), f"socket {SOCKET_PATH}")
+    check(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}")
+    rtk = shutil.which("rtk")
+    check(rtk is not None, f"rtk on PATH ({rtk or 'missing'})")
+    plugin = Path.home() / ".config/opencode/plugins" / "rtk.ts"
+    check(plugin.exists(), f"rtk OpenCode plugin ({plugin})")
+    DOCTOR_ROLES = (*ROLES, "angel")
+    missing_rtk = [
+        role for role in DOCTOR_ROLES
+        if "rtk " not in (AGENTS / f"{role}.md").read_text()
+    ]
+    warn(not missing_rtk, f"role profiles without an rtk rule: {', '.join(missing_rtk) or 'none'}")
+
+    models: dict[str, str] = {}
+    for role in DOCTOR_ROLES:
+        link = Path.home() / ".config/opencode/agents" / f"{role}.md"
+        target = link.resolve() if link.exists() else None
+        check(
+            target == (AGENTS / f"{role}.md").resolve(),
+            f"agent profile {role}.md -> {AGENTS / f'{role}.md'}",
+        )
+        try:
+            model = role_model(role)
+            models[role] = model
+            print(f"model {role}: {model}")
+        except OrqError as error:
+            check(False, f"{role}.md model line ({error})")
+    warn(len(set(models.values())) <= 1, "all role models identical" if len(set(models.values())) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
+
+    try:
+        registry = load_registry()
+        check(True, f"registry parses ({len(registry)} records)")
+        live = {row["name"] for row in agent_rows(ws or None)}
+        lingering = [
+            slug for slug, record in registry.items()
+            if record.get("stage") in ("planning", "working", "review")
+            and not any(name in live for name in (record.get("agents") or {}))
+        ]
+        warn(not lingering, f"live records with no live agent: {', '.join(lingering) or 'none'}")
+    except OrqError as error:
+        check(False, f"registry: {error}")
+
+    if pane:
+        pid = read_pid(pane)
+        check(bool(pid and pid_alive(pid)), f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart")
+        allow = read_allow(pane)
+        live_panes = {row["pane_id"] for row in agent_rows()}
+        dead = [item for item in allow if item not in live_panes]
+        warn(not dead, f"watch list has {len(dead)} dead pane(s) (harmless, pruned by retire)")
+        try:
+            subscribed = any(f"[{pane}] subscribed to" in line for line in LOG.read_text().splitlines()[-200:])
+        except OSError:
+            subscribed = False
+        warn(subscribed, f"watcher log has a subscription for {pane} ({LOG})")
+    check(os.access(TMP, os.W_OK), f"{TMP} writable")
+
+    failures = [label for ok, label in checks if not ok]
+    print(f"\n{len(checks) - len(failures)}/{len(checks)} ok, {len(warnings)} warning(s)")
+    return 1 if failures else 0
+
+
+def shutil_which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+# --- selftest ---------------------------------------------------------------
+
+
+def selftest() -> int:
+    """The rules, proved without a socket or a model turn.
+
+    These are the contract: coalescing, the foreman hold, a stale report, the
+    quiet net, the `-2` slice suffix, snapshot reconciliation, and one announce
+    per report. Port them before changing the daemon.
+    """
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name in ("foreman-solo", "foreman-stall", "foreman-report", "foreman-stale",
+                 "foreman-quiet", "foreman-busy", "foreman-sliced", "foreman-report2",
+                 "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d"):
+        try:
+            (OUT / f"{name}.md").unlink()
+        except OSError:
+            pass
+
+    # The auto-retire guard: age is the session's last touch, not the pane's birth.
+    aged = {"s": {"updated": (time.time() - 2 * 3600) * 1000},
+            "t": {"updated": time.time() * 1000}}
+    assert idle_hours([{"agent_session": {"value": "s"}}], aged) > 1.9
+    assert idle_hours([{"agent_session": {"value": "t"}}], aged) < 0.1
+    assert idle_hours([{}], {}) == float("inf")
+
+    pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
+    globals()["LOG"] = TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
+    watcher = Watcher(pane, "", allow=[])
+    watcher.state_path = TMP / "herdr-watch-state.selftest.json"
+    watcher.state_path.unlink(missing_ok=True)
+    watcher.coalesce = 0.3
+    watcher.inbox_path = TMP / "wake-inbox.selftest.md"
+    sent: list[str] = []
+    watcher.deliver = lambda message: sent.append(message)
+    seqs: dict[str, int] = {}
+
+    def read_seq(name: str) -> int | None:
+        return seqs.get(name)
+
+    watcher.read_seq = read_seq
+    watcher.refresh = lambda: None
+    # A retired family's settle is not news: the session can outlive its pane.
+    assert watcher.retired_family("worker-zz", {"zz": {"stage": "abandoned"}})
+    assert watcher.retired_family("worker-zz", {"zz": {"stage": "retired"}})
+    assert not watcher.retired_family("worker-zz", {"zz": {"stage": "working"}})
+    # `shipped` is the family ending by itself: its settle must be delivered.
+    assert not watcher.retired_family("worker-zz", {"zz": {"stage": "shipped"}})
+    assert not watcher.retired_family("worker-zz", {})
+    # A numbered family attempt is its own record: the retired parent must not
+    # swallow its settles (reviewer-stablepairs-2, 2026-12-05T12:13Z).
+    assert not watcher.retired_family(
+        "reviewer-zz-2", {"zz": {"stage": "retired"}, "zz-2": {"stage": "working"}})
+    assert watcher.retired_family(
+        "reviewer-zz-2", {"zz-2": {"stage": "retired"}})
+    assert watcher.retired_family(
+        "worker-zz-2", {"zz": {"stage": "retired"}})
+    assert watcher.shipped_family(
+        "foreman-zz-2", {"zz": {"stage": "retired"}, "zz-2": {"stage": "shipped"}})
+    assert not watcher.shipped_family(
+        "foreman-zz-2", {"zz": {"stage": "shipped"}, "zz-2": {"stage": "working"}})
+    family: dict[str, str] = {}
+    watcher.live_family = lambda slug: [
+        {"name": name, "status": status} for name, status in family.items()
+        if child_re(slug).match(name)
+    ]
+
+    def seed(pane_id: str, name: str, status: str) -> None:
+        watcher.panes[pane_id] = {"name": name, "status": status, "named": True}
+
+    def wait(seconds: float) -> None:
+        time.sleep(seconds)
+        watcher.run_timers()
+
+    failures = 0
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        nonlocal failures
+        print(f"{'PASS' if ok else 'FAIL'} {label}{f' - {detail}' if detail else ''}")
+        if not ok:
+            failures += 1
+
+    # 1. single chain: nobody else working -> one prompt, immediately.
+    seed("w9:p2", "worker-solo", "working")
+    watcher.ingest("w9:p2", "idle")
+    check("single settle sends at once", len(sent) == 1, f"{len(sent)} prompt(s)")
+
+    # 2. two children: the first settle is held, both ship as one message.
+    seed("w9:p3", "worker-a", "working")
+    seed("w9:p4", "worker-b", "working")
+    watcher.ingest("w9:p3", "done")
+    check("busy sibling buffers instead of sending", len(sent) == 1, f"{len(sent)} prompt(s) so far")
+    watcher.ingest("w9:p4", "idle")
+    wait(watcher.coalesce + 0.4)
+    check("both settles ship as one", len(sent) == 2, f"{len(sent)} prompt(s) total")
+    check("batch names both children",
+          "worker-a" in (sent[1] if len(sent) > 1 else "") and "worker-b" in (sent[1] if len(sent) > 1 else ""),
+          (sent[1] if len(sent) > 1 else "").split("\n")[0])
+
+    # 3. a child that starts again drops its held settle.
+    seed("w9:p5", "worker-c", "working")
+    seed("w9:p6", "worker-d", "working")
+    watcher.ingest("w9:p5", "done")
+    watcher.ingest("w9:p5", "working")
+    wait(watcher.coalesce + 0.4)
+    check("re-entry cancels the stale settle", len(sent) == 2, f"{len(sent)} prompt(s) total")
+
+    # 4. a block never waits behind the window.
+    before = len(sent)
+    started = time.monotonic()
+    watcher.ingest("w9:p6", "blocked")
+    elapsed_ms = (time.monotonic() - started) * 1000
+    check("block flushes immediately", len(sent) == before + 1 and elapsed_ms < 500,
+          f"{elapsed_ms:.0f}ms, {len(sent) - before} prompt(s)")
+
+    # 5. an event for a pane outside the family (unknown/unnamed) is not a wake.
+    quiet = len(sent)
+    watcher.ingest("w9:p99", "done")
+    check("outside-family pane stays quiet", len(sent) == quiet, f"{len(sent) - quiet} prompt(s)")
+
+    # reset the fake family to quiet: check 3 deliberately left a child mid-flight.
+    watcher.ingest("w9:p5", "done")
+    watcher.ingest("w9:p6", "idle")
+    wait(watcher.coalesce + 0.4)
+
+    # 6. a foreman's between-steps settle is not news.
+    held = len(sent)
+    seed("w9:p7", "foreman-idle", "working")
+    watcher.ingest("w9:p7", "idle")
+    check("foreman idle without a report stays quiet", len(sent) == held, f"{len(sent) - held} prompt(s)")
+
+    # 7. a report written during this turn is exactly the wake we want.
+    seed("w9:pB", "foreman-report", "working")
+    watcher.ingest("w9:pB", "working")
+    (OUT / "foreman-report.md").write_text("# foreman-report\n\nfinished\n")
+    watcher.ingest("w9:pB", "idle")
+    check("foreman with a report wakes", len(sent) == held + 1, f"{len(sent) - held - 1} prompt(s)")
+    (OUT / "foreman-report.md").unlink(missing_ok=True)
+
+    # 8. a report left over from the previous task is stale, not this task's result.
+    stale = len(sent)
+    seed("w9:pC", "foreman-stale", "working")
+    (OUT / "foreman-stale.md").write_text("# foreman-stale\n\nold task\n")
+    watcher.ingest("w9:pC", "working")
+    watcher.ingest("w9:pC", "done")
+    check("a stale report is not this task's result", len(sent) == stale, f"{len(sent) - stale} prompt(s)")
+    (OUT / "foreman-stale.md").unlink(missing_ok=True)
+
+    # 9. ...and a stale report does not silence the net either.
+    watcher.quiet_ms = 0.25
+    seed("w9:pD", "foreman-quiet", "working")
+    (OUT / "foreman-quiet.md").write_text("# foreman-quiet\n\nold task\n")
+    watcher.ingest("w9:pD", "working")
+    watcher.ingest("w9:pD", "done")
+    before_quiet = len(sent)
+    wait(0.8)
+    check("a stale report does not silence the net",
+          len(sent) == before_quiet + 1 and "quiet" in (sent[-1] if sent else ""),
+          f"{len(sent) - before_quiet} prompt(s)")
+    wait(0.4)
+    check("the quiet wake is not repeated", len(sent) == before_quiet + 1, f"{len(sent) - before_quiet} prompt(s)")
+    (OUT / "foreman-quiet.md").unlink(missing_ok=True)
+
+    # 10. a foreman whose own worker is still running is between steps, not dead.
+    seed("w9:pE", "foreman-busy", "working")
+    family["worker-busy"] = "working"
+    watcher.ingest("w9:pE", "done")
+    between = len(sent)
+    wait(0.9)
+    check("a working child keeps the foreman quiet", len(sent) == between, f"{len(sent) - between} prompt(s)")
+    watcher.clear_stall("foreman-busy")
+    family["worker-busy"] = "idle"
+
+    # 11. a sliced child, in the foreman's pane list and never subscribed here,
+    #     still counts as work: `-2` must not read as a dead chain.
+    watcher.quiet_ms = 2.0
+    seed("w9:pG", "foreman-sliced", "working")
+    family["worker-sliced-2"] = "working"
+    watcher.ingest("w9:pG", "done")
+    sliced = len(sent)
+    wait(0.9)
+    check("an unsubscribed -2 child keeps the foreman quiet",
+          len(sent) == sliced, f"{len(sent) - sliced} prompt(s)")
+
+    # 12. ...and once it finishes the chain really is dead, so the net fires.
+    watcher.quiet_ms = 0.25
+    watcher.ingest("w9:pG", "working")
+    family["worker-sliced-2"] = "idle"
+    watcher.ingest("w9:pG", "done")
+    before_dead = len(sent)
+    wait(0.8)
+    check("a finished -2 child lets the quiet wake fire",
+          len(sent) == before_dead + 1 and "quiet" in (sent[-1] if sent else ""),
+          f"{len(sent) - before_dead} prompt(s)")
+
+    # 13. a transition that never arrived as an event is caught by the tick.
+    seed("w9:pR", "worker-rec", "working")
+    real_refresh = watcher.refresh
+
+    def missed_event() -> None:
+        watcher.panes["w9:pR"] = {"name": "worker-rec", "status": "idle", "named": True}
+
+    watcher.refresh = missed_event
+    before_rec = len(sent)
+    watcher.reconcile()
+    watcher.refresh = real_refresh
+    check("reconciliation wakes on a missed settle", len(sent) == before_rec + 1,
+          f"{len(sent) - before_rec} prompt(s)")
+
+    # 14. a report is announced once, not on every later step.
+    seed("w9:pS", "foreman-report2", "working")
+    watcher.ingest("w9:pS", "working")
+    (OUT / "foreman-report2.md").write_text("# foreman-report2\n\nfinished\n")
+    watcher.ingest("w9:pS", "idle")
+    first = len(sent)
+    watcher.quiet_ms = 60.0
+    watcher.ingest("w9:pS", "working")
+    watcher.ingest("w9:pS", "idle")
+    wait(0.3)
+    check("an announced report is not announced twice", len(sent) == first, f"{len(sent) - first} prompt(s)")
+    (OUT / "foreman-report2.md").unlink(missing_ok=True)
+
+    # 15. a wake that cannot be delivered is kept, not dropped.
+    watcher.inbox_path.unlink(missing_ok=True)
+    watcher.deliver = watcher._deliver
+    real_run = globals()["run"]
+
+    def broken_run(*_args, **_kwargs):
+        return subprocess.CompletedProcess(args=["herdr"], returncode=1, stdout="", stderr="agent_blocked")
+
+    globals()["run"] = broken_run
+    watcher.pending = {"worker-a": "done"}
+    watcher.flush()
+    globals()["run"] = real_run
+    kept = watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
+    check("an undelivered wake lands in the inbox", kept, str(watcher.inbox_path))
+    check("an undelivered wake stays queued for retry", len(watcher.outbox) == 1,
+          f"{len(watcher.outbox)} queued")
+    # 16. ...and it is actually re-sent once the pane can take a prompt, then
+    # forgotten. This is the scout-exec-clmm hole: blocked pane, prompt
+    # refused, wake in the inbox, silence forever.
+    watcher.deliver = lambda message: sent.append(message)
+    watcher.retry_after = 0.0
+    if watcher.outbox:
+        watcher.outbox[0]["next"] = 0.0
+    before_retry = len(sent)
+    watcher.run_timers()
+    check("a queued wake is delivered on retry",
+          len(sent) == before_retry + 1 and "worker-a" in sent[-1],
+          f"{len(sent) - before_retry} prompt(s)")
+    check("a delivered retry leaves the outbox and the inbox",
+          not watcher.outbox
+          and not (watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()))
+    watcher.inbox_path.unlink(missing_ok=True)
+
+    # 17. a pane blocked before this watcher first ran is still announced:
+    # no baseline, no transition, nothing to reconcile against.
+    watcher.deliver = lambda message: sent.append(message)
+
+    def refresh_preblocked() -> None:
+        watcher.panes = {"w9:pZ": {"name": "foreman-preblocked", "status": "blocked",
+                                   "named": True}}
+
+    watcher.refresh = refresh_preblocked
+    watcher.panes = {}
+    before_pre = len(sent)
+    watcher._announce_preexisting_blocked()
+    check("a pre-existing block is announced at startup",
+          len(sent) == before_pre + 1 and "foreman-preblocked" in sent[-1]
+          and "blocked" in sent[-1], f"{len(sent) - before_pre} prompt(s)")
+    watcher._announce_preexisting_blocked()
+    check("a block already in the baseline is not re-announced",
+          len(sent) == before_pre + 1, f"{len(sent) - before_pre} prompt(s)")
+
+    # 17. own-pane absence is not death on the old 6-tick rule; only a grace
+    # of healthy snapshots with no sign of the pane stops the watcher. The
+    # own pane is absent from the allow-filtered set by construction (spawn
+    # appends children, never self), so the old rule fired on healthy
+    # watchers: foreman-stablepairs, 2026-12-05, scout settle missed.
+    real_refresh2 = watcher.refresh
+    watcher.refresh = lambda: None
+    watcher.subscribed = watcher.watched_ids()
+    watcher.own_seen_at = now()
+    watcher.pane_missing_grace = 600.0
+    for _ in range(10):
+        watcher.tick()
+    check("own pane absent under the grace keeps the watcher alive", not watcher.stop)
+    watcher.own_seen_at = now() - watcher.pane_missing_grace - 1
+    watcher.tick()
+    check("own pane absent past the grace stops the watcher", watcher.stop)
+    watcher.stop = False
+    watcher.own_seen_at = now()
+    watcher.refresh = real_refresh2
+
+    # 18. a restart reconciles a settle that landed while down instead of
+    # re-baselining it away: the persisted working status is the edge.
+    watcher.state_path.unlink(missing_ok=True)
+    seed("w9:pZ", "worker-restart", "working")
+    watcher._save_state()
+    restarted = Watcher(pane, "", allow=[])
+    restarted.state_path = watcher.state_path
+    restarted._load_state()
+    restarted.coalesce = 0.3
+    restarted.inbox_path = TMP / "wake-inbox.selftest.md"
+    sent2: list[str] = []
+    restarted.deliver = lambda message: sent2.append(message)
+
+    def landed() -> None:
+        restarted.panes = {"w9:pZ": {"name": "worker-restart", "status": "idle", "named": True}}
+
+    restarted.refresh = landed
+    restarted.reconcile()
+    check("restart announces a settle that landed while down",
+          len(sent2) == 1 and "worker-restart" in sent2[0],
+          f"{len(sent2)} prompt(s)")
+    restarted.state_path.unlink(missing_ok=True)
+
+    print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
+    return 0 if failures == 0 else 1
+
+
+# --- entry point ------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="orq", description="Herdr orchestration: spawn, brief, watch, retire.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    spawn = sub.add_parser("spawn", help="new family agent in its own tab")
+    spawn.add_argument("role", choices=ROLES)
+    spawn.add_argument("slug")
+    spawn.add_argument("--dry-run", action="store_true")
+    spawn.add_argument("--no-scope", metavar="REASON", default=None)
+    spawn.set_defaults(func=cmd_spawn)
+
+    brief = sub.add_parser("brief", help="write a brief file and print the dispatch line")
+    brief.add_argument("role", choices=ROLES)
+    brief.add_argument("slug")
+    brief.set_defaults(func=cmd_brief)
+
+    dispatch = sub.add_parser("dispatch", help="prompt a live agent, and prove it started")
+    dispatch.add_argument("role", choices=ROLES)
+    dispatch.add_argument("slug")
+    dispatch.set_defaults(func=cmd_dispatch)
+
+    fresh = sub.add_parser("fresh", help="new session in the same pane; refuses mid-slice")
+    fresh.add_argument("role", choices=[role for role in ROLES if role != "foreman"])
+    fresh.add_argument("slug")
+    fresh.add_argument("--keep-old", action="store_true", help="leave the previous session on disk")
+    fresh.set_defaults(func=cmd_fresh)
+
+    retire = sub.add_parser("retire", help="close a family's panes, delete its sessions")
+    retire.add_argument("target", help="slug, or one agent name")
+    retire.add_argument("--force", action="store_true")
+    retire.add_argument("--keep-sessions", action="store_true", help="leave the transcripts behind")
+    retire.set_defaults(func=cmd_retire)
+
+    prune = sub.add_parser("prune", help="sweep dead agent sessions and stale pane ids")
+    prune.add_argument("--apply", action="store_true", help="delete, do not just report")
+    prune.add_argument("--close-orphans", action="store_true",
+                       help="with --apply, also close the idle panes listed")
+    prune.add_argument("--older-than", type=float, default=1.0, metavar="HOURS")
+    prune.add_argument("--idle-hours", type=float, default=IDLE, metavar="HOURS",
+                       help="leave a family alone until it has been idle this long")
+    prune.set_defaults(func=cmd_prune)
+
+    pack = sub.add_parser("reviewpack", help="the diff as one file for a reviewer")
+    pack.add_argument("slug")
+    pack.add_argument("rev", nargs="?", default="HEAD")
+    pack.add_argument("--repo", default=os.getcwd())
+    pack.set_defaults(func=cmd_reviewpack)
+
+    watch = sub.add_parser("watch", help="the event watcher (daemon)")
+    watch.add_argument("--pane")
+    watch.add_argument("--workspace")
+    watch.add_argument("--restart", action="store_true")
+    watch.add_argument("--stop", action="store_true")
+    watch.add_argument("--selftest", action="store_true")
+    watch.add_argument("--print-wake", metavar="AGENT")
+    watch.add_argument("--print-wake-status", default=None)
+    watch.add_argument("wake_status", nargs="?", default=None, help="status for --print-wake")
+    watch.set_defaults(func=cmd_watch)
+
+    status = sub.add_parser("status", help="what is running, and where")
+    status.set_defaults(func=cmd_status)
+
+    doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
+    doctor.set_defaults(func=cmd_doctor)
+
+    registry = sub.add_parser("registry", help="read or update one registry record (locked)")
+    regsub = registry.add_subparsers(dest="registry_command", required=True)
+    reg_get = regsub.add_parser("get", help="print a record, or one key of it, as JSON")
+    reg_get.add_argument("slug")
+    reg_get.add_argument("key", nargs="?", default=None)
+    reg_get.set_defaults(func=cmd_registry_get)
+    reg_set = regsub.add_parser("set", help="set one field of a record from a JSON value")
+    reg_set.add_argument("slug")
+    reg_set.add_argument("key")
+    reg_set.add_argument("value", metavar="json-value")
+    reg_set.add_argument("--force", action="store_true")
+    reg_set.set_defaults(func=cmd_registry_set)
+    reg_init = regsub.add_parser("init", help="create a planning registry record")
+    reg_init.add_argument("slug")
+    reg_init.add_argument("--task", required=True)
+    reg_init.set_defaults(func=cmd_registry_init)
+
+    verify = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
+    verify.add_argument("slug")
+    verify.set_defaults(func=cmd_verify)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except OrqError as error:
+        print(f"orq: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
