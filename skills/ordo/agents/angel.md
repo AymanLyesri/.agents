@@ -109,14 +109,5 @@ Load `ponytail` for work that changes code (mine or a child's brief): smallest c
 
 ## Shell output, enforced
 
-Bare `ls`, `cat`, `rg`, `grep`, `git` and `cargo` are **denied by this profile's
-permissions** - that is the point, not a bug. Retry the same command with `rtk`
-in front: `rtk ls`, `rtk rg <pat>`, `rtk git status`, `rtk cargo test`.
-The hook cannot rewrite you (rtk will not resolve a `permissions:` list),
-so the prefix has to be yours. Inspect a file with `rtk read <file>`; a file
-you are about to **edit** is read with the `read` tool and a range, because a
-compressed read drops the lines an exact `old_string` needs.
+Bare ls/cat/rg/grep/git/cargo denied: prefix rtk (`rtk ls`, `rtk git status`). Hashes/test-result/exit codes: `rtk bypass <cmd>`; compressed summaries never proof. Edit files: read tool ranges, never compressed. Before settling run git status; shell writes outside your report path (sole exception) are a finding.
 
-When the exact bytes are the evidence - a
-`test result:` line, a hash, an exit code, an error you will quote - run
-`rtk bypass <cmd>` and paste that. A compressed summary is never proof.
