@@ -64,6 +64,20 @@ def _envnum(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
+def _hold_max_s() -> float:
+    # policy: sibling-working settle hold cap, default 120s; env
+    # HERDR_WATCH_HOLD_MAX_MS int ms >=0 (0 = kill-switch: coalesce only);
+    # invalid/negative -> default, via the _envnum idiom.
+    try:
+        ms = _envnum("HERDR_WATCH_HOLD_MAX_MS", 120000)
+    except ValueError:
+        return 120.0
+    if ms < 0 or ms != int(ms):
+        return 120.0
+    return ms / 1000
+
+
+HOLD_MAX = _hold_max_s()
 COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
 QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
 QUIET_ROUNDS = 4
@@ -1619,6 +1633,11 @@ class Watcher:
         self.pane = pane
         self.ws = ws
         self.coalesce = COALESCE
+        # policy/env sibling-working hold cap (120s default; 0 = kill-switch).
+        self.hold_max = HOLD_MAX
+        # Settle-gap samples (flush ts - enq_wall), seeded from the meter tail
+        # at start and appended in-memory as settles flush (P1-13 rows).
+        self.hold_samples: list[float] = []
         self.quiet_ms = QUIET
         self.panes: dict[str, dict] = {}
         self.allow = allow if allow is not None else read_allow(pane)
@@ -1638,6 +1657,7 @@ class Watcher:
         self.absent: dict[str, int] = {}
         self.state_path = state_file(pane)
         self.meter_path = meter_file()
+        self._seed_hold_samples()
         self.flush_at: float | None = None
         # Loaded v2 pending, validated against the first refresh snapshot
         # before joining self.pending (see _validate_restored_pending).
@@ -2196,12 +2216,55 @@ class Watcher:
     def others_working(self) -> bool:
         return any(entry["named"] and entry["status"] == "working" for entry in self.panes.values())
 
+    def _seed_hold_samples(self) -> None:
+        # Bounded tail seed: last 64KiB of meter.jsonl, last 200 settle gaps
+        # (gap = flush ts - enq_wall per P1-13 meter row).
+        self.hold_samples = []
+        try:
+            with self.meter_path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 65536))
+                tail = handle.read().decode(errors="replace")
+        except OSError:
+            return
+        for line in tail.splitlines()[-200:]:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)) \
+                    and isinstance(row.get("enq_wall"), (int, float)):
+                gap = row["ts"] - row["enq_wall"]
+                if gap >= 0:
+                    self.hold_samples.append(gap)
+        self.hold_samples = self.hold_samples[-200:]
+
+    @staticmethod
+    def _p75(samples: list[float]) -> float:
+        ordered = sorted(samples)
+        n = len(ordered)
+        idx = max(0, min(n - 1, (3 * n + 3) // 4 - 1))  # nearest-rank p75
+        return ordered[idx]
+
+    def _effective_hold(self) -> float:
+        # policy: after >=10 samples, cap = min(env/policy cap,
+        # max(coalesce, p75(samples))). Pre-P2-1 gaps are ~coalesce-sized,
+        # so the clamp engaging near coalesce is the honest baseline.
+        if len(self.hold_samples) >= 10:
+            return min(self.hold_max, max(self.coalesce, self._p75(self.hold_samples)))
+        return self.hold_max
+
     def meter_row(self, item: dict) -> None:
         # No token/step field exists in any herdr row payload this code reads
         # (agent_rows pass-through, snapshot agents, agent get): the only numeric
         # source is state_change_seq, logged as seq — never relabelled as steps.
-        row = {"ts": time.time(), "name": item["name"], "status": item["status"],
+        ts = time.time()
+        row = {"ts": ts, "name": item["name"], "status": item["status"],
                "seq": item.get("seq"), "enq_wall": item.get("enq_wall")}
+        enq_wall = item.get("enq_wall")
+        if isinstance(enq_wall, (int, float)) and ts - enq_wall >= 0:
+            self.hold_samples.append(ts - enq_wall)
+            self.hold_samples = self.hold_samples[-200:]
         try:
             with self.meter_path.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
@@ -2252,13 +2315,18 @@ class Watcher:
         entry = {"name": name, "status": status, "enq_wall": enq_wall,
                  "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name)}
         self.pending[name] = entry
-        if status == "blocked" or not self.others_working() or len(self.pending) > MAX_PENDING:
+        # Blocked and GONE bypass the hold (immediate); no sibling working is
+        # immediate, as before. Sibling-working holds to the adaptive cap
+        # (fire_wall = enq + cap); cap 0 is the kill-switch (coalesce only).
+        if status in ("blocked", "gone") or not self.others_working() \
+                or len(self.pending) > MAX_PENDING:
             self.flush()
             return
+        delay = self.coalesce if self.hold_max <= 0 else self._effective_hold()
+        entry["fire_wall"] = enq_wall + delay
         if self.flush_at is None:
-            self.flush_at = now() + self.coalesce
+            self.flush_at = now() + delay
             log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
-        entry["fire_wall"] = time.time() + (self.flush_at - now())
         self._save_state()
 
     def family_record(self, name: str, registry: dict | None = None) -> dict | None:
@@ -2479,7 +2547,11 @@ class Watcher:
 
     def run_timers(self) -> None:
         self.drain_outbox()
-        if self.flush_at is not None and now() >= self.flush_at:
+        # Tick check in the loop path: a held settle flushes early once no
+        # sibling remains working, else at cap expiry (flush_at).
+        if self.pending and self.flush_at is not None and not self.others_working():
+            self.flush()
+        elif self.flush_at is not None and now() >= self.flush_at:
             self.flush()
         if self.sweep_at <= now():
             self.sweep_at = now() + SWEEP
@@ -2996,6 +3068,7 @@ def selftest() -> int:
     watcher.state_path = TMP / "herdr-watch-state.selftest.json"
     watcher.state_path.unlink(missing_ok=True)
     watcher.coalesce = 0.3
+    watcher.hold_max = 0.3  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
     watcher.inbox_path = TMP / "wake-inbox.selftest.md"
     sent: list[str] = []
     watcher.deliver = lambda message: sent.append(message)
@@ -3304,6 +3377,7 @@ def selftest() -> int:
     restarted.state_path = watcher.state_path
     restarted._load_state()
     restarted.coalesce = 0.3
+    restarted.hold_max = 0.3
     restarted.inbox_path = TMP / "wake-inbox.selftest.md"
     sent2: list[str] = []
     restarted.deliver = lambda message: sent2.append(message)
@@ -3379,6 +3453,7 @@ def selftest() -> int:
         w.inbox_path = TMP / f"wake-inbox.selftest-{label}.md"
         w.inbox_path.unlink(missing_ok=True)
         w.coalesce = 0.3
+        w.hold_max = 0.3  # fixture scale, see main watcher above
         box: list[str] = []
         w.deliver = lambda message: box.append(message)
         w.read_seq = lambda name: seq_map.get(name)
@@ -5075,6 +5150,171 @@ def selftest() -> int:
           f"subset={sub_subset_sent} sent={len(sub_sent)} gone={subw.gone} panes={sorted(subw.panes)}")
     subw.state_path.unlink(missing_ok=True)
     subw.meter_path.unlink(missing_ok=True)
+
+    # 33. P2-1 adaptive hold: no-sibling immediate (existing kept);
+    #     sibling-working held to the wall-clock cap (fire_wall=enq+cap),
+    #     early flush on sibling clear (run_timers tick check), blocked and
+    #     GONE bypass, cap=0 kill-switch = coalesce only, and the >=10-sample
+    #     p75 clamp seeded from a fake meter tail (policy numbers: default
+    #     cap 120s, env HERDR_WATCH_HOLD_MAX_MS).
+    def hold_case(label, coalesce, hold_max, panes):
+        w, box = fake_watcher(label, {}, panes)
+        w.coalesce = coalesce
+        w.hold_max = hold_max
+        w.panes = {pid: dict(entry) for pid, entry in panes.items()}
+        w.meter_path = TMP / f"meter.selftest-{label}.jsonl"
+        w.meter_path.unlink(missing_ok=True)
+        w.hold_samples = []
+        return w, box
+
+    def hold_cleanup(w, names=()):
+        w.state_path.unlink(missing_ok=True)
+        w.meter_path.unlink(missing_ok=True)
+        for _name in names:
+            (OUT / f"{_name}.md").unlink(missing_ok=True)
+
+    def hold_pane(name, status="working"):
+        return {"name": name, "status": status, "named": True}
+
+    # no-sibling: immediate even with a long hold cap.
+    (OUT / "worker-holdns.md").write_text("# worker-holdns\n\nns result\n")
+    hnsw, hns_sent = hold_case("holdns", 0.05, 10.0, {"w9:pHN": hold_pane("worker-holdns")})
+    hnsw.ingest("w9:pHN", "idle")
+    hns_ok = len(hns_sent) == 1 and "worker-holdns" in hns_sent[0]
+    hold_cleanup(hnsw, ("worker-holdns",))
+
+    # sibling working: held past coalesce, flushed at cap.
+    (OUT / "worker-holda.md").write_text("# worker-holda\n\nhold result\n")
+    hw, h_sent = hold_case("holdcap", 0.05, 0.6,
+                           {"w9:pHA": hold_pane("worker-holda"),
+                            "w9:pHB": hold_pane("worker-holdb")})
+    hw.ingest("w9:pHA", "idle")
+    h_entry = hw.pending.get("worker-holda", {})
+    h_gap = (h_entry.get("fire_wall", 0) - h_entry.get("enq_wall", 0)) \
+        if isinstance(h_entry.get("fire_wall"), (int, float)) else -1
+    h_immediate = len(h_sent)
+    time.sleep(0.25)  # > coalesce (0.05s), < cap (0.6s): sibling still working
+    hw.run_timers()
+    h_at_coalesce = len(h_sent)
+    time.sleep(0.5)  # past cap expiry
+    hw.run_timers()
+    h_at_cap = len(h_sent)
+    check("no-sibling=immediate (existing kept); sibling=held-to-cap",
+          hns_ok and h_immediate == 0 and h_at_cap == 1 and "worker-holda" in h_sent[0]
+          and abs(h_gap - 0.6) < 0.2,
+          f"no_sibling_sent={len(hns_sent) if hns_ok else 0} fire_gap={h_gap:.2f} "
+          f"immediate={h_immediate} at_coalesce={h_at_coalesce} at_cap={h_at_cap}")
+    check("sibling not flushed at coalesce while sibling works, flushed at cap",
+          h_at_coalesce == 0 and h_at_cap == 1,
+          f"at_coalesce={h_at_coalesce} at_cap={h_at_cap} coalesce=0.05 cap=0.6")
+    hold_cleanup(hw, ("worker-holda",))
+
+    # early flush: sibling pane leaves "working" without its own settle wake.
+    (OUT / "worker-holde.md").write_text("# worker-holde\n\nearly result\n")
+    hew, he_sent = hold_case("holdearly", 0.05, 10.0,
+                             {"w9:pHE": hold_pane("worker-holde"),
+                              "w9:pHF": hold_pane("worker-holdf")})
+    hew.ingest("w9:pHE", "idle")
+    he_held = len(he_sent)
+    hew.panes["w9:pHF"]["status"] = "idle"  # tick snapshot: sibling no longer working
+    hew.run_timers()
+    check("sibling clears -> early flush",
+          he_held == 0 and len(he_sent) == 1 and "worker-holde" in he_sent[0],
+          f"held={he_held} after_clear={len(he_sent)} cap=10")
+    hold_cleanup(hew, ("worker-holde",))
+
+    # blocked and GONE bypass a long hold while a sibling works.
+    (OUT / "worker-holdg.md").write_text("# worker-holdg\n\ngone result\n")
+    hgw, hg_sent = hold_case("holdgone", 0.05, 10.0,
+                             {"w9:pHG": hold_pane("worker-holdg"),
+                              "w9:pHH": hold_pane("worker-holdh")})
+    hgw.ingest("w9:pHG", "blocked")
+    hg_blocked = len(hg_sent)
+    hgw.panes["w9:pHG"]["status"] = "working"
+    hgw.enqueue("worker-holdg", "gone")  # reconcile's GONE seam (same call)
+    hg_gone = len(hg_sent)
+    check("blocked bypass; gone bypass",
+          hg_blocked == 1 and hg_gone == 2 and "blocked" in hg_sent[0]
+          and "gone" in hg_sent[-1],
+          f"blocked={hg_blocked} gone_total={hg_gone} cap=10")
+    hold_cleanup(hgw, ("worker-holdg",))
+
+    # kill-switch: cap=0 sibling path is coalesce-only; no-sibling immediate.
+    (OUT / "worker-holdk.md").write_text("# worker-holdk\n\nkill result\n")
+    (OUT / "worker-holdl.md").write_text("# worker-holdl\n\nkill2 result\n")
+    hkw, hk_sent = hold_case("holdkill", 0.3, 0.0,
+                             {"w9:pHK": hold_pane("worker-holdk"),
+                              "w9:pHL": hold_pane("worker-holdl")})
+    hkw.ingest("w9:pHK", "idle")
+    hk_entry = hkw.pending.get("worker-holdk", {})
+    hk_gap = (hk_entry.get("fire_wall", 0) - hk_entry.get("enq_wall", 0)) \
+        if isinstance(hk_entry.get("fire_wall"), (int, float)) else -1
+    hk_immediate = len(hk_sent)
+    time.sleep(0.15)  # < coalesce, sibling still working
+    hkw.run_timers()
+    hk_before = len(hk_sent)
+    time.sleep(0.35)  # > coalesce: coalesce flush, not a 120s(policy) hold
+    hkw.run_timers()
+    hk_at_coalesce = len(hk_sent)
+    hkw.ingest("w9:pHL", "idle")  # now no sibling working: immediate
+    hk_nosibling = len(hk_sent)
+    check("cap0 kill-switch = coalesce flush; no-sibling stays immediate",
+          hk_immediate == 0 and hk_before == 0 and hk_at_coalesce == 1
+          and hk_nosibling == 2 and abs(hk_gap - 0.3) < 0.2,
+          f"fire_gap={hk_gap:.2f} immediate={hk_immediate} before={hk_before} "
+          f"at_coalesce={hk_at_coalesce} nosibling_total={hk_nosibling}")
+    hold_cleanup(hkw, ("worker-holdk", "worker-holdl"))
+
+    # p75 clamp: >=10 seeded meter gaps of 0.1s clamp a 2.0s cap to 0.1s.
+    fake_meter = TMP / "meter.selftest-holdp75-seed.jsonl"
+    fake_meter.write_text("".join(
+        json.dumps({"ts": 1000.0 + i * 10 + 0.1, "name": "worker-holdp",
+                    "status": "idle", "seq": i, "enq_wall": 1000.0 + i * 10}) + "\n"
+        for i in range(12)))
+    (OUT / "worker-holdp.md").write_text("# worker-holdp\n\np75 result\n")
+    hpw, hp_sent = hold_case("holdp75", 0.05, 2.0,
+                             {"w9:pHP": hold_pane("worker-holdp"),
+                              "w9:pHQ": hold_pane("worker-holdq")})
+    hpw.meter_path = fake_meter
+    hpw._seed_hold_samples()
+    hp_n = len(hpw.hold_samples)
+    hp_p75 = hpw._p75(hpw.hold_samples) if hpw.hold_samples else -1
+    hp_eff = hpw._effective_hold()
+    hpw.meter_path = TMP / "meter.selftest-holdp75.jsonl"
+    hpw.meter_path.unlink(missing_ok=True)  # seeded samples stay in-memory
+    hpw.ingest("w9:pHP", "idle")
+    hp_entry = hpw.pending.get("worker-holdp", {})
+    hp_gap = (hp_entry.get("fire_wall", 0) - hp_entry.get("enq_wall", 0)) \
+        if isinstance(hp_entry.get("fire_wall"), (int, float)) else -1
+    time.sleep(0.25)  # > clamped 0.1s cap, << 2.0s policy cap; sibling working
+    hpw.run_timers()
+    check("p75 clamp < default when >=10 seeded samples (fake meter file under drill TMP)",
+          hp_n == 12 and abs(hp_p75 - 0.1) < 1e-9 and abs(hp_eff - 0.1) < 1e-9
+          and abs(hp_gap - 0.1) < 0.05 and len(hp_sent) == 1,
+          f"seeded={hp_n} p75={hp_p75} effective={hp_eff} fire_gap={hp_gap:.3f} "
+          f"policy_cap=2.0 coalesce=0.05 sent={len(hp_sent)}")
+    hold_cleanup(hpw, ("worker-holdp",))
+    fake_meter.unlink(missing_ok=True)
+
+    _hold_env_old = os.environ.get("HERDR_WATCH_HOLD_MAX_MS")
+    try:
+        def _env_hold(raw):
+            if raw is None:
+                os.environ.pop("HERDR_WATCH_HOLD_MAX_MS", None)
+            else:
+                os.environ["HERDR_WATCH_HOLD_MAX_MS"] = raw
+            return _hold_max_s()
+        _env_ok = (_env_hold("120000") == 120.0 and _env_hold("0") == 0.0
+                   and _env_hold("45000") == 45.0 and _env_hold(None) == 120.0
+                   and _env_hold("bogus") == 120.0 and _env_hold("-5") == 120.0
+                   and _env_hold("1.5") == 120.0)
+    finally:
+        if _hold_env_old is None:
+            os.environ.pop("HERDR_WATCH_HOLD_MAX_MS", None)
+        else:
+            os.environ["HERDR_WATCH_HOLD_MAX_MS"] = _hold_env_old
+    check("HERDR_WATCH_HOLD_MAX_MS env: 0/valid honored, invalid/negative -> 120s policy default",
+          _env_ok, "120000->120 0->0 45000->45 unset/bogus/-5/1.5->120")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
