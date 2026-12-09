@@ -96,6 +96,10 @@ without a `scope` unless `--no-scope "<reason>"` is passed. Set
 `orq registry get`, but is never run — `orq verify <slug>` runs
 `acceptance_cmd` in the record worktree and gates `stage: "shipped"` only on
 exit 0, no timeout, same HEAD, cmd-match and clean.
+`orq verify <slug> --reuse` is opt-in: it reuses the stored verify only when
+exit 0, not timed out, cmd-match, `head`/`head_pre` match and clean tree are
+all rechecked now — never for time/network-shaped commands — and refused
+reuse runs normally.
 
 ### Reuse policy
 
@@ -129,8 +133,9 @@ refuses while any of them is working or blocked (exit 1 on failed close), and
 it only touches this workspace.
 
 Retirement also happens on its own:
-each watcher sweeps its own workspace every 30 minutes, running the same
-sweep as `orq prune --apply --close-orphans`: a family where no agent is
+each watcher sweeps every 30 minutes — scoped to its workspace when started
+scoped, otherwise any workspace — running the same sweep as
+`orq prune --apply --close-orphans`: a family where no agent is
 `working` and whose newest session was last touched more than `--idle-hours`
 ago (2 by default) is closed, its sessions deleted, its record `retired`. The
 registry stage does not protect it - a record left at `working` after the work
@@ -426,7 +431,7 @@ orq spawn <role> <slug>       # new family agent, own tab, honours $HERDR_SPAWN_
 orq registry init <slug> --task "<text>"   # create a planning record (slug validated)
 orq registry get <slug> [key]              # print a record or one key; never writes
 orq registry set <slug> <key> <json-value> [--force]   # locked update; --force recorded as last_force
-orq verify <slug>                          # run acceptance_cmd; gates shipped on exit 0, no timeout, same HEAD, cmd-match, clean
+orq verify <slug> [--reuse]                # run acceptance_cmd; gates shipped on exit 0, no timeout, same HEAD, cmd-match, clean
 orq brief <role> <slug>       # brief file + report convention + meter, body on stdin
 orq dispatch <role> <slug>    # prompt a live agent; 0 only on an observed transition to working, 3 delivered not yet working, 4 already working
 orq fresh <role> <slug>       # new session in the same pane; old session deleted unless --keep-old or delete fails
@@ -471,6 +476,9 @@ orq spawn foreman 3dchart
 `orq spawn` creates the session, splits a pane, moves it to its own tab, starts
 the agent and adds the pane to this orchestrator's watch list. It is idempotent:
 an existing name prints `exists` and exits 0. `--dry-run` prints what it would do.
+`--model <provider/model>` overrides the role-file pin for that spawn only
+(empty refused; `fresh` has no override), leaving the planner/reviewer
+`thinking:max` policy unchanged.
 
 `orq spawn` sets the name; the session title is only decoration.
 **Every role gets its own tab**, worker included: the orchestrator's tab holds the
@@ -536,7 +544,8 @@ orq dispatch worker 3dchart-3
 The `-2`/`-3` suffix is the whole mechanism: `spawn` and `brief` both build the
 name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief
 names the files its slice owns, and no two workers take the same one. Settles
-come back batched (`COALESCE_MS`), so N slices landing together cost one wake.
+landing while a sibling still works are held and shipped together, so N
+slices landing together cost one wake.
 
 Serial is the exception, and it is right exactly when the next slice reads what
 the last one wrote — a step the planner owns. Do not serialize because the work
@@ -597,11 +606,14 @@ honest.
   instead of re-baselining them away. (All three rules exist because the opposite logic
   lost a scout settle on 2026-12-05: list rewrite without the own pane, a
   subset snapshot, then a restart.)
-- **Settles are batched.** With another child still `working`, a settle is held
-  `COALESCE_MS` (3 s) and shipped together with anything that lands behind it:
-  one turn while a sibling is still working (COALESCE_MS, orq.py:67); otherwise immediate.
-  A `blocked` never waits, and
-  a child that starts `working` again drops its held settle. A wake
+- **Settles are batched.** With no sibling `working`, a settle flushes
+  immediately; with a sibling still `working`, it is held up to the cap
+  (policy default 120 s, `HERDR_WATCH_HOLD_MAX_MS`; `0` = kill-switch, old
+  coalesce only — `COALESCE` (3 s default, env `HERDR_WATCH_COALESCE_MS`) is
+  now only the adaptive-hold floor and the cap-0 delay) and shipped with
+  anything that lands behind it, flushing early when siblings clear. A
+  `blocked`/`gone` never waits, and a child that starts `working` again
+  drops its held settle. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
   in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
