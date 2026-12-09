@@ -1675,7 +1675,7 @@ class Watcher:
             for name, timer in self.stalls.items():
                 if not timer or not isinstance(timer[0], (int, float)):
                     continue
-                wakes = timer[3] if len(timer) > 3 else (timer[1] if len(timer) > 1 else 0)
+                wakes = timer[3] if len(timer) > 3 else 0  # delivered quiet wakes this episode
                 stalls[name] = [timer[0] + offset,
                                 timer[1] if len(timer) > 1 else 0,
                                 timer[2] if len(timer) > 2 else None,
@@ -1755,7 +1755,7 @@ class Watcher:
                     continue
                 round_ = timer[1] if len(timer) > 1 and isinstance(timer[1], int) else 0
                 armed = timer[2] if len(timer) > 2 and isinstance(timer[2], int) else None
-                wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else round_
+                wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else 0
                 loaded_stalls[name] = [timer[0] - offset, round_, armed, wakes]
             self.stalls = loaded_stalls
         family = payload.get("family_at_hold")
@@ -2212,7 +2212,9 @@ class Watcher:
             return
         timer = self.stalls.pop(name)
         round_, armed_at = timer[1], timer[2]
-        wakes = timer[3] if len(timer) > 3 else round_
+        # wakes = quiet wakes already delivered this episode, <=2. >0 here
+        # means this deadline is the one second-wake deadline (first + QUIET).
+        wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else 0
         if self.fresh_report(name):
             self.family_at_hold.pop(name, None)
             self._save_state()
@@ -2226,17 +2228,33 @@ class Watcher:
         waiting = self.family_working(slug)
         moved = self.read_seq(name) != armed_at
         child_moved = self.family_moved(name)
+        minutes = max(1, round(self.quiet_ms / 60))
+        status = f"quiet {minutes}m: no report, nothing working, no activity"
+        if wakes >= 1:
+            # Second wake, exactly once iff still frozen, no child
+            # working/moved, and no fresh report (gated above). Else disarm:
+            # no third wake this episode; a new episode re-arms via ingest.
+            if wakes >= 2 or waiting or moved or child_moved:
+                self.family_at_hold.pop(name, None)
+                self._save_state()
+                log(f"{name}: second quiet wake suppressed "
+                    f"(waiting={waiting} moved={moved} child_moved={child_moved})", self.pane)
+                return
+            log(f"{name}: {status} (second wake)", self.pane)
+            self.family_at_hold.pop(name, None)
+            self.enqueue(name, status)
+            return
         if round_ < QUIET_ROUNDS and (waiting or moved or child_moved):
             why = "a child is working" if waiting else ("a child is active" if child_moved else "he is active")
             log(f"{name}: quiet but {why} - re-arming", self.pane)
             self.family_at_hold.pop(name, None)
-            self.arm_stall(name, round_ + 1, wakes + 1)
+            self.arm_stall(name, round_ + 1, wakes)  # no wake delivered yet
             return
-        minutes = max(1, round(self.quiet_ms / 60))
-        status = f"quiet {minutes}m: no report, nothing working, no activity"
         log(f"{name}: {status} (wake)", self.pane)
         self.family_at_hold.pop(name, None)
         self.enqueue(name, status)
+        # Arm the ONE second wake at first_wake + QUIET (quiet_ms == QUIET).
+        self.arm_stall(name, QUIET_ROUNDS, wakes + 1)
 
     def ingest(self, pane_id: str | None, status: str | None, from_snapshot: bool = False) -> None:
         if not pane_id or not status or pane_id == self.pane:
@@ -2875,7 +2893,11 @@ def selftest() -> int:
           len(sent) == before_quiet + 1 and "quiet" in (sent[-1] if sent else ""),
           f"{len(sent) - before_quiet} prompt(s)")
     wait(0.4)
-    check("the quiet wake is not repeated", len(sent) == before_quiet + 1, f"{len(sent) - before_quiet} prompt(s)")
+    check("the quiet wake fires its second at +QUIET and no third",
+          len(sent) == before_quiet + 2 and "quiet" in (sent[-1] if sent else ""),
+          f"{len(sent) - before_quiet} prompt(s)")
+    wait(0.4)
+    check("no third quiet wake this episode", len(sent) == before_quiet + 2, f"{len(sent) - before_quiet} prompt(s)")
     (OUT / "foreman-quiet.md").unlink(missing_ok=True)
 
     # 10. a foreman whose own worker is still running is between steps, not dead.
@@ -2909,6 +2931,13 @@ def selftest() -> int:
     check("a finished -2 child lets the quiet wake fire",
           len(sent) == before_dead + 1 and "quiet" in (sent[-1] if sent else ""),
           f"{len(sent) - before_dead} prompt(s)")
+    wait(0.4)
+    check("a finished -2 child lets the second quiet wake fire once",
+          len(sent) == before_dead + 2 and "quiet" in (sent[-1] if sent else ""),
+          f"{len(sent) - before_dead} prompt(s)")
+    wait(0.4)
+    check("no third quiet wake for the finished -2 child",
+          len(sent) == before_dead + 2, f"{len(sent) - before_dead} prompt(s)")
 
     # 13. a transition that never arrived as an event is caught by the tick.
     seed("w9:pR", "worker-rec", "working")
@@ -4090,6 +4119,73 @@ def selftest() -> int:
           len(sent) == before_sent + 1
           and "meter append failed for worker-meter2" in log_after[len(log_before):],
           f"sent {before_sent}->{len(sent)}")
+
+    # 30. P1-3: second quiet wake once at +QUIET on a frozen seq (wakes =
+    # delivered count persisted in stalls, <=2), suppressed on seq move
+    # or a working child. Each subcase is its own fake watcher/state.
+    def stall_case(label, name, child, child_status):
+        (OUT / f"{name}.md").unlink(missing_ok=True)
+        case_seqs = {name: 5, child: 3}
+        case_family = {child: child_status}
+        case_panes = {"w9:pStall": {"name": name, "status": "done", "named": True},
+                      "w9:pStallC": {"name": child, "status": child_status, "named": True}}
+        w, box = fake_watcher(label, case_seqs, case_panes)
+        w.meter_path = TMP / f"meter.selftest-{label}.jsonl"
+        w.meter_path.unlink(missing_ok=True)
+        w.quiet_ms = 0.2
+        w.panes = {pid: dict(entry) for pid, entry in case_panes.items()}
+        w.live_family = lambda slug: [{"name": n, "status": s} for n, s in case_family.items()
+                                      if child_re(slug).match(n)]
+        w.arm_stall(name)
+        return w, box, case_seqs, case_family
+
+    def stall_wait(w, secs):
+        time.sleep(secs)
+        w.run_timers()
+
+    sw, sw_sent, _sw_seqs, _sw_family = stall_case(
+        "stall2", "foreman-stall2", "worker-stall2", "idle")
+    stall_wait(sw, 0.3)  # first wake; second armed at +QUIET with wakes=1
+    stall_first = len(sw_sent)
+    stall_payload = json.loads(sw.state_path.read_text()) if sw.state_path.exists() else {}
+    stall_timer = stall_payload.get("stalls", {}).get("foreman-stall2", [])
+    stall_wait(sw, 0.1)  # second not due yet
+    stall_before_second = len(sw_sent)
+    stall_wait(sw, 0.25)  # +QUIET from the first wake: second fires
+    stall_wait(sw, 0.3)  # no third wake, ever, this episode
+    check("second wake once at +QUIET on frozen seq, wakes<=2",
+          stall_first == 1 and stall_before_second == 1 and len(sw_sent) == 2
+          and "quiet" in sw_sent[-1] and len(stall_timer) == 4
+          and stall_timer[2] == 5 and stall_timer[3] == 1
+          and "foreman-stall2" not in sw.stalls,
+          f"first={stall_first} before_second={stall_before_second} "
+          f"total={len(sw_sent)} timer={stall_timer} stalls={list(sw.stalls)}")
+    sw.state_path.unlink(missing_ok=True)
+    sw.meter_path.unlink(missing_ok=True)
+
+    mw, mw_sent, mw_seqs, _mw_family = stall_case(
+        "stall2move", "foreman-stallmove", "worker-stallmove", "idle")
+    stall_wait(mw, 0.3)  # first wake
+    mw_seqs["foreman-stallmove"] = 6  # seq moved while the second was armed
+    stall_wait(mw, 0.3)
+    stall_wait(mw, 0.3)
+    check("second wake suppressed when seq moved: no second wake",
+          len(mw_sent) == 1 and "foreman-stallmove" not in mw.stalls,
+          f"{len(mw_sent)} prompt(s) stalls={list(mw.stalls)}")
+    mw.state_path.unlink(missing_ok=True)
+    mw.meter_path.unlink(missing_ok=True)
+
+    bw, bw_sent, _bw_seqs, bw_family = stall_case(
+        "stall2busy", "foreman-stallbusy", "worker-stallbusy", "idle")
+    stall_wait(bw, 0.3)  # first wake while the child was idle
+    bw_family["worker-stallbusy"] = "working"
+    stall_wait(bw, 0.3)
+    stall_wait(bw, 0.3)
+    check("second wake suppressed while child working: no fire",
+          len(bw_sent) == 1 and "foreman-stallbusy" not in bw.stalls,
+          f"{len(bw_sent)} prompt(s) stalls={list(bw.stalls)}")
+    bw.state_path.unlink(missing_ok=True)
+    bw.meter_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
