@@ -995,6 +995,37 @@ def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
     return (time.time() * 1000 - newest) / 3_600_000 if newest else float("inf")
 
 
+# New in P0-6: the idle-orphan computation cmd_prune used to inline, extracted
+# so manual prune and the watcher sweep (via cmd_prune) share one definition.
+def idle_candidates(rows: list[dict], ws: str, sessions: dict[str, dict], idle_hours: float):
+    """(orphans, untouched) for rows in ws; ws="" means every workspace.
+
+    orphans: slug -> rows neither working/blocked nor with a busy sibling in
+    scope, idle at least idle_hours. untouched: slugs dropped only for a
+    recent touch. The idle_hours parameter shadows the idle_hours() helper
+    above, so that helper is reached via globals().
+    """
+    scoped = [row for row in rows if not ws or row.get("workspace_id") == ws]
+    busy = {
+        re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"]))
+        for row in scoped
+        if row.get("agent_status") in ("working", "blocked")
+    }
+    orphans: dict[str, list[dict]] = {}
+    for row in scoped:
+        if row.get("agent_status") in ("working", "blocked"):
+            continue  # busy is not orphaned, whatever the registry says
+        slug = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"])
+        slug = re.sub(r"-\d+$", "", slug)
+        if slug not in busy:
+            orphans.setdefault(slug, []).append(row)
+    untouched = [slug for slug, rows_ in orphans.items()
+                 if globals()["idle_hours"](rows_, sessions) < idle_hours]
+    for slug in untouched:
+        orphans.pop(slug)
+    return orphans, untouched
+
+
 def cmd_prune(args) -> int:
     """Close the gap between what is alive and what is still on disk.
 
@@ -1003,6 +1034,23 @@ def cmd_prune(args) -> int:
     agent behind them. Reports by default; `--apply` acts on the first two.
     """
     refuse_leaf("prune the family")
+    # P0-6 scope. The watcher sweep passes `workspace` explicitly in its
+    # Namespace ("" = global, as today) and sets `all_workspaces` there too;
+    # that explicit setting is the primary mechanism, and the getattr
+    # defaults below only keep other fake Namespaces (e.g. in the selftest)
+    # from breaking. Manual prune defaults to the caller's workspace;
+    # --all-workspaces overrides; undeterminable with no flag refuses (2).
+    sweep_ws = getattr(args, "workspace", None)
+    if sweep_ws is not None:
+        prune_ws = sweep_ws or ""
+    elif getattr(args, "all_workspaces", False):
+        prune_ws = ""
+    else:
+        prune_ws = self_ws()
+        if not prune_ws:
+            print("prune: workspace undeterminable (HERDR_WORKSPACE_ID unset); "
+                  "pass --all-workspaces to prune every workspace", file=sys.stderr)
+            return 2
     cutoff = (time.time() - args.older_than * 3600) * 1000
     live = live_session_ids()
 
@@ -1040,24 +1088,8 @@ def cmd_prune(args) -> int:
     except OrqError:
         registry = {}
     live_agents = {row["name"] for row in agent_rows()}
-    agents = agent_rows()
-    busy = {
-        re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"]))
-        for row in agents
-        if row.get("agent_status") in ("working", "blocked")
-    }
-    orphans: dict[str, list[dict]] = {}
-    for row in agents:
-        if row.get("agent_status") in ("working", "blocked"):
-            continue  # busy is not orphaned, whatever the registry says
-        slug = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"])
-        slug = re.sub(r"-\d+$", "", slug)
-        if slug not in busy:
-            orphans.setdefault(slug, []).append(row)
-    untouched = [slug for slug, rows_ in orphans.items()
-                 if idle_hours(rows_, sessions) < args.idle_hours]
-    for slug in untouched:
-        orphans.pop(slug)
+    agents = agent_rows(prune_ws or None)
+    orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours)
     lingering = [
         slug for slug, record in registry.items()
         if record.get("stage") in ("planning", "working", "review")
@@ -1129,11 +1161,22 @@ def cmd_prune(args) -> int:
         for row in rows_:
             if row["pane_id"] == self_pane():
                 continue
+            # The candidate snapshot is minutes stale: re-fetch this agent's
+            # status immediately before closing, and never close blind.
+            try:
+                fresh = next((r for r in agent_rows() if r.get("name") == row["name"]), None)
+            except (OrqError, KeyError, TypeError):
+                print(f"  skip close {row['name']}: recheck failed")
+                continue
+            fresh_status = fresh.get("agent_status") if fresh else None
+            if fresh_status in ("working", "blocked"):
+                print(f"  skip close {row['name']}: now {fresh_status}")
+                continue
             if run(["herdr", "pane", "close", row["pane_id"]], timeout=30).returncode == 0:
                 closed += 1
-            sid = (row.get("agent_session") or {}).get("value")
-            if sid:
-                orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
+                sid = (row.get("agent_session") or {}).get("value")
+                if sid:
+                    orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
         retire_plan.append(slug)
     retire_plan.extend(ghosts)
 
@@ -1185,16 +1228,19 @@ def cmd_prune(args) -> int:
     return 0
 
 
-def sweep_idle() -> str:
+def sweep_idle(ws: str = "") -> str:
     """Retire families nobody is using, from inside the watcher.
 
     The same path as `orq prune --apply --close-orphans`, so an automatic sweep
-    and a manual prune can never disagree about what is loose.
+    and a manual prune can never disagree about what is loose. ws is the
+    watcher's workspace threaded from run_timers; "" means global, as before.
+    Both new cmd_prune attributes are set explicitly on this Namespace.
     """
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
         cmd_prune(argparse.Namespace(apply=True, close_orphans=True,
-                                     older_than=24.0, idle_hours=IDLE))
+                                     older_than=24.0, idle_hours=IDLE,
+                                     all_workspaces=not ws, workspace=ws))
     lines = [line for line in buffer.getvalue().splitlines() if line.startswith("deleted ")]
     return lines[-1] if lines else ""
 
@@ -2159,7 +2205,7 @@ class Watcher:
         if self.sweep_at <= now():
             self.sweep_at = now() + SWEEP
             try:
-                summary = sweep_idle()
+                summary = sweep_idle(self.ws)
             except (OrqError, KeyError, TypeError) as error:
                 log(f"sweep failed: {error}", self.pane)
             else:
@@ -3270,6 +3316,152 @@ def selftest() -> int:
     finally:
         globals().update(spawn_real_globals)
 
+    # 23. P0-6: idle_candidates scoping (unit) + cmd_prune recheck / failed-close
+    #     / manual-scope / sweep-Namespace, all on stubbed globals restored in
+    #     finally. TMP/LEGACY are rebound to an empty selftest dir so the prune
+    #     pane-list rewrite can never touch a live watch file.
+    def prune_row(name, ws, pane_id, sid, status="idle"):
+        return {"name": name, "workspace_id": ws, "pane_id": pane_id,
+                "agent_status": status, "agent_session": {"value": sid}, "cwd": None}
+
+    _old_ms = (time.time() - 10 * 3600) * 1000
+    cand_sessions = {"sid-alpha": {"updated": _old_ms}, "sid-beta": {"updated": _old_ms},
+                     "sid-delta": {"updated": time.time() * 1000},
+                     "sid-gamma": {"updated": _old_ms}}
+    cand_rows = [prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
+                 prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta"),
+                 prune_row("worker-delta", "ws-a", "w9:pD1", "sid-delta"),
+                 prune_row("worker-gamma", "ws-a", "w9:pG1", "sid-gamma", "working")]
+    scoped_orphans, scoped_untouched = idle_candidates(cand_rows, "ws-a", cand_sessions, 2.0)
+    global_orphans, _global_untouched = idle_candidates(cand_rows, "", cand_sessions, 2.0)
+    check("idle_candidates (new): ws scoped returns only that workspace's idle; '' global",
+          set(scoped_orphans) == {"alpha"} and scoped_untouched == ["delta"]
+          and set(global_orphans) == {"alpha", "beta"},
+          f"scoped={sorted(scoped_orphans)} untouched={scoped_untouched} global={sorted(global_orphans)}")
+
+    prune_real = {name: globals()[name] for name in
+                  ("refuse_leaf", "live_session_ids", "session_roots", "list_sessions",
+                   "herdr_json", "load_registry", "registry_update", "agent_rows",
+                   "self_pane", "self_ws", "run", "delete_session", "TMP", "LEGACY")}
+    prune_tmp = TMP / "selftest-prune-tmp"
+    prune_state: dict = {}
+
+    def prune_rows(ws=None):
+        prune_state["calls"] = prune_state.get("calls", 0) + 1
+        rows = prune_state["snapshot"] if prune_state["calls"] <= 2 else prune_state["recheck"]
+        return [dict(r) for r in rows if not ws or r.get("workspace_id") == ws]
+
+    def prune_run(cmd, timeout=60, cwd=None):
+        prune_state["close"].append(list(cmd))
+        return subprocess.CompletedProcess(cmd, prune_state["close_rc"].get(cmd[-1], 0),
+                                           stdout="", stderr="")
+
+    def prune_delete(session):
+        prune_state["delete"].append(session.get("id"))
+        return True
+
+    def prune_snapshot_agents(*_a, **_k):
+        rows = prune_state.get("snapshot", []) + prune_state.get("recheck", [])
+        return {"result": {"snapshot": {"agents": [{"pane_id": r["pane_id"]} for r in rows]}}}
+
+    def prune_setup(snapshot, recheck, close_rc=None, ws_value="ws-a"):
+        prune_state.clear()
+        prune_state.update(snapshot=snapshot, recheck=recheck, close_rc=close_rc or {},
+                           close=[], delete=[], calls=0, ws=ws_value)
+        prune_tmp.mkdir(parents=True, exist_ok=True)
+        globals().update({
+            "refuse_leaf": lambda *_a, **_k: None,
+            "live_session_ids": lambda: set(),
+            "session_roots": lambda: [],
+            "list_sessions": lambda *_a, **_k: [],
+            "herdr_json": prune_snapshot_agents,
+            "load_registry": lambda: {},
+            "registry_update": lambda _mut: [],
+            "agent_rows": prune_rows,
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: prune_state["ws"],
+            "run": prune_run,
+            "delete_session": prune_delete,
+            "TMP": prune_tmp,
+            "LEGACY": prune_tmp,
+        })
+
+    try:
+        prune_setup(
+            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa"),
+             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb")],
+            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa", "working"),
+             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb", "blocked")])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_a = cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                                idle_hours=2.0, all_workspaces=True))
+        text_a = out.getvalue()
+        check("prune recheck (new): re-fetched working/blocked -> no pane close, logged, no session swept",
+              rc_a == 0 and prune_state["close"] == [] and prune_state["delete"] == []
+              and "skip close worker-flipa: now working" in text_a
+              and "skip close worker-flipb: now blocked" in text_a,
+              f"close={prune_state['close']} delete={prune_state['delete']}")
+
+        prune_setup(
+            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
+             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
+             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            close_rc={"w9:pC": 1, "w9:pD": 0})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_b = cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                                idle_hours=2.0, all_workspaces=True))
+        closed_panes = [cmd[-1] for cmd in prune_state["close"]]
+        check("prune failed close (new): rc!=0 session not collected/deleted; rc==0 control is",
+              rc_b == 0 and closed_panes == ["w9:pC", "w9:pD"]
+              and prune_state["delete"] == ["sid-okc"],
+              f"closed={closed_panes} deleted={prune_state['delete']}")
+
+        prune_setup([prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
+                     prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta")], [], ws_value="ws-a")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_c = cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                                idle_hours=2.0, all_workspaces=False))
+        check("manual prune default (new): self_ws() scopes candidates to caller's workspace",
+              rc_c == 0 and "worker-alpha" in out.getvalue() and "worker-beta" not in out.getvalue(),
+              out.getvalue().splitlines()[2] if len(out.getvalue().splitlines()) > 2 else "")
+
+        prune_setup([], [], ws_value="")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_refuse = cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                                     idle_hours=2.0, all_workspaces=False))
+            rc_all = cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                                  idle_hours=2.0, all_workspaces=True))
+        check("manual prune undeterminable ws (new): no flag refuses exit 2; --all-workspaces bypasses",
+              rc_refuse == 2 and "--all-workspaces" in err.getvalue() and rc_all == 0
+              and prune_state["calls"] == 2,
+              f"refuse={rc_refuse} all={rc_all} agent_rows_calls={prune_state['calls']} err={err.getvalue().strip()}")
+
+        captured: list = []
+        real_prune = globals()["cmd_prune"]
+
+        def capturing_prune(ns):
+            captured.append(ns)
+            return 0
+
+        globals()["cmd_prune"] = capturing_prune
+        try:
+            sweep_idle()
+            sweep_idle("ws-a")
+        finally:
+            globals()["cmd_prune"] = real_prune
+        check("sweep_idle Namespace (new, real sweep_idle + captured cmd_prune): sets workspace+all_workspaces, ''=global",
+              len(captured) == 2 and captured[0].workspace == "" and captured[0].all_workspaces is True
+              and captured[1].workspace == "ws-a" and captured[1].all_workspaces is False,
+              f"{[(c.workspace, c.all_workspaces) for c in captured]}")
+    finally:
+        globals().update(prune_real)
+        shutil.rmtree(prune_tmp, ignore_errors=True)
+
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
 
@@ -3317,6 +3509,8 @@ def main(argv: list[str] | None = None) -> int:
     prune.add_argument("--older-than", type=float, default=1.0, metavar="HOURS")
     prune.add_argument("--idle-hours", type=float, default=IDLE, metavar="HOURS",
                        help="leave a family alone until it has been idle this long")
+    prune.add_argument("--all-workspaces", action="store_true",
+                       help="prune every workspace, not just this pane's (default)")
     prune.set_defaults(func=cmd_prune)
 
     pack = sub.add_parser("reviewpack", help="the diff as one file for a reviewer")
