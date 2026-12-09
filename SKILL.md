@@ -423,7 +423,7 @@ orq registry get <slug> [key]              # print a record or one key; never wr
 orq registry set <slug> <key> <json-value> [--force]   # locked update; --force recorded as last_force
 orq verify <slug>                          # run acceptance_cmd in the record worktree; gates stage=shipped
 orq brief <role> <slug>       # brief file + report convention + meter, body on stdin
-orq dispatch <role> <slug>    # prompt a live agent; non-zero unless it is working
+orq dispatch <role> <slug>    # prompt a live agent; 0 only on an observed transition to working, 3 delivered not yet working, 4 already working
 orq fresh <role> <slug>       # new session in the same pane, old session deleted
 orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked, hunks
 orq retire <slug|agent>       # close panes, delete sessions, mark the record
@@ -493,7 +493,10 @@ record in the registry as you go.
 
 Dispatch with `orq dispatch`; it refuses an agent that is not live or a record the
 registry no longer marks live, and it does not return 0 until the agent is
-actually `working`:
+actually `working`. Exit 3 means the prompt was delivered but the agent is not
+yet working (check it; do not resubmit). Exit 4 means the agent was already
+`working` at the pre-prompt snapshot, so no transition is attributable to this
+call and it was not prompted — never read 3 or 4 as success:
 
 ```bash
 orq dispatch planner 3dchart      # verifies, prompts, waits for `working`

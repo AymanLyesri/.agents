@@ -845,16 +845,32 @@ def cmd_dispatch(args) -> int:
     default and believes it dispatched - that is how a brief goes to an agent the
     auto-retire sweep closed an hour ago. This checks the registry, the live
     agent list and the envelope, then waits for `working`; any disagreement is a
-    non-zero exit, not a sentence.
+    non-zero exit, not a sentence. Exit 0 needs a transition to `working`
+    observed after the pre-prompt snapshot; exit 3 is prompt delivered but not
+    yet working; exit 4 is already working at the snapshot, so no transition
+    is attributable to this call (and it does not prompt).
     """
     name = f"{args.role}-{args.slug}"
+
+    def checked(rows):
+        for row in rows:
+            if not isinstance(row, dict):
+                raise OrqError(f"agent list returned a non-object row for {name}: {row!r}")
+        return rows
+
+    def target_row():
+        return next((row for row in checked(agent_rows(self_ws() or None))
+                     if row.get("name") == name), None)
+
     caller = caller_role()
     if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
         print(f"refusing: unknown caller role {caller!r} does not dispatch. "
               f"Only angel and foreman dispatch; report the need upward.")
         return 1
     if caller in LEAF_ROLES:
-        own = next((row.get("name") for row in agent_rows() if row.get("pane_id") == self_pane()), "")
+        own = next((row.get("name")
+                    for row in checked(agent_rows(self_ws() or None))
+                    if row.get("pane_id") == self_pane()), "")
         if name != own:
             print(f"refusing: {caller} is a leaf and does not drive another agent. "
                   f"Only {' and '.join(SPAWNERS)} dispatch; report the need upward.")
@@ -880,10 +896,15 @@ def cmd_dispatch(args) -> int:
         print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
               f"spawn it first:\n  orq spawn {args.role} {args.slug}")
         return 1
-    if not any(row["name"] == name for row in agent_rows(self_ws() or None)):
+    before = target_row()
+    if before is None:
         print(f"refusing: no live agent named {name} in this workspace:\n"
               f"  orq spawn {args.role} {args.slug}")
         return 1
+    if before.get("agent_status") == "working":
+        print(f"refusing: {name} is already working; no transition observed, "
+              f"so this dispatch did not prompt it (exit 4)")
+        return 4
     proc = run(["herdr", "agent", "prompt", name, f"Read {brief} and execute it."], timeout=120)
     try:
         answer = json.loads(proc.stdout)
@@ -895,12 +916,12 @@ def cmd_dispatch(args) -> int:
         return 1
     for _ in range(12):
         time.sleep(0.5)
-        row = next((item for item in agent_rows() if item["name"] == name), None)
+        row = target_row()
         if row and row.get("agent_status") == "working":
-            print(f"dispatched {name} ({row['pane_id']}) working")
+            print(f"dispatched {name} ({row.get('pane_id')}) working")
             return 0
     print(f"prompt returned but {name} is not working")
-    print("delivered, not yet working — check herdr agent get, do not resubmit")
+    print("delivered, not yet working — check herdr agent get, do not resubmit (exit 3)")
     return 3
 
 
@@ -3461,6 +3482,93 @@ def selftest() -> int:
     finally:
         globals().update(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
+
+    # 24. P1-7: dispatch snapshot/transition + scoped poll + isinstance guard.
+    dispatch_real = {name: globals()[name] for name in
+                     ("caller_role", "self_pane", "self_ws", "agent_rows",
+                      "load_registry", "run", "BRIEFS")}
+    real_sleep = time.sleep
+    dbriefs = TMP / "selftest-dispatch-briefs"
+    dstate: dict = {}
+
+    def d_rows(ws=None):
+        dstate["ws_calls"].append(ws)
+        if dstate.get("bad"):
+            return ["not-a-row"]  # type: ignore[return-value]
+        rows = [
+            {"name": "worker-ordofix", "workspace_id": "ws-a",
+             "pane_id": "w9:pT", "agent_status": dstate["status"]},
+            {"name": "worker-ordofix", "workspace_id": "ws-b",
+             "pane_id": "w9:pOther", "agent_status": "working"},
+        ]
+        return [dict(r) for r in rows if not ws or r.get("workspace_id") == ws]
+
+    def d_run(cmd, timeout=60, cwd=None):
+        dstate["prompts"].append(list(cmd))
+        if dstate.get("flip"):
+            dstate["status"] = "working"
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    def d_setup(status, flip=False, bad=False):
+        dstate.clear()
+        dstate.update(status=status, flip=flip, bad=bad, prompts=[], ws_calls=[])
+
+    try:
+        dbriefs.mkdir(parents=True, exist_ok=True)
+        (dbriefs / "worker-ordofix.md").write_text("brief\n")
+        globals().update({
+            "caller_role": lambda: None,
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: "ws-a",
+            "agent_rows": d_rows,
+            "load_registry": lambda: {"ordofix": {"stage": "working"}},
+            "run": d_run,
+            "BRIEFS": dbriefs,
+        })
+        time.sleep = lambda *_a, **_k: None
+        dns = argparse.Namespace(role="worker", slug="ordofix")
+
+        d_setup("working")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc4 = cmd_dispatch(dns)
+        check("dispatch already-working never returns 0; exit3 semantics match SKILL.md "
+              "(already-working -> exit 4, no prompt, scoped poll)",
+              rc4 == 4 and dstate["prompts"] == [] and "already working" in out.getvalue()
+              and dstate["ws_calls"] and all(c == "ws-a" for c in dstate["ws_calls"]),
+              f"rc={rc4} prompts={len(dstate['prompts'])} ws={dstate['ws_calls']}")
+
+        d_setup("idle", flip=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc0 = cmd_dispatch(dns)
+        check("dispatch transition idle->working returns 0 once, polls scoped to self_ws",
+              rc0 == 0 and len(dstate["prompts"]) == 1
+              and dstate["ws_calls"] and all(c == "ws-a" for c in dstate["ws_calls"]),
+              f"rc={rc0} prompts={len(dstate['prompts'])} ws={dstate['ws_calls']}")
+
+        d_setup("idle", flip=False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc3 = cmd_dispatch(dns)
+        check("dispatch prompt-delivered-not-yet-working returns 3, do not resubmit",
+              rc3 == 3 and len(dstate["prompts"]) == 1
+              and "delivered, not yet working" in out.getvalue()
+              and all(c == "ws-a" for c in dstate["ws_calls"]),
+              f"rc={rc3} prompts={len(dstate['prompts'])} ws_calls={len(dstate['ws_calls'])}")
+
+        d_setup("idle", bad=True)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_bad = main(["dispatch", "worker", "ordofix"])
+        check("dispatch non-dict agent row -> clean OrqError exit 1 via main, no AttributeError",
+              rc_bad == 1 and "non-object row" in err.getvalue()
+              and "AttributeError" not in err.getvalue() and dstate["prompts"] == [],
+              f"rc={rc_bad} err={err.getvalue().strip()}")
+    finally:
+        globals().update(dispatch_real)
+        time.sleep = real_sleep
+        shutil.rmtree(dbriefs, ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
