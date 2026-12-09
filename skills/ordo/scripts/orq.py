@@ -2952,6 +2952,36 @@ def cmd_status(_args) -> int:
     return 0
 
 
+def _shell_block_span(text: str) -> str | None:
+    """The `## Shell...` heading span to the next heading, trailing newlines
+    stripped (normalisation for the doctor hash check)."""
+    match = re.search(r"^## Shell.*$", text, re.MULTILINE)
+    if not match:
+        return None
+    nxt = re.search(r"^## ", text[match.end():], re.MULTILINE)
+    end = match.end() + nxt.start() if nxt else len(text)
+    return text[match.start():end].rstrip("\n")
+
+
+def _shell_block_state(root: Path) -> tuple[dict[str, str], list[str]]:
+    """(sha256 per profile, divergent/missing profile names) over the six
+    agent profiles in root; missing/unreadable/no-shell-block counts bad."""
+    roles = (*ROLES, "angel")
+    hashes: dict[str, str] = {}
+    for role in roles:
+        try:
+            span = _shell_block_span((root / f"{role}.md").read_text())
+        except OSError:
+            span = None
+        if span is not None:
+            hashes[role] = hashlib.sha256(span.encode()).hexdigest()
+    if not hashes:
+        return hashes, list(roles)
+    ref = next(hashes[role] for role in roles if role in hashes)
+    bad = [role for role in roles if hashes.get(role) != ref]
+    return hashes, bad
+
+
 def cmd_doctor(_args) -> int:
     checks: list[tuple[bool, str]] = []
     warnings: list[str] = []
@@ -3009,6 +3039,10 @@ def cmd_doctor(_args) -> int:
         except OrqError as error:
             check(False, f"{role}.md model line ({error})")
     warn(len(set(models.values())) <= 1, "all role models identical" if len(set(models.values())) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
+    _shell_hashes, _shell_bad = _shell_block_state(AGENTS)
+    warn(not _shell_bad, "shell-block sha256 identical across six profiles"
+         + (f": {', '.join(_shell_bad)} divergent/missing" if _shell_bad
+            else f" ({next(iter(_shell_hashes.values()))[:8]})"))
 
     try:
         registry = load_registry()
@@ -5562,6 +5596,61 @@ def selftest() -> int:
           f"grep_no_full_read={tail_grep_ok} in_ok={f'OK   {_tail_label}' in tail_doc_in} "
           f"early_warn={f'WARN {_tail_label}' in tail_doc_early} "
           f"missing_warn={f'WARN {_tail_label}' in tail_doc_missing}")
+
+    # 37. P2-3 doctor shell-block hash WARN (never FAIL): real six identical
+    #     -> OK; a mutated temp copy -> WARN naming the profile. Helper-level
+    #     plus full doctor runs under stubbed pane/registry globals.
+    shell_real_hashes, shell_real_bad = _shell_block_state(AGENTS)
+    shell_tmp = TMP / "selftest-shell-agents"
+    shutil.rmtree(shell_tmp, ignore_errors=True)
+    shell_tmp.mkdir(parents=True, exist_ok=True)
+    for _role in (*ROLES, "angel"):
+        shutil.copy(AGENTS / f"{_role}.md", shell_tmp / f"{_role}.md")
+    _worker_text = (shell_tmp / "worker.md").read_text()
+    _sh_start = _worker_text.index("## Shell")
+    _sh_nxt = _worker_text.find("\n## ", _sh_start)
+    _sh_end = _sh_nxt if _sh_nxt >= 0 else len(_worker_text)
+    _sh_seg = _worker_text[_sh_start:_sh_end].replace("rtk", "XXX", 1)
+    (shell_tmp / "worker.md").write_text(_worker_text[:_sh_start] + _sh_seg + _worker_text[_sh_end:])
+    shell_mut_hashes, shell_mut_bad = _shell_block_state(shell_tmp)
+
+    shell_real_globals = {name: globals()[name] for name in
+                          ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
+                           "pid_alive", "agent_rows", "load_registry", "read_allow", "AGENTS")}
+    try:
+        globals().update({
+            "caller_role": lambda: "worker",
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: "",
+            "read_pid": lambda pane: None,
+            "watcher_dead": lambda pane: None,
+            "pid_alive": lambda pid: False,
+            "agent_rows": lambda *a, **k: [],
+            "load_registry": lambda: {},
+            "read_allow": lambda pane: [],
+        })
+        def _doctor_shell_run(agents_root):
+            globals()["AGENTS"] = agents_root
+            _out = io.StringIO()
+            with contextlib.redirect_stdout(_out):
+                cmd_doctor(None)
+            return _out.getvalue()
+        shell_doc_real = _doctor_shell_run(shell_real_globals["AGENTS"])
+        shell_doc_mut = _doctor_shell_run(shell_tmp)
+    finally:
+        globals().update(shell_real_globals)
+        shutil.rmtree(shell_tmp, ignore_errors=True)
+    check("doctor shell-block hash: real six identical -> OK; mutated temp copy -> WARN names it",
+          len(shell_real_hashes) == 6 and shell_real_bad == []
+          and len(set(shell_real_hashes.values())) == 1
+          and shell_mut_bad == ["worker"]
+          and "OK   shell-block sha256 identical across six profiles" in shell_doc_real
+          and "WARN shell-block sha256 identical across six profiles: worker divergent/missing" in shell_doc_mut
+          and "FAIL shell-block" not in shell_doc_real + shell_doc_mut,
+          f"real_bad={shell_real_bad} mut_bad={shell_mut_bad} "
+          f"real_hash={next(iter(shell_real_hashes.values()), '')[:8]} "
+          f"doc_real_ok={'OK   shell-block sha256 identical' in shell_doc_real} "
+          f"doc_mut_warn={'WARN shell-block sha256 identical across six profiles: worker' in shell_doc_mut}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
