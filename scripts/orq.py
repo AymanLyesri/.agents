@@ -1416,6 +1416,7 @@ def cmd_retire(args) -> int:
 
 
 def cmd_reviewpack(args) -> int:
+    validate_slug(args.slug)
     repo = Path(args.repo).resolve()
     probe = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], timeout=30)
     if probe.returncode != 0:
@@ -1432,45 +1433,73 @@ def cmd_reviewpack(args) -> int:
     branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
     head = git("rev-parse", "--short", "HEAD").strip()
     subject = git("log", "-1", "--format=%s").strip()
-    untracked = [
-        line[3:] for line in git("status", "--porcelain").splitlines() if line.startswith("??")
-    ]
-    excludes = [":(exclude)web/node_modules", ":(exclude)target", ":(exclude).codegraph"]
+    # One exclusion list drives stat, diff, and the untracked listing, so a
+    # path excluded in one section never appears in another.
+    excluded_roots = ("web/node_modules", "target", ".codegraph")
+    excludes = [f":(exclude){root}" for root in excluded_roots]
     diff = git("diff", base, "--", ".", *excludes)
-    stat = git("diff", "--stat", base)
-
-    out.write_text(
-        "\n".join(
-            [
-                f"# Review pack: {args.slug}",
-                "",
-                f"Repo: {repo}",
-                f"Diff: {base}..working tree   Branch: {branch}",
-                f"HEAD: {head} {subject}",
-                "",
-                "This file IS the change. Read it and judge it; do not survey the tree, do",
-                "not read dependency source (node_modules, vendored crates), and do not run",
-                "git commands of your own. If a fact you need is not here, say exactly what",
-                "is missing and stop.",
-                "",
-                "## Files touched",
-                "```",
-                stat.rstrip(),
-                "```",
-                "",
-                "## Untracked files (new, contents follow in the diff below if tracked)",
-                "```",
-                "\n".join(untracked),
-                "```",
-                "",
-                "## Diff",
-                "```diff",
-                diff.rstrip(),
-                "```",
-                "",
-            ]
+    stat = git("diff", "--stat", base, "--", ".", *excludes)
+    untracked = [
+        path for path in (
+            line[3:].strip('"')
+            for line in git("status", "--porcelain", "--untracked-files=all").splitlines()
+            if line.startswith("??")
         )
+        if not any(path == root or path.startswith(root + "/") for root in excluded_roots)
+    ]
+    cap = 50 * 1024
+
+    def untracked_block(rel: str) -> str:
+        path = repo / rel
+        lines = [f"### {rel}"]
+        try:
+            total = path.stat().st_size
+            with path.open("rb") as handle:
+                data = handle.read(cap + 1)  # sample checked for binary: first cap+1 bytes
+        except OSError as error:
+            return "\n".join(lines + [f"(unreadable: {error})", ""])
+        if b"\x00" in data:
+            return "\n".join(lines + [
+                f"(binary file skipped: NUL byte in first {len(data)} bytes read; {total} bytes total)", ""])
+        block = lines + ["```text", data[:cap].decode("utf-8", errors="replace").rstrip("\n")]
+        if total > cap:
+            block.append(f"... [truncated: showing first {cap} of {total} bytes]")
+        return "\n".join(block + ["```", ""])
+
+    pack = "\n".join(
+        [
+            f"# Review pack: {args.slug}",
+            "",
+            f"Repo: {repo}",
+            f"Diff: {base}..working tree   Branch: {branch}",
+            f"HEAD: {head} {subject}",
+            "",
+            "This file IS the change. Read it and judge it; do not survey the tree, do",
+            "not read dependency source (node_modules, vendored crates), and do not run",
+            "git commands of your own. If a fact you need is not here, say exactly what",
+            "is missing and stop.",
+            "",
+            "## Files touched",
+            "```",
+            stat.rstrip(),
+            "```",
+            "",
+            "## Untracked files (new; text contents capped at 50 KiB each below)",
+            "```",
+            "\n".join(untracked),
+            "```",
+            "",
+            *(untracked_block(rel) for rel in untracked),
+            "## Diff",
+            "```diff",
+            diff.rstrip(),
+            "```",
+            "",
+        ]
     )
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    tmp.write_text(pack)
+    tmp.replace(out)
     changed = len(re.findall(r"^[+-][^+-]", diff, re.MULTILINE))
     size = out.stat().st_size
     print(f"pack: {out}  ({size // 1024} KiB)")
@@ -3742,6 +3771,61 @@ def selftest() -> int:
     finally:
         globals().update(spawn9_real)
         shutil.rmtree(s_tmp, ignore_errors=True)
+
+    # 27. P1-10: reviewpack untracked contents (real temp git repo fixture):
+    #     text <=50KiB full, binary (NUL in first cap+1 bytes read) skipped,
+    #     >50KiB truncated with total size, excluded roots in neither stat
+    #     nor untracked, invalid slug refused before work.
+    pack_repo = TMP / "selftest-reviewpack-repo"
+    pack_out = TMP / "selftest-reviewpack-out"
+    real_reviews = globals()["REVIEWS"]
+    try:
+        shutil.rmtree(pack_repo, ignore_errors=True)
+        shutil.rmtree(pack_out, ignore_errors=True)
+        pack_repo.mkdir(parents=True)
+        for _args in (["init", "-q"], ["config", "user.email", "selftest@example.invalid"],
+                      ["config", "user.name", "selftest"]):
+            run(["git", "-C", str(pack_repo), *_args], timeout=30)
+        (pack_repo / "f.txt").write_text("before\n")
+        (pack_repo / "target").mkdir()
+        (pack_repo / "target" / "tracked.txt").write_text("tracked before\n")
+        run(["git", "-C", str(pack_repo), "add", "f.txt", "target/tracked.txt"], timeout=30)
+        run(["git", "-C", str(pack_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], timeout=30)
+        (pack_repo / "f.txt").write_text("before\nafter\n")
+        (pack_repo / "target" / "tracked.txt").write_text("tracked after\n")
+        (pack_repo / "new.txt").write_text("hello new file\n")
+        (pack_repo / "bin.dat").write_bytes(b"\x00\x01binary-secret")
+        (pack_repo / "big.txt").write_text("y" * (50 * 1024 + 100))
+        (pack_repo / "target" / "excluded.txt").write_text("excluded-secret\n")
+        globals()["REVIEWS"] = pack_out
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_pack = cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD"))
+        pack_text = (pack_out / "ordofix.md").read_text()
+        check("reviewpack (new): untracked text present, binary skipped, >50KiB truncated marker",
+              rc_pack == 0 and "hello new file" in pack_text
+              and "### new.txt" in pack_text
+              and "binary file skipped" in pack_text and "binary-secret" not in pack_text
+              and "\x00" not in pack_text
+              and f"... [truncated: showing first {50 * 1024} of {50 * 1024 + 100} bytes]" in pack_text
+              and "y" * (50 * 1024 + 1) not in pack_text,
+              f"rc={rc_pack}")
+        check("reviewpack (new): excluded roots agree across stat/untracked/diff sections",
+              "excluded.txt" not in pack_text and "excluded-secret" not in pack_text
+              and "target/tracked.txt" not in pack_text and "tracked after" not in pack_text,
+              "target paths leaked into pack")
+        pack_slug_err = None
+        try:
+            cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="BAD SLUG!", rev="HEAD"))
+        except OrqError as error:
+            pack_slug_err = str(error)
+        check("reviewpack (new): invalid slug refused by validate_slug before work",
+              pack_slug_err is not None and "invalid slug" in pack_slug_err,
+              pack_slug_err or "")
+    finally:
+        globals()["REVIEWS"] = real_reviews
+        shutil.rmtree(pack_repo, ignore_errors=True)
+        shutil.rmtree(pack_out, ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
