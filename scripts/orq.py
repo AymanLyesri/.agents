@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import selectors
@@ -72,7 +73,7 @@ def _hold_max_s() -> float:
         ms = _envnum("HERDR_WATCH_HOLD_MAX_MS", 120000)
     except ValueError:
         return 120.0
-    if ms < 0 or ms != int(ms):
+    if not math.isfinite(ms) or ms < 0 or ms != int(ms):
         return 120.0
     return ms / 1000
 
@@ -5408,6 +5409,8 @@ def selftest() -> int:
                    and _env_hold("45000") == 45.0 and _env_hold(None) == 120.0
                    and _env_hold("bogus") == 120.0 and _env_hold("-5") == 120.0
                    and _env_hold("1.5") == 120.0)
+        _hold_finite_ok = (_env_hold("nan") == 120.0 and _env_hold("+inf") == 120.0
+                           and _env_hold("1e400") == 120.0)
     finally:
         if _hold_env_old is None:
             os.environ.pop("HERDR_WATCH_HOLD_MAX_MS", None)
@@ -5415,6 +5418,8 @@ def selftest() -> int:
             os.environ["HERDR_WATCH_HOLD_MAX_MS"] = _hold_env_old
     check("HERDR_WATCH_HOLD_MAX_MS env: 0/valid honored, invalid/negative -> 120s policy default",
           _env_ok, "120000->120 0->0 45000->45 unset/bogus/-5/1.5->120")
+    check("_hold_max_s nan/+inf/1e400 -> default 120s, import safe",
+          _hold_finite_ok, "nan/+inf/1e400->120")
 
     # 34. P2-6 log rotation (>10MB policy, single .1, failure swallowed) and
     #     save/load failure WARN logging (no crash, defaults stand).
