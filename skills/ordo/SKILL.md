@@ -817,6 +817,11 @@ Angel-spawned leaf:
 | "Nothing else to do, so I'll idle on it" | Tell the user it's running and stop. Silence is the correct behaviour. |
 | "It'll wake me when it's done" | Only if a subscriber is armed. Check `herdr-watch.log` before assuming. |
 | "The user will nudge me" | Say that out loud once; never leave a stalled turn looking like progress. |
+| "The foreman's report is provisional but I'll tell the user it's done" | Reports land at close only. Provisional means not done; the verify gate decides. |
+| "His pane is idle and there is no report, so he must be finished" | Idle without a report is a turn boundary, not a result: the watcher's held settle / quiet wake or a blocked report decides, not the idle pane. |
+| "The foreman asks me which slice goes next" | Slicing inside a family is the foreman's. Angel answers scope questions only. |
+| "It's quicker to dispatch the worker myself" | Closed Angel->leaf list only: I1 trivial/inline (one-liners stay inline, nothing spawned), I2 evidence re-run (Angel re-runs `orq verify` herself before calling a task shipped, inline, nothing spawned), L1 intake lookup (Angel-spawned leaf: up to 2 read-only scouts pre-confirmation), L2 blocked/dead foreman (Angel-spawned leaf when the foreman is blocked or his pane is dead). Otherwise brief a foreman. |
+| "I'll use an in-session subagent" | Not an `orq` child: no registry record, no watcher, no verify gate. In-session subagents are invisible to every watcher; it is substantive work in Angel's context. |
 
 ## Incident log
 
