@@ -346,6 +346,7 @@ def cmd_registry_init(args) -> int:
 
 
 def cmd_registry_get(args) -> int:
+    validate_slug(args.slug)
     data = load_registry()
     if args.slug not in data:
         raise OrqError(f"no such slug: {args.slug}")
@@ -432,6 +433,7 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
 
 
 def cmd_registry_set(args) -> int:
+    validate_slug(args.slug)
     refuse_leaf("set a registry field")
     try:
         value = json.loads(args.value)
@@ -3860,6 +3862,21 @@ def selftest() -> int:
         globals()["TMP"] = _real_tmp_lock
         globals()["STATE"] = _real_state_lock
         shutil.rmtree(lock_tmp, ignore_errors=True)
+
+    def _slug_err(fn):
+        try:
+            fn()
+        except OrqError as error:
+            return str(error)
+        return None
+
+    _get_slug_err = _slug_err(lambda: cmd_registry_get(argparse.Namespace(slug="BAD SLUG!", key=None)))
+    _set_slug_err = _slug_err(lambda: cmd_registry_set(
+        argparse.Namespace(slug="BAD SLUG!", key="stage", value='"working"', force=False)))
+    check("invalid slug refused get+set",
+          _get_slug_err is not None and "invalid slug" in _get_slug_err
+          and _set_slug_err is not None and "invalid slug" in _set_slug_err,
+          f"get={_get_slug_err!r} set={_set_slug_err!r} (OrqError -> main exit 1)")
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
     #     checks take the caller name as an argument, so no pane lookup is
