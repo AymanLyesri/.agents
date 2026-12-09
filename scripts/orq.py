@@ -70,6 +70,9 @@ QUIET_ROUNDS = 4
 MAX_PENDING = 6
 STATE_MAX_AGE_S = 6 * 3600  # policy: v2 persisted keys older than this are ignored on load
 BATCH_CAP = 1800
+OUTBOX_BACKOFF_BASE_S = 5.0  # policy: first outbox retry delay, doubles per failed attempt
+OUTBOX_BACKOFF_CAP_S = 60.0  # policy: outbox retry delay cap
+OUTBOX_MAX_ATTEMPTS = 5  # policy: drop the outbox head after this many failed deliveries
 TICK = _envnum("ORQ_TICK_S", 10.0)
 # Own-pane absence in a snapshot is not death: snapshots arrive as subsets
 # (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
@@ -1550,7 +1553,6 @@ class Watcher:
         # failed). They keep retrying from here; the inbox file is the durable
         # copy and is reloaded by loop() after a restart.
         self.outbox: list[dict] = []
-        self.retry_after = 5.0
         self.pane_missing_grace = PANE_MISSING_GRACE
         self.own_seen_at = now()
         self.last_snapshot_count = 1  # unknown yet; 0 means the snapshot was empty
@@ -1958,30 +1960,95 @@ class Watcher:
                 error = str(caught)[:300]
             if attempt == 1:
                 time.sleep(1)
-        log(f"prompt failed: {error}; queued to {self.inbox_path}", self.pane)
-        try:
-            already = self.inbox_path.exists() and message in self.inbox_path.read_text(errors="replace")
-            if not already:
-                with self.inbox_path.open("a") as handle:
-                    handle.write(f"\n---\n{message}\n")
-        except OSError as write_error:
-            log(f"inbox write failed: {write_error}", self.pane)
+        # Queueing is the caller's job (flush/drain_outbox persist the outbox);
+        # this seam only reports the outcome.
+        log(f"prompt failed: {error}", self.pane)
         return False
+
+    @staticmethod
+    def _backoff_delay(attempts: int) -> float:
+        # Policy: OUTBOX_BACKOFF_BASE_S doubling per failed attempt, capped at
+        # OUTBOX_BACKOFF_CAP_S (the cap is already reached at exponent 4).
+        exponent = max(0, min(attempts - 1, 4))
+        return min(OUTBOX_BACKOFF_CAP_S, OUTBOX_BACKOFF_BASE_S * 2 ** exponent)
+
+    def _save_outbox(self) -> None:
+        """Persist the outbox as JSON lines at inbox_path (same wake-inbox name
+        via control_file, structured content): message, announced, attempts
+        and next-retry wall time per entry, so a reload loses none of them."""
+        try:
+            offset = time.time() - now()  # monotonic -> wall, once per save
+            lines = []
+            for entry in self.outbox:
+                if not isinstance(entry.get("message"), str):
+                    continue
+                attempts = entry.get("attempts")
+                next_mono = entry.get("next")
+                lines.append(json.dumps({
+                    "message": entry["message"],
+                    "announced": [[name, mtime] for name, mtime in entry.get("announced", [])],
+                    "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
+                    "next_wall": next_mono + offset if isinstance(next_mono, (int, float))
+                    else time.time(),
+                }))
+            if not lines:
+                self.inbox_path.unlink(missing_ok=True)
+                return
+            tmp = self.inbox_path.with_name(self.inbox_path.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n")
+            tmp.replace(self.inbox_path)
+        except (OSError, TypeError, ValueError) as error:
+            log(f"outbox persist failed: {error}", self.pane)
 
     def _load_outbox(self) -> None:
         """Reload wakes queued before a restart, so a block that cost us the
         prompt does not cost us the settle too (scout-exec-clmm, 2026-12-05:
         prompted while the orchestrator pane was blocked on a question, the
-        wake landed in the inbox, and nothing ever re-sent it)."""
+        wake landed in the inbox, and nothing ever re-sent it).
+
+        Structured JSON-lines entries reload with attempts/backoff/announced
+        intact. Legacy choice: a markdown inbox without that metadata loads
+        as ONE entry holding the whole legacy content, attempts=0, due now
+        (the old "\n---\n" split is ambiguous when a message contains it)."""
         self.outbox = []
         try:
             text = self.inbox_path.read_text(errors="replace")
         except OSError:
             return
-        for part in text.split("\n---\n"):
-            message = part.strip("\n")
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            return
+        structured: list[dict] = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                structured = None  # type: ignore[assignment]
+                break
+            if not isinstance(entry, dict) or not isinstance(entry.get("message"), str):
+                structured = None  # type: ignore[assignment]
+                break
+            attempts = entry.get("attempts")
+            announced = []
+            for pair in entry.get("announced", []) if isinstance(entry.get("announced"), list) else []:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 \
+                        and isinstance(pair[0], str) and isinstance(pair[1], (int, float)):
+                    announced.append((pair[0], pair[1]))
+            next_wall = entry.get("next_wall")
+            due = now() + (next_wall - time.time()) if isinstance(next_wall, (int, float)) else now()
+            structured.append({
+                "message": entry["message"],
+                "announced": announced,
+                "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
+                "next": due,
+            })
+        if structured is None:
+            message = text.strip("\n")
+            if message.startswith("---\n"):
+                message = message[4:]
             if message.strip():
-                self.outbox.append({"message": message, "announced": [], "next": now()})
+                structured = [{"message": message, "announced": [], "attempts": 0, "next": now()}]
+        self.outbox = structured or []
         if self.outbox:
             log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
 
@@ -2003,26 +2070,6 @@ class Watcher:
                 log(f"{entry['name']}: blocked before this watcher started (wake)", self.pane)
                 self.enqueue(entry["name"], "blocked")
 
-    def _forget_inbox(self, message: str) -> None:
-        try:
-            text = self.inbox_path.read_text(errors="replace")
-        except OSError:
-            return
-        block = f"\n---\n{message}\n"
-        if block in text:
-            text = text.replace(block, "\n", 1)
-        elif message in text:
-            text = text.replace(message, "", 1)
-        else:
-            return
-        try:
-            if text.strip():
-                self.inbox_path.write_text(text)
-            else:
-                self.inbox_path.unlink(missing_ok=True)
-        except OSError as error:
-            log(f"inbox prune failed: {error}", self.pane)
-
     def drain_outbox(self) -> None:
         while self.outbox and self.outbox[0]["next"] <= now():
             item = self.outbox.pop(0)
@@ -2030,11 +2077,22 @@ class Watcher:
                 for name, mtime in item.get("announced", []):
                     self.announced[name] = mtime
                 self._save_state()
-                self._forget_inbox(item["message"])
+                self._save_outbox()
                 log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
             else:
-                item["next"] = now() + self.retry_after
+                attempts = item.get("attempts")
+                item["attempts"] = (attempts if isinstance(attempts, int) else 0) + 1
+                if item["attempts"] >= OUTBOX_MAX_ATTEMPTS:
+                    # Policy: skip-after-N — a poison head must not block the
+                    # queue forever; entries behind it then proceed. Its
+                    # settles stay unannounced, so they can be re-announced.
+                    log(f"outbox head skipped after {item['attempts']} attempts: "
+                        f"{item['message'][:80]!r}", self.pane)
+                    self._save_outbox()
+                    continue
+                item["next"] = now() + self._backoff_delay(item["attempts"])
                 self.outbox.insert(0, item)
+                self._save_outbox()
                 break
 
     # -- state machine -------------------------------------------------------
@@ -2086,8 +2144,10 @@ class Watcher:
             # Not delivered, not announced: marking it announced here is what
             # swallowed scout-exec-clmm - the settle was recorded as told, the
             # inbox copy was never re-sent, and reconciliation stayed silent.
-            self.outbox.append({"message": message, "announced": announced,
-                                "next": now() + self.retry_after})
+            # attempts=1: the delivery that just failed in this flush counts.
+            self.outbox.append({"message": message, "announced": announced, "attempts": 1,
+                                "next": now() + self._backoff_delay(1)})
+            self._save_outbox()
             self._save_state()  # pending/flush change persists even when delivery failed
             log(f"wake queued for retry ({summary})", self.pane)
 
@@ -3061,7 +3121,6 @@ def selftest() -> int:
     # forgotten. This is the scout-exec-clmm hole: blocked pane, prompt
     # refused, wake in the inbox, silence forever.
     watcher.deliver = lambda message: sent.append(message)
-    watcher.retry_after = 0.0
     if watcher.outbox:
         watcher.outbox[0]["next"] = 0.0
     before_retry = len(sent)
@@ -3327,6 +3386,104 @@ def selftest() -> int:
           and not vw._restored_pending and not vw.pending and not vw.stalls and len(v1_sent) == 0,
           f"announced={vw.announced} sent={len(v1_sent)}")
     vw.state_path.unlink(missing_ok=True)
+
+    # 20c. P1-F: outbox persists attempts/next_wall/announced; exponential
+    # backoff (policy: 5s doubling, 60s cap) and skip-after-5 head policy.
+    try:
+        log_before = LOG.read_text(errors="replace")
+    except OSError:
+        log_before = ""
+    poison_calls: list[str] = []
+
+    def picky_deliver(message: str) -> bool:
+        poison_calls.append(message)
+        return "poison" not in message
+
+    pw, _pw_sent = fake_watcher("fpoison", {}, {})
+    pw.deliver = picky_deliver
+    pw.outbox = [
+        {"message": "poison wake worker-poison", "announced": [("worker-poison", 111)],
+         "attempts": 0, "next": now()},
+        {"message": "good wake worker-good", "announced": [("worker-good", 222)],
+         "attempts": 0, "next": now()},
+    ]
+    pw._save_outbox()
+    delays: list[float] = []
+    for _ in range(6):
+        if not pw.outbox:
+            break
+        pw.outbox[0]["next"] = 0.0
+        attempt_at = now()
+        pw.drain_outbox()
+        if pw.outbox and "poison" in pw.outbox[0]["message"]:
+            delays.append(pw.outbox[0]["next"] - attempt_at)
+    poison_tried = poison_calls.count("poison wake worker-poison")
+    good_tried = poison_calls.count("good wake worker-good")
+    try:
+        selftest_log = LOG.read_text(errors="replace")[len(log_before):]
+    except OSError:
+        selftest_log = ""
+
+    # Reload mid-outbox: a new Watcher over the same state+outbox files keeps
+    # entries/attempts/announced, and the already-delivered settle (persisted
+    # announced) is not re-announced.
+    bsrc, _bsrc_sent = fake_watcher("freload", {}, {})
+    bdst, bdst_sent = fake_watcher("freload", {}, {}, fresh=False)
+    bsrc.announced = {"worker-done": 999}
+    bsrc.outbox = [{"message": "queued wake worker-queued",
+                    "announced": [("worker-queued", 555)], "attempts": 2, "next": now() + 10}]
+    bsrc._save_outbox()
+    bsrc._save_state()
+    bdst._load_state()
+    bdst._load_outbox()
+    reloaded = bdst.outbox[0] if bdst.outbox else {}
+    remaining = reloaded.get("next", 0.0) - now() if reloaded else -1
+    done_path = OUT / "worker-done.md"
+    done_path.write_text("done result\n")
+    os.utime(done_path, ns=(999, 999))
+    no_duplicate = bdst.fresh_report("worker-done") is None
+    done_path.unlink(missing_ok=True)
+    if bdst.outbox:
+        bdst.outbox[0]["next"] = 0.0
+    bdst.drain_outbox()
+    bdst.drain_outbox()
+    check("announced survives reload (no duplicate); backoff grows, skip-after-N",
+          len(delays) == 4
+          and all(abs(d - expected) < 1.5 for d, expected in zip(delays, (5.0, 10.0, 20.0, 40.0)))
+          and all(later > earlier for earlier, later in zip(delays, delays[1:]))
+          and poison_tried == OUTBOX_MAX_ATTEMPTS and good_tried == 1
+          and "outbox head skipped after 5 attempts" in selftest_log
+          and "poison wake worker-poison" in selftest_log
+          and pw.announced.get("worker-good") == 222
+          and "worker-poison" not in pw.announced
+          and not pw.outbox and not pw.inbox_path.exists()
+          and bdst.announced.get("worker-done") == 999 and no_duplicate
+          and reloaded.get("message") == "queued wake worker-queued"
+          and reloaded.get("announced") == [("worker-queued", 555)]
+          and reloaded.get("attempts") == 2 and 5 < remaining <= 10.5
+          and bdst_sent == ["queued wake worker-queued"]
+          and bdst.announced.get("worker-queued") == 555
+          and not bdst.outbox and not bdst.inbox_path.exists(),
+          f"delays={delays} poison={poison_tried} good={good_tried} "
+          f"pw_announced={pw.announced} reloaded={reloaded} remaining={remaining:.2f} "
+          f"bdst_announced={bdst.announced} sent={bdst_sent} no_dup={no_duplicate}")
+    pw.state_path.unlink(missing_ok=True)
+    pw.inbox_path.unlink(missing_ok=True)
+    bdst.state_path.unlink(missing_ok=True)
+    bdst.inbox_path.unlink(missing_ok=True)
+
+    # Legacy markdown inbox (pre-structured format) loads as one entry.
+    lw, _lw_sent = fake_watcher("flegacy", {}, {})
+    lw.inbox_path.write_text("\n---\nlegacy wake worker-legacy\n---\nsecond legacy wake\n")
+    lw._load_outbox()
+    legacy = lw.outbox[0] if lw.outbox else {}
+    check("legacy markdown inbox loads as one entry attempts=0 (whole-content choice)",
+          len(lw.outbox) == 1 and legacy.get("attempts") == 0 and legacy.get("announced") == []
+          and "legacy wake worker-legacy" in legacy.get("message", "")
+          and "second legacy wake" in legacy.get("message", "")
+          and legacy.get("next", 1e18) <= now(),
+          f"legacy={legacy}")
+    lw.inbox_path.unlink(missing_ok=True)
 
     # 21. P0-4: bounded verify + shipped gate against a real temp git repo and a
     #     selftest STATE file (globals rebound, restored in finally), so this
