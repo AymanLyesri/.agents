@@ -2605,10 +2605,15 @@ def cmd_doctor(_args) -> int:
     plugin = Path.home() / ".config/opencode/plugins" / "rtk.ts"
     check(plugin.exists(), f"rtk OpenCode plugin ({plugin})")
     DOCTOR_ROLES = (*ROLES, "angel")
-    missing_rtk = [
-        role for role in DOCTOR_ROLES
-        if "rtk " not in (AGENTS / f"{role}.md").read_text()
-    ]
+    missing_rtk = []
+    for role in DOCTOR_ROLES:
+        try:
+            text = (AGENTS / f"{role}.md").read_text()
+        except OSError as error:
+            check(False, f"{role}.md profile read ({error})")
+            continue
+        if "rtk " not in text:
+            missing_rtk.append(role)
     warn(not missing_rtk, f"role profiles without an rtk rule: {', '.join(missing_rtk) or 'none'}")
 
     models: dict[str, str] = {}
@@ -2637,20 +2642,36 @@ def cmd_doctor(_args) -> int:
             and not any(name in live for name in (record.get("agents") or {}))
         ]
         warn(not lingering, f"live records with no live agent: {', '.join(lingering) or 'none'}")
-    except OrqError as error:
+    except (OrqError, subprocess.SubprocessError) as error:
         check(False, f"registry: {error}")
 
     if pane:
         pid = read_pid(pane)
         dead_line = watcher_dead(pane)
         if dead_line:
-            check(False, dead_line)
+            watcher_ok, watcher_label = False, dead_line
         else:
-            check(bool(pid and pid_alive(pid)), f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart")
+            watcher_ok = bool(pid and pid_alive(pid))
+            watcher_label = f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart"
+        try:
+            caller = caller_role()
+        except (OrqError, subprocess.SubprocessError) as error:
+            warn(False, f"caller role lookup ({error})")
+            caller = None
+        # None/unnamed counts as check-required (detached/angel pane): FAIL
+        # like angel/foreman; a leaf caller only WARNs on a missing watcher.
+        if caller is None or caller in ("angel", "foreman"):
+            check(watcher_ok, watcher_label)
+        else:
+            warn(watcher_ok, watcher_label)
         allow = read_allow(pane)
-        live_panes = {row["pane_id"] for row in agent_rows()}
-        dead = [item for item in allow if item not in live_panes]
-        warn(not dead, f"watch list has {len(dead)} dead pane(s) (harmless, pruned by retire)")
+        try:
+            live_panes = {row["pane_id"] for row in agent_rows()}
+        except (OrqError, subprocess.SubprocessError) as error:
+            warn(False, f"watch list live panes ({error})")
+        else:
+            dead = [item for item in allow if item not in live_panes]
+            warn(not dead, f"watch list has {len(dead)} dead pane(s) (harmless, pruned by retire)")
         try:
             subscribed = any(f"[{pane}] subscribed to" in line for line in LOG.read_text().splitlines()[-200:])
         except OSError:
@@ -3932,6 +3953,67 @@ def selftest() -> int:
     finally:
         globals().update(retire_real)
         shutil.rmtree(retire_tmp, ignore_errors=True)
+
+    # 29. P1-12: doctor role-aware watcher check (leaf WARN / foreman+None
+    #     FAIL on the same missing-pid fixture; fail counts differ by one)
+    #     and per-profile OSError -> FAIL line, doctor completes (stubbed
+    #     caller_role/read_pid/agent_rows/AGENTS, restored in finally).
+    doctor_real = {name: globals()[name] for name in
+                   ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
+                    "pid_alive", "agent_rows", "load_registry", "read_allow", "AGENTS")}
+    dstate2: dict = {}
+
+    def doctor_run_among(role_value):
+        out = io.StringIO()
+        globals()["caller_role"] = lambda: role_value
+        with contextlib.redirect_stdout(out):
+            rc = cmd_doctor(None)
+        text = out.getvalue()
+        match = re.search(r"\n(\d+)/(\d+) ok, (\d+) warning", text)
+        ok_n, total_n = (int(match.group(1)), int(match.group(2))) if match else (-1, -1)
+        return rc, text, total_n - ok_n
+
+    try:
+        globals().update({
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: "",
+            "read_pid": lambda pane: None,
+            "watcher_dead": lambda pane: None,
+            "pid_alive": lambda pid: False,
+            "agent_rows": lambda *a, **k: [],
+            "load_registry": lambda: {},
+            "read_allow": lambda pane: [],
+        })
+        _rc_leaf, leaf_text, leaf_fails = doctor_run_among("worker")
+        _rc_fore, fore_text, fore_fails = doctor_run_among("foreman")
+        _rc_none, none_text, none_fails = doctor_run_among(None)
+        check("doctor role-aware (new): leaf WARN vs foreman FAIL on missing watcher pid; None counts check-required FAIL",
+              "WARN watcher pid for w9:pSelf (none)" in leaf_text
+              and "FAIL watcher pid for w9:pSelf (none)" in fore_text
+              and "FAIL watcher pid for w9:pSelf (none)" in none_text
+              and fore_fails == leaf_fails + 1 and none_fails == fore_fails,
+              f"leaf_fails={leaf_fails} fore_fails={fore_fails} none_fails={none_fails}")
+        agents_tmp = TMP / "selftest-doctor-agents"
+        shutil.rmtree(agents_tmp, ignore_errors=True)
+        agents_tmp.mkdir(parents=True)
+        for _role in (*ROLES, "angel"):
+            if _role != "worker":
+                (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub-model\n")
+        globals()["AGENTS"] = agents_tmp
+        globals()["caller_role"] = lambda: "foreman"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_doc = cmd_doctor(None)
+        doc_text = out.getvalue()
+        check("doctor profile OSError (new): FAIL line for unreadable profile, no traceback, models check still runs",
+              "FAIL worker.md profile read" in doc_text
+              and "all role models identical" in doc_text
+              and "model scout:" in doc_text
+              and isinstance(rc_doc, int),
+              f"rc={rc_doc}")
+    finally:
+        globals().update(doctor_real)
+        shutil.rmtree(TMP / "selftest-doctor-agents", ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
