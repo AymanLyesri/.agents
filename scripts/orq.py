@@ -554,6 +554,11 @@ def cmd_verify(args) -> int:
             stdout, stderr = proc.communicate()
     output = (stdout or "") + (stderr or "")
     OUT.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    ts = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{int(time.time() * 1000) % 1000:03d}"
+    (OUT / f"{args.slug}.verify-{pid}-{ts}.log").write_text(output)
+    # Latest copy under the exact old name: the only exact-name reader is the
+    # selftest gate check, so base name is kept alongside the per-run copy.
     (OUT / f"{args.slug}.verify.log").write_text(output)
     digest = hashlib.sha256(output.encode()).hexdigest()
     exit_code = 124 if timed_out else proc.returncode
@@ -3904,12 +3909,19 @@ def selftest() -> int:
               f"loaded={_acc_loaded!r} reason={_acc_reason!r} missing_reason={_acc_missing_reason!r}")
         set_field("acceptance_cmd", json.dumps("true"))
         verify_now()
+        _suffixed_logs = sorted(OUT.glob("gatefix.verify-*.log"))
+        check("verify log pid+ts suffix copy written",
+              bool(_suffixed_logs) and f"-{os.getpid()}-" in _suffixed_logs[-1].name
+              and (OUT / "gatefix.verify.log").exists(),
+              f"suffixed={[p.name for p in _suffixed_logs]}")
     finally:
         globals()["STATE"] = real_state
         globals()["refuse_leaf"] = real_refuse
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (OUT / "gatefix.verify.log").unlink(missing_ok=True)
+        for _suffixed_log in OUT.glob("gatefix.verify-*.log"):
+            _suffixed_log.unlink(missing_ok=True)
 
     # 21b. P2-6 lock fallback: writer raises; reader (load_registry, no lock)
     #      proceeds. Stub contention: registry.lock as a directory.
