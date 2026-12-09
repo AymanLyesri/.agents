@@ -530,6 +530,22 @@ def agent_rows(ws: str | None = None) -> list[dict]:
     return rows
 
 
+def caller_name() -> str | None:
+    """This pane's full agent name (e.g. `foreman-<slug>`), or None when unnamed.
+
+    New alongside `caller_role()`: the role alone discards the slug, and the
+    spawn ownership gate needs the family the caller belongs to. Same pane
+    lookup idiom as `caller_role()`; None is not refused (see there).
+    """
+    pane = self_pane()
+    if not pane:
+        return None
+    for row in agent_rows():
+        if row.get("pane_id") == pane:
+            return row.get("name") or None
+    return None
+
+
 def caller_role() -> str | None:
     """The role in this pane's agent name, or None when it carries none.
 
@@ -538,14 +554,10 @@ def caller_role() -> str | None:
     a hand-started one may be named anything: None is not refused, because a
     guard that cannot see the caller is not a reason to block it.
     """
-    pane = self_pane()
-    if not pane:
+    name = caller_name()
+    if not name:
         return None
-    for row in agent_rows():
-        if row.get("pane_id") == pane:
-            name = row.get("name") or ""
-            return name.split("-", 1)[0] or None
-    return None
+    return name.split("-", 1)[0] or None
 
 
 def refuse_leaf(action: str) -> None:
@@ -560,6 +572,41 @@ def refuse_leaf(action: str) -> None:
         raise OrqError(
             f"refusing: unknown caller role {caller!r} cannot {action}. "
             f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+
+
+def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug: str) -> None:
+    """Family gate for `cmd_spawn`, pure in its arguments (see selftest matrix).
+
+    None/angel may spawn anything (the orchestrator's pane is unnamed);
+    a foreman may spawn leaves only inside its own family, where family
+    strips a trailing `-N` slice suffix, so `foreman-<slug>` may spawn
+    `worker-<slug>-2` and vice versa. A foreman never spawns a foreman,
+    and a leaf never spawns. Unknown named roles are left to
+    `refuse_leaf`, which `cmd_spawn` runs first.
+    """
+    if not caller_name:
+        return
+    caller = caller_name.split("-", 1)[0]
+    if caller == "angel" or caller not in ("foreman", *LEAF_ROLES):
+        return
+    if caller in LEAF_ROLES:
+        raise OrqError(
+            f"refusing: {caller} is a leaf role and cannot spawn agents. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+    if target_role == "foreman":
+        raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
+    caller_slug = caller_name.split("-", 1)[1] if "-" in caller_name else ""
+
+    def family_of(value: str) -> str:
+        return re.sub(r"-\d+$", "", value)
+
+    if family_of(caller_slug) != family_of(target_slug):
+        raise OrqError(
+            f"refusing: {caller_name} (family {family_of(caller_slug)!r}) cannot spawn "
+            f"{target_role}-{target_slug} (family {family_of(target_slug)!r}); "
+            f"a foreman spawns only its own family"
         )
 
 
@@ -633,6 +680,11 @@ def cmd_spawn(args) -> int:
         print("pane:    herdr pane split --current --direction down --new-tab")
         print(f"agent:   herdr agent start {name} --kind opencode")
         return 0
+
+    # Gate-first: pane + ownership before any session/pane creation; the
+    # dry-run above stays pane-less on purpose.
+    require_pane()
+    check_spawn_ownership(caller_name(), role, slug)
 
     proc = run(
         ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
@@ -3135,6 +3187,88 @@ def selftest() -> int:
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (OUT / "gatefix.verify.log").unlink(missing_ok=True)
+
+    # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
+    #     checks take the caller name as an argument, so no pane lookup is
+    #     involved; the stubbed checks rebind globals and restore them.
+    def spawn_refusal(caller_name_arg, target_role, target_slug):
+        try:
+            check_spawn_ownership(caller_name_arg, target_role, target_slug)
+        except OrqError as error:
+            return str(error)
+        return None
+
+    check("spawn ownership: None and angel may spawn any role/family",
+          spawn_refusal(None, "foreman", "ordofix") is None
+          and spawn_refusal(None, "worker", "otherfam") is None
+          and spawn_refusal("angel", "foreman", "ordofix") is None
+          and spawn_refusal("angel", "worker", "otherfam") is None)
+    check("spawn ownership: foreman same-family allow incl slug-2 slice both ways",
+          spawn_refusal("foreman-ordofix", "worker", "ordofix") is None
+          and spawn_refusal("foreman-ordofix", "worker", "ordofix-2") is None
+          and spawn_refusal("foreman-ordofix-2", "scout", "ordofix") is None
+          and spawn_refusal("foreman-ordofix-2", "reviewer", "ordofix-2") is None)
+    check("spawn ownership: foreman cross-family refused",
+          spawn_refusal("foreman-ordofix", "worker", "otherfam") is not None
+          and spawn_refusal("foreman-ordofix-2", "worker", "otherfam-2") is not None)
+    check("spawn ownership: foreman spawning foreman refused",
+          spawn_refusal("foreman-ordofix", "foreman", "ordofix") is not None)
+    check("spawn ownership: leaf caller refused with refuse_leaf wording",
+          all(spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") is not None
+              and "is a leaf role and cannot spawn agents" in
+              (spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") or "")
+              for leaf in LEAF_ROLES))
+
+    spawn_real_globals = {name: globals()[name] for name in
+                          ("caller_name", "caller_role", "self_pane", "agent_rows",
+                           "run", "herdr_json", "require_pane")}
+    try:
+        globals()["self_pane"] = lambda: "w9:pOwn"
+        globals()["agent_rows"] = lambda *a, **k: [
+            {"pane_id": "w9:pOwn", "name": "foreman-ordofix"},
+            {"pane_id": "w9:pOther", "name": "worker-otherfam"}]
+        check("caller_name returns full foreman-<slug>; caller_role contract unchanged",
+              caller_name() == "foreman-ordofix" and caller_role() == "foreman")
+
+        creates: list = []
+
+        def fake_run(cmd, timeout=60, cwd=None):
+            creates.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"sessionID": "stub"}', stderr="")
+
+        def fake_herdr(*a, **k):
+            creates.append(a)
+            return {"result": {}}
+
+        globals()["caller_name"] = lambda: "foreman-ordofix"
+        globals()["caller_role"] = lambda: "foreman"
+        globals()["agent_rows"] = lambda *a, **k: []
+        globals()["run"] = fake_run
+        globals()["herdr_json"] = fake_herdr
+        globals()["require_pane"] = lambda: "w9:pOwn"
+        refused = None
+        try:
+            cmd_spawn(argparse.Namespace(role="worker", slug="otherfam", dry_run=False, no_scope=None))
+        except OrqError as error:
+            refused = str(error)
+        check("spawn gate-first: cross-family refusal makes zero create calls",
+              refused is not None and creates == [], f"refused={refused!r} creates={creates}")
+
+        require_calls: list = []
+
+        def counting_require_pane():
+            require_calls.append(1)
+            raise OrqError("require_pane called")
+
+        globals()["require_pane"] = counting_require_pane
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None))
+        check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
+              rc == 0 and require_calls == [] and "session:" in out.getvalue(),
+              f"rc={rc} require_calls={len(require_calls)}")
+    finally:
+        globals().update(spawn_real_globals)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
