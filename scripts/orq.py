@@ -1198,6 +1198,7 @@ def cmd_prune(args) -> int:
     retire_plan: list[str] = []
     orphan_sessions: list[dict] = []
     for slug, rows_ in (orphans.items() if args.close_orphans else []):
+        closed_any = False
         for row in rows_:
             if row["pane_id"] == self_pane():
                 continue
@@ -1214,10 +1215,12 @@ def cmd_prune(args) -> int:
                 continue
             if run(["herdr", "pane", "close", row["pane_id"]], timeout=30).returncode == 0:
                 closed += 1
+                closed_any = True
                 sid = (row.get("agent_session") or {}).get("value")
                 if sid:
                     orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
-        retire_plan.append(slug)
+        if closed_any:  # B-4: all skipped/failed rows must not retire the slug
+            retire_plan.append(slug)
     retire_plan.extend(ghosts)
 
     def apply_plan(data):
@@ -3874,6 +3877,43 @@ def selftest() -> int:
               rc_b == 0 and closed_panes == ["w9:pC", "w9:pD"]
               and prune_state["delete"] == ["sid-okc"],
               f"closed={closed_panes} deleted={prune_state['delete']}")
+
+        # B-4: retire_plan appended only when >=1 row for the slug closed rc0.
+        # registry_update stub runs real apply_plan on a fake registry, which
+        # is the downstream consumption of retire_plan (cmd_prune apply_plan).
+        _b4_reg_skip = {"flipa": {"stage": "working"}, "flipb": {"stage": "working"}}
+        _b4_calls_skip: list = []
+        prune_setup(
+            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa"),
+             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb")],
+            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa", "working"),
+             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb", "blocked")])
+
+        def _b4_update_skip(mut):
+            _b4_calls_skip.append(mut)
+            return mut(_b4_reg_skip)
+
+        globals()["registry_update"] = _b4_update_skip
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                         idle_hours=2.0, all_workspaces=True))
+        _b4_skip_ok = not _b4_calls_skip and all(
+            rec["stage"] == "working" for rec in _b4_reg_skip.values())
+        _b4_reg = {"failc": {"stage": "working"}, "okc": {"stage": "working"}}
+        prune_setup(
+            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
+             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
+             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            close_rc={"w9:pC": 1, "w9:pD": 0})
+        globals()["registry_update"] = lambda mut: mut(_b4_reg)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                         idle_hours=2.0, all_workspaces=True))
+        check("prune retire_plan gated (B-4): all-skipped no append; failed no append; one rc0 appends",
+              _b4_skip_ok and _b4_reg["okc"]["stage"] == "retired"
+              and _b4_reg["failc"]["stage"] == "working",
+              f"skip_ok={_b4_skip_ok} calls_skip={len(_b4_calls_skip)} reg={_b4_reg}")
 
         prune_setup([prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
                      prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta")], [], ws_value="ws-a")
