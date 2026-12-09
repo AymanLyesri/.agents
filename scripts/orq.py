@@ -2693,6 +2693,12 @@ def cmd_watch(args) -> int:
         if not pid or not pid_alive(pid):
             print(f"no watcher for {pane}")
             return 1
+        if not _pid_is_our_watcher(pid, pane):
+            # Recycled/foreign pid (or unreadable /proc): never signal it;
+            # unlink the stale pid file (B-7, mirroring _restart_watcher).
+            pid_file(pane).unlink(missing_ok=True)
+            print(f"watcher pid {pid} for {pane} is not our watcher (stale pid file); cleared without signalling")
+            return 0
         os.kill(pid, signal.SIGTERM)
         for _ in range(20):
             if not pid_alive(pid):
@@ -4669,6 +4675,59 @@ def selftest() -> int:
         os.kill = restart_real_kill
         time.sleep = restart_real_sleep
         restart_pid_path.unlink(missing_ok=True)
+
+    # 31b. B-7 identity: watch --stop, via fake pid_alive/kill seams plus an
+    # injected _pid_is_our_watcher stub (mirroring B-5 above; no real /proc
+    # read, no real watcher signalled) on the real pid file under the drill
+    # TMP: foreign pid -> no signal, stale pid file unlinked; verified
+    # watcher -> existing SIGTERM stop signalling, pid file unlinked.
+    stop_real = {name: globals()[name] for name in
+                 ("refuse_leaf", "read_pid", "pid_alive", "_pid_is_our_watcher")}
+    stop_real_kill = os.kill
+    stop_real_sleep = time.sleep
+    stop_pane = "w9:pStop"
+    stop_pid_path = pid_file(stop_pane)
+    stop_pid = 424243
+
+    def run_stop(mode):
+        sstate = {"alive": True, "signals": []}
+
+        def fake_kill(pid, sig):
+            sstate["signals"].append(sig)
+            if sig == signal.SIGTERM:
+                sstate["alive"] = False
+
+        globals().update({
+            "refuse_leaf": lambda *_a, **_k: None,
+            "read_pid": lambda pane: stop_pid,
+            "pid_alive": lambda pid: sstate["alive"],
+            "_pid_is_our_watcher": lambda pid, pane: mode != "foreign",
+        })
+        os.kill = fake_kill
+        time.sleep = lambda *_a, **_k: None
+        stop_pid_path.parent.mkdir(parents=True, exist_ok=True)
+        stop_pid_path.write_text(str(stop_pid))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cmd_watch(argparse.Namespace(
+                selftest=False, stop=True, restart=False, pane=stop_pane))
+        return rc, out.getvalue(), sstate, stop_pid_path.exists()
+
+    try:
+        rc_f, out_f, st_f, exists_f = run_stop("foreign")
+        rc_v, out_v, st_v, exists_v = run_stop("verified")
+        check("watch --stop identity: foreign pid not signalled, verified watcher signalled",
+              rc_f == 0 and st_f["signals"] == [] and not exists_f
+              and "not our watcher" in out_f
+              and rc_v == 0 and st_v["signals"] == [signal.SIGTERM]
+              and not exists_v and f"stopped watcher {stop_pid}" in out_v,
+              f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} out={out_f.strip()!r}; "
+              f"verified rc={rc_v} sig={st_v['signals']} exists={exists_v} out={out_v.strip()!r}")
+    finally:
+        globals().update(stop_real)
+        os.kill = stop_real_kill
+        time.sleep = stop_real_sleep
+        stop_pid_path.unlink(missing_ok=True)
 
     # 32. P1-GONE: exactly one GONE wake (status gone, via enqueue/flush/
     # meter) when a pane drops out after ABSENT_TICKS retention; the
