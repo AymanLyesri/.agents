@@ -383,7 +383,10 @@ Same job class: planner ~8x apart (403,856 vs 49,372), reviewer ~1.7x apart (281
 4. **Do not spend a role on a decision you can defend.** One defensible answer,
    three lines of config, or a confirmation of five greps is a brief, not a
    plan; a one-class diff is a worker pass, not a review. Reserve the expensive
-   models for open design and behaviour-changing review.
+   models for open design and behaviour-changing review. There is no
+   one-class exemption when a substantive trigger fires (changes behavior on
+   a live path, touches auth/payments/data, adds a dependency, or needs a
+   design decision).
 
 Shell output is the other half of the bill. `rtk` filters the noisy commands
 before the model reads them: measured here `rtk grep` 3.8 KB -> 1.1 KB, `rtk log`
@@ -397,10 +400,6 @@ A file that will be edited is read with the `read` tool and a range, never
 compressed. Agent definitions are read when a
 session starts: a long-lived service keeps the old ones until restart or
 `/reload`.
-
-Tier the model per role file (`model:`), not per task: if a family only ever
-needs review of mechanical diffs, that family's reviewer can run cheaper than the
-one judging a data path.
 
 One program does the mechanical work: `orq` (`scripts/orq.py`, Python 3 stdlib,
 symlinked into `~/.local/bin`). It exists for conditions a command can see, never
@@ -629,9 +628,10 @@ turn; "settles" means his watcher told him, or the user asked — never a timer.
 
 `scout-<slug>` is the cheap read-only role: it answers one factual question in a
 fixed shape (answer, `path:line` facts with verbatim quotes, the commands that
-exist, and the unknowns it could not settle). It runs on a fast model and costs
-a fraction of a planner turn, so use it whenever a brief needs a dossier you do
-not already hold:
+exist, and the unknowns it could not settle). It runs on the same pin as
+every role (`opencode/muse-ember-1.1-free`), with no `thinking:max`; it is
+cheaper only via a narrow brief, not a cheaper model, so use it whenever a
+brief needs a dossier you do not already hold:
 
 ```bash
 orq brief scout 3dchart <<'EOF'
@@ -742,10 +742,16 @@ Role profiles are the single source of truth in this repo:
 
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
-a family *works on*. Any number of families share the same three profiles.
-All roles pin `opencode/muse-ember-1.1-free`; planner and reviewer deny
-edits; the reviewer is effectively read-only. `worker` executes; `angel` carries the orchestrator's
-soul and role.
+a family *works on*. Any number of families share the same six profiles.
+All six pin `opencode/muse-ember-1.1-free`; only planner and reviewer set
+`thinking:max` (`agents/planner.md:5`, `agents/reviewer.md:5`). Four deny
+edits — foreman (`agents/foreman.md:6-8`), planner (`agents/planner.md:7-9`),
+reviewer (`agents/reviewer.md:7-9`) and scout (`agents/scout.md:6-8`) —
+and the reviewer is effectively read-only among them; `worker` executes and
+`angel` carries the orchestrator's soul and role. That edit-deny is
+tool-only and shell-bypassable: no profile denies shell writes
+(`rm`/`mv`/`sed -i`/`tee`/`>`), so read-only holds by instruction, not
+enforcement.
 
 ```bash
 ln -sfn <repo>/agents/*.md ~/.config/opencode/agents/
