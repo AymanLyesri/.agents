@@ -338,12 +338,53 @@ def cmd_registry_get(args) -> int:
     return 0
 
 
+VERIFY_DEFAULT_TIMEOUT_S = 600
+VERIFY_MAX_TIMEOUT_S = 3600
+VERIFY_KILL_GRACE_S = 2  # SIGTERM to the verify process group, then SIGKILL after this grace
+
+
+def _timeout_ok(value) -> bool:
+    return type(value) is int and 1 <= value <= VERIFY_MAX_TIMEOUT_S
+
+
+def _timeout_arg(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"timeout must be an integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {text!r}")
+    if not _timeout_ok(value):
+        raise argparse.ArgumentTypeError(f"timeout must be an integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {text!r}")
+    return value
+
+
+def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
+    """None iff shipped is allowed; cur_head/cur_dirty must be rechecked at gate time."""
+    ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
+    if ver.get("exit") != 0:
+        return f"verify exit={ver.get('exit')!r}"
+    if ver.get("timed_out"):
+        return f"verify timed out after {ver.get('timeout_s')!r}s"
+    cmd = record.get("acceptance_cmd")
+    if not isinstance(cmd, str) or not cmd or ver.get("cmd") != cmd:
+        return "verify cmd missing or != acceptance_cmd; re-run orq verify"
+    if ver.get("dirty") or cur_dirty:
+        return f"dirty tree (verify dirty={ver.get('dirty')!r} now={cur_dirty!r})"
+    if not ver.get("head") or not cur_head or ver.get("head") != cur_head:
+        return f"verify head={ver.get('head')!r} current={cur_head!r}"
+    if "head_pre" in ver and ver.get("head_pre") != ver.get("head"):
+        return f"HEAD moved during verify (head_pre={ver.get('head_pre')!r} head={ver.get('head')!r})"
+    return None
+
+
 def cmd_registry_set(args) -> int:
     refuse_leaf("set a registry field")
     try:
         value = json.loads(args.value)
     except json.JSONDecodeError as error:
         raise OrqError(f"invalid JSON value: {error}") from error
+    if args.key == "acceptance_timeout" and not _timeout_ok(value):
+        raise OrqError(
+            f"refusing: acceptance_timeout must be a JSON integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {value!r}")
     force = getattr(args, "force", False)
 
     def mutate(data):
@@ -352,15 +393,18 @@ def cmd_registry_set(args) -> int:
         record = data[args.slug]
         if not isinstance(record, dict):
             raise OrqError(f"registry record is not an object: {args.slug}")
-        if args.key == "stage" and value == "shipped" and not force:
+        # Transition only: a record already shipped is never re-gated.
+        if args.key == "stage" and value == "shipped" and not force and record.get("stage") != "shipped":
+            # Gate-time recheck under the registry flock; never trust stored pre-run
+            # dirty/head alone. The flock does not lock the worktree, so a TOCTOU
+            # window to the save remains (noted, not eliminated).
             cur = git_head(record.get("worktree"))
-            ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
-            ok = ver.get("exit") == 0 and bool(ver.get("head")) and bool(cur) and ver.get("head") == cur
-            if not ok:
+            dirty_now = git_dirty(record.get("worktree"))
+            reason = _shipped_refusal(record, cur, dirty_now)
+            if reason:
                 raise OrqError(
                     f"refusing: {args.slug} stage shipped requires a passing verify at current HEAD "
-                    f"(verify exit={ver.get('exit')!r} head={ver.get('head')!r} current={cur!r}); "
-                    f"run orq verify {args.slug} or pass --force"
+                    f"({reason}); run orq verify {args.slug} or pass --force"
                 )
         record[args.key] = value
         if force:
@@ -395,14 +439,48 @@ def cmd_verify(args) -> int:
         raise OrqError(f"refusing: {args.slug} has no worktree in registry; verify needs one")
     if not Path(wt).is_dir():
         raise OrqError(f"refusing: worktree for {args.slug} does not exist: {wt}")
-    head = git_head(wt)
-    dirty = git_dirty(wt)
-    proc = run(["/bin/sh", "-c", cmd], timeout=None, cwd=Path(wt))
-    output = (proc.stdout or "") + (proc.stderr or "")
+    cli_timeout = getattr(args, "timeout", None)
+    if cli_timeout is not None:
+        if not _timeout_ok(cli_timeout):
+            raise OrqError(f"refusing: --timeout must be an integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {cli_timeout!r}")
+        timeout_s = cli_timeout
+    elif "acceptance_timeout" in record:
+        if not _timeout_ok(record.get("acceptance_timeout")):
+            raise OrqError(
+                f"refusing: {args.slug} acceptance_timeout must be a JSON integer in "
+                f"1..{VERIFY_MAX_TIMEOUT_S}, got {record.get('acceptance_timeout')!r}")
+        timeout_s = record["acceptance_timeout"]
+    else:
+        timeout_s = VERIFY_DEFAULT_TIMEOUT_S
+    head_pre = git_head(wt)
+    dirty_pre = git_dirty(wt)
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", cmd], cwd=Path(wt),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=VERIFY_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            stdout, stderr = proc.communicate()
+    output = (stdout or "") + (stderr or "")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.slug}.verify.log").write_text(output)
     digest = hashlib.sha256(output.encode()).hexdigest()
-    exit_code = proc.returncode
+    exit_code = 124 if timed_out else proc.returncode
+    head = git_head(wt)
+    dirty = dirty_pre or git_dirty(wt)
 
     def mutate(data):
         if args.slug not in data:
@@ -411,7 +489,10 @@ def cmd_verify(args) -> int:
             "cmd": cmd,
             "exit": exit_code,
             "head": head,
+            "head_pre": head_pre,
             "dirty": dirty,
+            "timed_out": timed_out,
+            "timeout_s": timeout_s,
             "sha256": digest,
             "ts": iso(),
         }
@@ -2929,6 +3010,132 @@ def selftest() -> int:
           f"announced={vw.announced} sent={len(v1_sent)}")
     vw.state_path.unlink(missing_ok=True)
 
+    # 21. P0-4: bounded verify + shipped gate against a real temp git repo and a
+    #     selftest STATE file (globals rebound, restored in finally), so this
+    #     never touches the live registry even without ORQ_TMP.
+    gate_repo = TMP / "selftest-gate-repo"
+    gate_state = TMP / "tasks.selftest-gate.json"
+    real_state = globals()["STATE"]
+    real_refuse = globals()["refuse_leaf"]
+    try:
+        globals()["STATE"] = gate_state
+        globals()["refuse_leaf"] = lambda *_a, **_k: None
+        gate_state.unlink(missing_ok=True)
+        shutil.rmtree(gate_repo, ignore_errors=True)
+        gate_repo.mkdir(parents=True)
+        for _args in (["init", "-q"], ["config", "user.email", "selftest@example.invalid"],
+                      ["config", "user.name", "selftest"]):
+            run(["git", "-C", str(gate_repo), *_args], timeout=30)
+        (gate_repo / "f.txt").write_text("x\n")
+        run(["git", "-C", str(gate_repo), "add", "f.txt"], timeout=30)
+        run(["git", "-C", str(gate_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], timeout=30)
+        gate_head = git_head(gate_repo)
+        assert gate_head
+        save_registry({"gatefix": {"task": "gate selftest", "stage": "working", "worktree": str(gate_repo),
+                                   "acceptance_cmd": "echo partial-out; sleep 30", "verify": {}}})
+
+        def set_field(key, raw):
+            cmd_registry_set(argparse.Namespace(slug="gatefix", key=key, value=raw, force=False))
+
+        def try_shipped():
+            try:
+                set_field("stage", '"shipped"')
+                return None
+            except OrqError as error:
+                return str(error)
+
+        def verify_now(timeout=5):
+            return cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout))
+
+        def vrec():
+            return load_registry()["gatefix"]["verify"]
+
+        def edit_verify(**updates):
+            def mut(data):
+                data["gatefix"]["verify"].update(updates)
+                data["gatefix"]["stage"] = "working"
+            registry_update(mut)
+
+        _t0 = time.monotonic()
+        rc = verify_now(timeout=1)
+        elapsed = time.monotonic() - _t0
+        vlog = (OUT / "gatefix.verify.log").read_text() if (OUT / "gatefix.verify.log").exists() else ""
+        check("verify --timeout 1 on sleep kills group, exit 124, partial output, shipped refused",
+              rc == 124 and elapsed <= 10 and vrec().get("timed_out") is True and vrec().get("timeout_s") == 1
+              and vrec().get("exit") == 124 and "partial-out" in vlog and try_shipped() is not None,
+              f"rc={rc} elapsed={elapsed:.1f} verify={vrec()}")
+        set_field("acceptance_cmd", json.dumps("true"))
+        rc = verify_now()
+        check("verify true records head_pre==head==HEAD, not timed_out, clean",
+              rc == 0 and vrec()["head_pre"] == gate_head and vrec()["head"] == gate_head
+              and vrec()["timed_out"] is False and vrec()["dirty"] is False, f"verify={vrec()}")
+        check("shipped allowed clean+same HEAD+cmd match",
+              try_shipped() is None and load_registry()["gatefix"]["stage"] == "shipped")
+        set_field("stage", '"working"')
+        (gate_repo / "dirty.txt").write_text("d\n")
+        rc = verify_now()
+        check("verify on dirty tree records dirty and shipped refused",
+              rc == 0 and vrec()["dirty"] is True and try_shipped() is not None, f"verify={vrec()}")
+        (gate_repo / "dirty.txt").unlink()
+        rc = verify_now()
+        (gate_repo / "dirty.txt").write_text("d\n")  # dirtied after verify, same HEAD
+        check("shipped refused when tree dirtied after verify (gate-time recheck)",
+              vrec()["dirty"] is False and try_shipped() is not None, f"verify={vrec()}")
+        (gate_repo / "dirty.txt").unlink()
+        set_field("acceptance_cmd", json.dumps("false"))
+        check("shipped refused on acceptance_cmd mismatch after verify", try_shipped() is not None)
+        set_field("acceptance_cmd", json.dumps("true"))
+
+        def drop_legacy(data):
+            v = data["gatefix"]["verify"]
+            for _k in ("cmd", "head_pre", "timed_out", "timeout_s"):
+                v.pop(_k, None)
+            data["gatefix"]["stage"] = "working"
+        registry_update(drop_legacy)
+        legacy_reason = try_shipped()
+        check("shipped refused for legacy verify with no cmd (re-run message)",
+              legacy_reason is not None and "re-run" in legacy_reason, legacy_reason or "")
+        verify_now()
+        edit_verify(head_pre="0" * 40)
+        check("shipped refused when head_pre != head", try_shipped() is not None)
+        edit_verify(head_pre=gate_head, head="0" * 40)
+        check("shipped refused when verify head != current HEAD", try_shipped() is not None)
+        verify_now()
+        edit_verify(timed_out=True, timeout_s=1)
+        check("shipped refused when verify timed_out", try_shipped() is not None)
+        verify_now()
+
+        def set_timeout(raw):
+            try:
+                set_field("acceptance_timeout", raw)
+                return None
+            except OrqError as error:
+                return str(error)
+        check("registry set rejects non-int/out-of-range acceptance_timeout",
+              all(set_timeout(raw) is not None for raw in ('"600"', "3601", "0", "true", "2.5")))
+        check("registry set accepts acceptance_timeout int in range",
+              set_timeout("600") is None and load_registry()["gatefix"]["acceptance_timeout"] == 600)
+        rc = verify_now(timeout=None)
+        check("verify uses record acceptance_timeout when no CLI --timeout",
+              rc == 0 and vrec()["timeout_s"] == 600, f"verify={vrec()}")
+        code = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                main(["verify", "gatefix", "--timeout", "3601"])
+            except SystemExit as error:
+                code = error.code
+        check("verify --timeout invalid exits 2 via argparse (not OrqError 1)", code == 2, f"code={code}")
+        check("shipped allowed for already-shipped transition test", try_shipped() is None)
+        (gate_repo / "dirty.txt").write_text("d\n")
+        check("already-shipped record is not re-gated", try_shipped() is None)
+        (gate_repo / "dirty.txt").unlink(missing_ok=True)
+    finally:
+        globals()["STATE"] = real_state
+        globals()["refuse_leaf"] = real_refuse
+        gate_state.unlink(missing_ok=True)
+        shutil.rmtree(gate_repo, ignore_errors=True)
+        (OUT / "gatefix.verify.log").unlink(missing_ok=True)
+
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
 
@@ -3020,6 +3227,8 @@ def main(argv: list[str] | None = None) -> int:
 
     verify = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
     verify.add_argument("slug")
+    verify.add_argument("--timeout", type=_timeout_arg, default=None, metavar="SECONDS",
+                        help=f"bound the run in seconds (record acceptance_timeout or 600, max {VERIFY_MAX_TIMEOUT_S})")
     verify.set_defaults(func=cmd_verify)
 
     args = parser.parse_args(argv)
