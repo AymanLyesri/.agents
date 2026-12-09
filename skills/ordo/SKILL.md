@@ -359,12 +359,13 @@ Inside a foreman's task, all three can be needed: his planner decides, his
 worker builds, his reviewer checks. That is the normal path for substantial
 work, not the exception.
 
-**Substantive vs trivial.** A task is substantive, even when the diff looks
-small, if it changes behavior on a live path, touches auth/payments/data, adds a
-dependency, or needs a design decision. "It is one small vertical slice" is a
-classification, not a reason to keep it inline. Trivial is only a one-line
-lookup, a status check, or a one-line edit with none of those triggers; every
-other direct Angel handling is only under Exceptions.
+**Complicated vs trivial.** Complicated (substantive) means a substantive
+trigger fires: it changes behavior on a live path, touches auth/payments/data,
+adds a dependency, or needs a design decision — even when the diff looks small.
+"It is one small vertical slice" is a classification, not a reason to keep it
+inline. Trivial is only a one-line lookup, a status check, or a one-line edit
+with none of those triggers; every other direct Angel handling is only under
+Exceptions.
 
 The `orq` commands are authoritative for mechanics. This skill is the policy.
 
@@ -400,10 +401,8 @@ Same job class: planner ~8x apart (403,856 vs 49,372), reviewer ~1.7x apart (281
 4. **Do not spend a role on a decision you can defend.** One defensible answer,
    three lines of config, or a confirmation of five greps is a brief, not a
    plan; a one-class diff is a worker pass, not a review. Reserve the expensive
-   models for open design and behaviour-changing review. There is no
-   one-class exemption when a substantive trigger fires (changes behavior on
-   a live path, touches auth/payments/data, adds a dependency, or needs a
-   design decision).
+   models for open design and behaviour-changing review; no one-class exemption
+   when a substantive trigger fires (complicated — defined once under Routing).
 
 Shell output is the other half of the bill. `rtk` filters the noisy commands
 before the model reads them: measured here `rtk grep` 3.8 KB -> 1.1 KB, `rtk log`
@@ -837,7 +836,7 @@ Angel-spawned leaf:
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
 | "The worker said it's done" | Done is an acceptance command output, not a sentence. |
 | "The tests passed in my head" | Run them in the tree that ships. |
-| "Review is overkill here" | Complicated means review. Read the diff yourself too. |
+| "Review is overkill here" | Complicated (defined once under Routing) means review. Read the diff yourself too. |
 | "I'll answer the blocked prompt for them" | A blocked agent is a user decision. Inspect and ask. |
 | "I can save a hop by merging myself" | The parent lands, but only after evidence. |
 | "Let me just check if it's done yet" | That is a wait loop. End the turn; read on the next one. |
