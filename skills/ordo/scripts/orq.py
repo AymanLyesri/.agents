@@ -219,8 +219,20 @@ def read_pid(pane: str) -> int | None:
         return None
 
 
+def _pid_is_our_watcher(pid: int, pane: str) -> bool:
+    """True only if /proc/<pid>/cmdline shows a watch invocation for pane.
+    Unreadable /proc (dead, permission) is treated as not-ours: B-5."""
+    try:
+        parts = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    argv = [part.decode(errors="replace") for part in parts if part]
+    return "watch" in argv and pane in argv
+
+
 def watcher_dead(pane: str) -> str | None:
-    # shortcut: pid-reuse accepted (a recycled pid reads as alive); P2-6 adds the /proc cmdline check.
+    # shortcut: display-only pid-alive check (a recycled pid reads as alive
+    # here); the signalling paths verify _pid_is_our_watcher before acting.
     pid = read_pid(pane)
     if pid and pid_alive(pid):
         return None
@@ -627,7 +639,7 @@ def ensure_watcher(pane: str) -> str:
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pid = read_pid(pane)
-        if pid and pid_alive(pid):
+        if pid and pid_alive(pid) and _pid_is_our_watcher(pid, pane):
             return f"watcher running (pid {pid})"
         with watcher_log_file(pane).open("a") as log_handle:
             dead_file(pane).unlink(missing_ok=True)
@@ -2654,6 +2666,11 @@ def _restart_watcher(pane: str) -> bool:
     early-return is the backstop, but do not rely on asking it)."""
     pid = read_pid(pane)
     if pid and pid_alive(pid):
+        if not _pid_is_our_watcher(pid, pane):
+            # Recycled/foreign pid (or unreadable /proc): never signal it;
+            # unlink the stale pid file and let the caller start fresh.
+            pid_file(pane).unlink(missing_ok=True)
+            return True
         os.kill(pid, signal.SIGTERM)
         if not _poll_pid_dead(pid, 100):  # 100 x 0.1s = 10s SIGTERM grace
             os.kill(pid, signal.SIGKILL)
@@ -4553,13 +4570,16 @@ def selftest() -> int:
     bw.state_path.unlink(missing_ok=True)
     bw.meter_path.unlink(missing_ok=True)
 
-    # 31. P1-G: watch --restart death poll, via fake pid_alive/kill/ensure
-    # seams on the real pid file under the drill TMP (no real watcher is
-    # signalled): dies on SIGTERM -> no SIGKILL and unlink; survives
-    # SIGTERM -> exactly one SIGKILL, then death and unlink; never dies ->
-    # no unlink and no second start.
+    # 31. P1-G (+B-5 identity): watch --restart death poll, via fake
+    # pid_alive/kill/ensure seams plus an injected _pid_is_our_watcher stub
+    # (the seam for B-5; no real /proc read, no real watcher signalled) on
+    # the real pid file under the drill TMP: dies on SIGTERM -> no SIGKILL
+    # and unlink; survives SIGTERM -> exactly one SIGKILL, then death and
+    # unlink; never dies -> no unlink and no second start; foreign pid ->
+    # no signal at all, stale pid file unlinked, fresh start ensured.
     restart_real = {name: globals()[name] for name in
-                    ("refuse_leaf", "read_pid", "pid_alive", "ensure_watcher")}
+                    ("refuse_leaf", "read_pid", "pid_alive", "ensure_watcher",
+                     "_pid_is_our_watcher")}
     restart_real_kill = os.kill
     restart_real_sleep = time.sleep
     restart_pane = "w9:pRestart"
@@ -4579,6 +4599,7 @@ def selftest() -> int:
             "refuse_leaf": lambda *_a, **_k: None,
             "read_pid": lambda pane: 424242,
             "pid_alive": lambda pid: rstate["alive"],
+            "_pid_is_our_watcher": lambda pid, pane: mode != "foreign",
             "ensure_watcher": lambda pane: rstate["ensure"].append(pane) or "watcher started (pid 999)",
         })
         os.kill = fake_kill
@@ -4605,6 +4626,14 @@ def selftest() -> int:
               f"dies rc={rc_a} sig={st_a['signals']} exists={exists_a} ensure={st_a['ensure']}; "
               f"survives rc={rc_b} sig={st_b['signals']} exists={exists_b} ensure={st_b['ensure']}; "
               f"never rc={rc_c} sig={st_c['signals']} exists={exists_c} ensure={st_c['ensure']}")
+        rc_f, _out_f, st_f, exists_f = run_restart("foreign")
+        check("restart foreign-pid not signalled (injected pid-identity stub) (B-5)",
+              rc_f == 0 and st_f["signals"] == [] and not exists_f
+              and st_f["ensure"] == [restart_pane],
+              f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} ensure={st_f['ensure']}")
+        check("_pid_is_our_watcher (real /proc): own selftest pid is not a watcher for a fake pane",
+              restart_real["_pid_is_our_watcher"](os.getpid(), restart_pane) is False,
+              "self pid has no watch token for restart_pane")
     finally:
         globals().update(restart_real)
         os.kill = restart_real_kill
