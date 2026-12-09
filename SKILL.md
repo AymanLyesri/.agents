@@ -685,6 +685,11 @@ stale and the child cannot tell. Where a brief disagrees with the artifact, the
 artifact wins and the wrong fact is yours. The dossier requirement applies to
 planner/worker briefs; Angel's brief to a foreman is exempt (his scout gathers).
 
+Refs floor: a brief with zero `path:line` refs and zero quoted spans is
+zero refs/quotes — rescout first. Send a scout to gather the dossier before
+dispatching; do not send the agent to discover the facts itself. The meter
+warns on low refs and never blocks.
+
 If a plan disagrees with the code, correct it and name each correction. If the
 decisions no longer fit one page, split the slice.
 
