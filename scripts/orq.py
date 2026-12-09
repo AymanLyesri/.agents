@@ -1387,11 +1387,11 @@ def cmd_retire(args) -> int:
         closed = run(["herdr", "pane", "close", row["pane_id"]], timeout=30)
         if closed.returncode == 0:
             print(f"closed {row['name']} ({row['pane_id']})")
+            if row["pane_id"] in allow:
+                allow.remove(row["pane_id"])
         else:
             failed.append((row["name"], row["pane_id"], closed.returncode,
                            (closed.stderr or closed.stdout or "").strip()))
-        if row["pane_id"] in allow:
-            allow.remove(row["pane_id"])
     if pane:
         list_file(pane).write_text("".join(f"{item}\n" for item in allow))
     if failed:
@@ -1415,7 +1415,7 @@ def cmd_retire(args) -> int:
             print(f"sessions deleted: {gone} (keep them next time with --keep-sessions)")
 
     def mutate_live(registry):
-        if child:
+        if child or failed:  # B-3: a failed close must not mark the record retired
             return False
         if slug in registry and isinstance(registry[slug], dict):
             registry[slug]["stage"] = "retired"
@@ -4300,6 +4300,22 @@ def selftest() -> int:
               rc_retire2 == 1 and [c[-1] for c in rstate["close"]] == ["w9:pBad", "w9:pOk"]
               and rstate["delete"] == ["sid-ok"],
               f"close={rstate['close']} delete={rstate['delete']}")
+        # B-3: failed pane stays in allow, record not marked retired.
+        _b3_reg = {"ordofix": {"stage": "working"}}
+        globals()["registry_update"] = lambda mutate: mutate(_b3_reg)
+        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+                     close_rc={"w9:pBad": 3}, live={"sid-bad"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_b3 = cmd_retire(retire_args)
+        globals()["registry_update"] = retire_registry
+        _b3_allow = allow_path.read_text().splitlines()
+        check("retire failed-close keeps allow+unretired (stubbed closes) (B-3)",
+              rc_b3 == 1 and "w9:pBad" in _b3_allow and "w9:pOk" not in _b3_allow
+              and _b3_reg["ordofix"]["stage"] == "working"
+              and "failed to close:" in out.getvalue() and "-> retired" not in out.getvalue(),
+              f"rc={rc_b3} allow={_b3_allow} reg={_b3_reg} out={out.getvalue()!r}")
         retire_setup([retire_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
