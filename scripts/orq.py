@@ -362,6 +362,35 @@ VERIFY_MAX_TIMEOUT_S = 3600
 VERIFY_KILL_GRACE_S = 2  # SIGTERM to the verify process group, then SIGKILL after this grace
 
 
+# Heuristic guard, not proof: time/network-shaped commands are never reused.
+REUSE_DENY_RE = re.compile(r"\b(sleep|date|curl|wget|nc|ping|timestamp)\b")
+
+
+def _reuse_refusal(record, wt) -> str | None:
+    """None iff stored verify may be reused; every condition rechecked NOW."""
+    ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
+    if REUSE_DENY_RE.search(record.get("acceptance_cmd") or ""):
+        return "time/network-shaped acceptance_cmd (heuristic denylist)"
+    if ver.get("exit") != 0:
+        return f"verify exit={ver.get('exit')!r}"
+    if "timed_out" not in ver:
+        return "verify timed_out missing"
+    if ver.get("timed_out"):
+        return "verify timed_out"
+    if ver.get("cmd") != record.get("acceptance_cmd"):
+        return "verify cmd != acceptance_cmd"
+    if "head_pre" not in ver or ver.get("head_pre") != ver.get("head"):
+        return "verify head_pre missing or != head"
+    if not ver.get("head"):
+        return "verify head missing"
+    if git_dirty(wt):
+        return "tree dirty now"
+    cur_head = git_head(wt)
+    if cur_head != ver.get("head"):
+        return f"HEAD moved now (current={cur_head!r} verify={ver.get('head')!r})"
+    return None
+
+
 def _timeout_ok(value) -> bool:
     return type(value) is int and 1 <= value <= VERIFY_MAX_TIMEOUT_S
 
@@ -462,6 +491,12 @@ def cmd_verify(args) -> int:
         raise OrqError(f"refusing: {args.slug} has no worktree in registry; verify needs one")
     if not Path(wt).is_dir():
         raise OrqError(f"refusing: worktree for {args.slug} does not exist: {wt}")
+    if getattr(args, "reuse", False):
+        reason = _reuse_refusal(record, wt)
+        if reason is None:
+            print(f"verify {args.slug}: reuse (stored verify rechecked clean at current HEAD now; not re-run)")
+            return 0
+        print(f"verify {args.slug}: reuse refused: {reason}; running")
     cli_timeout = getattr(args, "timeout", None)
     if cli_timeout is not None:
         if not _timeout_ok(cli_timeout):
@@ -3739,6 +3774,55 @@ def selftest() -> int:
         (gate_repo / "dirty.txt").write_text("d\n")
         check("already-shipped record is not re-gated", try_shipped() is None)
         (gate_repo / "dirty.txt").unlink(missing_ok=True)
+
+        # P2-5: --reuse. Marker lives OUTSIDE gate_repo so appends do not dirty it.
+        reuse_marker = TMP / "selftest-reuse-marker.txt"
+        reuse_marker.unlink(missing_ok=True)
+        set_field("stage", '"working"')
+        set_field("acceptance_cmd", json.dumps(f"echo run >> {reuse_marker}"))
+
+        def marker_lines():
+            return len(reuse_marker.read_text().splitlines()) if reuse_marker.exists() else 0
+
+        def reuse_now(timeout=5, capture=False):
+            if capture:
+                _buf = io.StringIO()
+                with contextlib.redirect_stdout(_buf):
+                    _rc = cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout, reuse=True))
+                return _rc, _buf.getvalue()
+            return cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout, reuse=True)), ""
+
+        _rc_run = verify_now()
+        _n_after_run = marker_lines()
+        _rc_reuse, _out_reuse = reuse_now(capture=True)
+        _n_after_reuse = marker_lines()
+        (gate_repo / "dirty.txt").write_text("d\n")
+        _rc_dirty, _out_dirty = reuse_now(capture=True)
+        _n_after_dirty = marker_lines()
+        (gate_repo / "dirty.txt").unlink()
+        _old_head = vrec().get("head")
+        (gate_repo / "head2.txt").write_text("h2\n")
+        run(["git", "-C", str(gate_repo), "add", "head2.txt"], timeout=30)
+        run(["git", "-C", str(gate_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "head2"], timeout=30)
+        _new_head = git_head(gate_repo)
+        _rc_moved, _out_moved = reuse_now(capture=True)
+        _n_after_moved = marker_lines()
+        _sleep_cmd = f"echo slept >> {reuse_marker}; sleep 30"
+        set_field("acceptance_cmd", json.dumps(_sleep_cmd))
+        edit_verify(cmd=_sleep_cmd, exit=0, timed_out=False, head=_new_head, head_pre=_new_head)
+        _rc_sleep, _out_sleep = reuse_now(timeout=1, capture=True)
+        _n_after_sleep = marker_lines()
+        check("reuse refused on dirty-now/head-moved; allowed only all-conditions-now",
+              _rc_run == 0 and _n_after_run == 1 and _rc_reuse == 0 and _n_after_reuse == 1
+              and "reuse" in _out_reuse
+              and _rc_dirty == 0 and _n_after_dirty == 2 and "reuse refused:" in _out_dirty and "; running" in _out_dirty
+              and _new_head != _old_head and _rc_moved == 0 and _n_after_moved == 3 and "reuse refused:" in _out_moved
+              and _rc_sleep == 124 and _n_after_sleep == 4 and "reuse refused:" in _out_sleep,
+              f"run={_rc_run}/{_n_after_run} reuse={_rc_reuse}/{_n_after_reuse} dirty={_rc_dirty}/{_n_after_dirty} "
+              f"moved={_rc_moved}/{_n_after_moved} sleep={_rc_sleep}/{_n_after_sleep} outs={_out_dirty.strip()!r} {_out_moved.strip()!r} {_out_sleep.strip()!r}")
+        reuse_marker.unlink(missing_ok=True)
+        set_field("acceptance_cmd", json.dumps("true"))
+        verify_now()
     finally:
         globals()["STATE"] = real_state
         globals()["refuse_leaf"] = real_refuse
@@ -4912,6 +4996,8 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("slug")
     verify.add_argument("--timeout", type=_timeout_arg, default=None, metavar="SECONDS",
                         help=f"bound the run in seconds (record acceptance_timeout or 600, max {VERIFY_MAX_TIMEOUT_S})")
+    verify.add_argument("--reuse", action="store_true",
+                        help="reuse stored verify iff rechecked clean at current HEAD now; refused falls through to a run")
     verify.set_defaults(func=cmd_verify)
 
     args = parser.parse_args(argv)
