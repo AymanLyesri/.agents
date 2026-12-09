@@ -68,6 +68,7 @@ COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
 QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
 QUIET_ROUNDS = 4
 MAX_PENDING = 6
+STATE_MAX_AGE_S = 6 * 3600  # policy: v2 persisted keys older than this are ignored on load
 BATCH_CAP = 1800
 TICK = _envnum("ORQ_TICK_S", 10.0)
 # Own-pane absence in a snapshot is not death: snapshots arrive as subsets
@@ -1291,7 +1292,8 @@ class Watcher:
         self.sel = selectors.DefaultSelector()
         self.buf = ""
         self.subscribed: list[str] = []
-        self.pending: dict[str, str] = {}
+        # name -> {name,status,enq_wall,fire_wall,seq}; persisted as a list.
+        self.pending: dict[str, dict] = {}
         # Wakes the pane could not accept (blocked on a question, prompt
         # failed). They keep retrying from here; the inbox file is the durable
         # copy and is reloaded by loop() after a restart.
@@ -1303,6 +1305,10 @@ class Watcher:
         self.absent: dict[str, int] = {}
         self.state_path = state_file(pane)
         self.flush_at: float | None = None
+        # Loaded v2 pending, validated against the first refresh snapshot
+        # before joining self.pending (see _validate_restored_pending).
+        self._restored_pending: list[dict] = []
+        self._restored_flush_wall: float | None = None
         self.stalls: dict[str, list] = {}
         self.family_at_hold: dict[str, dict] = {}
         self.report_at_work: dict[str, int | None] = {}
@@ -1394,6 +1400,7 @@ class Watcher:
             self.absent.pop(pid, None)
         merged.update(present)
         self.panes = merged
+        self._validate_restored_pending()
 
     def _save_state(self) -> None:
         # Persist the baseline so a restart reconciles, not resets. Without
@@ -1402,11 +1409,37 @@ class Watcher:
         # has no working->idle edge left to announce. The persisted status
         # is that edge.
         try:
+            offset = time.time() - now()  # monotonic -> wall, once per save
+            pending_by_name = {entry["name"]: dict(entry) for entry in self._restored_pending
+                               if isinstance(entry, dict) and entry.get("name")}
+            pending_by_name.update(
+                {name: dict(entry) if isinstance(entry, dict) else
+                 {"name": name, "status": entry, "enq_wall": time.time(),
+                  "fire_wall": time.time(), "seq": None}
+                 for name, entry in self.pending.items()})
+            flush_wall = self._restored_flush_wall if self.flush_at is None else self.flush_at + offset
+            stalls = {}
+            for name, timer in self.stalls.items():
+                if not timer or not isinstance(timer[0], (int, float)):
+                    continue
+                wakes = timer[3] if len(timer) > 3 else (timer[1] if len(timer) > 1 else 0)
+                stalls[name] = [timer[0] + offset,
+                                timer[1] if len(timer) > 1 else 0,
+                                timer[2] if len(timer) > 2 else None,
+                                wakes]
             payload = {
+                "v": 2,
+                "saved_wall": time.time(),
                 "panes": {pid: {"name": entry["name"], "status": entry["status"],
                                 "named": entry["named"]}
                           for pid, entry in self.panes.items()},
                 "announced": self.announced,
+                "pending": list(pending_by_name.values()),
+                "flush_wall": flush_wall,
+                "stalls": stalls,
+                "family_at_hold": self.family_at_hold,
+                # mtimes are already wall clock: serialise AS-IS, do not convert.
+                "report_at_work": self.report_at_work,
             }
             tmp = self.state_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload))
@@ -1432,6 +1465,103 @@ class Watcher:
         if isinstance(announced, dict):
             self.announced = {name: int(mtime) for name, mtime in announced.items()
                               if isinstance(mtime, (int, float))}
+        # v2 keys are optional: absent = v1 behaviour (empty).
+        if not any(key in payload for key in
+                   ("pending", "flush_wall", "stalls", "family_at_hold", "report_at_work")):
+            return
+        saved_wall = payload.get("saved_wall")
+        if not isinstance(saved_wall, (int, float)) or time.time() - saved_wall > STATE_MAX_AGE_S:
+            log("state v2 keys ignored (saved_wall older than STATE_MAX_AGE_S)", self.pane)
+            self._restored_pending = []
+            self._restored_flush_wall = None
+            return
+        offset = time.time() - now()  # wall -> monotonic: mono = wall - offset
+        restored: list[dict] = []
+        pending = payload.get("pending")
+        if isinstance(pending, list):
+            for entry in pending:
+                if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) \
+                        or not isinstance(entry.get("status"), str):
+                    continue
+                seq = entry.get("seq")
+                restored.append({
+                    "name": entry["name"],
+                    "status": entry["status"],
+                    "enq_wall": entry.get("enq_wall") if isinstance(entry.get("enq_wall"), (int, float)) else 0.0,
+                    "fire_wall": entry.get("fire_wall") if isinstance(entry.get("fire_wall"), (int, float)) else None,
+                    "seq": seq if isinstance(seq, int) else None,
+                })
+        self._restored_pending = restored
+        flush_wall = payload.get("flush_wall")
+        self._restored_flush_wall = flush_wall if isinstance(flush_wall, (int, float)) else None
+        stalls = payload.get("stalls")
+        if isinstance(stalls, dict):
+            loaded_stalls: dict[str, list] = {}
+            for name, timer in stalls.items():
+                if not isinstance(timer, list) or len(timer) < 1 or not isinstance(timer[0], (int, float)):
+                    continue
+                round_ = timer[1] if len(timer) > 1 and isinstance(timer[1], int) else 0
+                armed = timer[2] if len(timer) > 2 and isinstance(timer[2], int) else None
+                wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else round_
+                loaded_stalls[name] = [timer[0] - offset, round_, armed, wakes]
+            self.stalls = loaded_stalls
+        family = payload.get("family_at_hold")
+        if isinstance(family, dict):
+            self.family_at_hold = {
+                name: {child: seq if isinstance(seq, int) else None
+                       for child, seq in children.items()}
+                for name, children in family.items() if isinstance(children, dict)
+            }
+        report = payload.get("report_at_work")
+        if isinstance(report, dict):
+            # AS-IS wall mtimes: no conversion.
+            self.report_at_work = {name: mtime for name, mtime in report.items()
+                                   if mtime is None or isinstance(mtime, (int, float))}
+
+    def _validate_restored_pending(self) -> None:
+        """First-refresh gate for loaded pending: keep only entries whose child
+        is still settled at the seq stored at enqueue, capped at MAX_PENDING.
+        Runs from _refresh and from reconcile (the selftest stubs refresh)."""
+        if not self._restored_pending:
+            self._restored_flush_wall = None
+            return
+        if self.last_snapshot_count == 0:
+            return  # empty snapshot is a fault, not evidence: defer to the next healthy one
+        entries = sorted(self._restored_pending, key=lambda entry: entry.get("enq_wall") or 0)
+        flush_wall = self._restored_flush_wall
+        self._restored_pending = []
+        self._restored_flush_wall = None
+        # Present in this snapshot only: a retained-absent baseline entry (pid in
+        # self.absent) proves nothing about the child now.
+        by_name = {entry["name"]: entry for pid, entry in self.panes.items()
+                   if pid not in self.absent and entry.get("named") and entry.get("name")}
+        valid: list[dict] = []
+        for entry in entries:
+            name = entry["name"]
+            pane = by_name.get(name)
+            if name in self.pending or pane is None \
+                    or pane.get("status") not in ("idle", "done", "blocked"):
+                continue
+            seq, current = entry.get("seq"), self.read_seq(name)
+            if seq is not None and current is not None and current != seq:
+                continue
+            valid.append(entry)
+        valid = valid[:MAX_PENDING]
+        for entry in valid:
+            self.pending[entry["name"]] = entry
+        if valid:
+            now_wall = time.time()
+            candidates = [entry["fire_wall"] for entry in valid
+                          if isinstance(entry.get("fire_wall"), (int, float))]
+            if isinstance(flush_wall, (int, float)):
+                candidates.append(flush_wall)
+            target_wall = min(candidates) if candidates else now_wall
+            self.flush_at = now() + (target_wall - now_wall)  # past = fire on next timers
+        dropped = len(entries) - len(valid)
+        if dropped:
+            log(f"restored pending: kept {len(valid)}, dropped {dropped} (not settled at seq)",
+                self.pane)
+        self._save_state()
 
     def watched_ids(self) -> list[str]:
         return sorted(pid for pid, entry in self.panes.items() if entry["named"] and pid != self.pane)
@@ -1654,7 +1784,9 @@ class Watcher:
         self.flush_at = None
         if not self.pending:
             return
-        items = [{"name": name, "status": status} for name, status in self.pending.items()]
+        items = [{"name": entry["name"], "status": entry["status"]}
+                 if isinstance(entry, dict) else {"name": name, "status": entry}
+                 for name, entry in self.pending.items()]
         self.pending = {}
         if len(items) == 1:
             message, announced = self.compose_wake(items[0]["name"], items[0]["status"])
@@ -1672,16 +1804,22 @@ class Watcher:
             # inbox copy was never re-sent, and reconciliation stayed silent.
             self.outbox.append({"message": message, "announced": announced,
                                 "next": now() + self.retry_after})
+            self._save_state()  # pending/flush change persists even when delivery failed
             log(f"wake queued for retry ({summary})", self.pane)
 
     def enqueue(self, name: str, status: str) -> None:
-        self.pending[name] = status
+        enq_wall = time.time()
+        entry = {"name": name, "status": status, "enq_wall": enq_wall,
+                 "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name)}
+        self.pending[name] = entry
         if status == "blocked" or not self.others_working() or len(self.pending) > MAX_PENDING:
             self.flush()
             return
         if self.flush_at is None:
             self.flush_at = now() + self.coalesce
             log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
+        entry["fire_wall"] = time.time() + (self.flush_at - now())
+        self._save_state()
 
     def family_record(self, name: str, registry: dict | None = None) -> dict | None:
         """The registry record that owns this agent, most specific name first.
@@ -1780,12 +1918,13 @@ class Watcher:
                 return True
         return False
 
-    def arm_stall(self, name: str, round_: int = 0) -> None:
+    def arm_stall(self, name: str, round_: int = 0, wakes: int = 0) -> None:
         if name in self.stalls:
             return
         armed_at = self.read_seq(name)
         self.snapshot_family(name, name.removeprefix("foreman-"))
-        self.stalls[name] = [now() + self.quiet_ms, round_, armed_at]
+        self.stalls[name] = [now() + self.quiet_ms, round_, armed_at, wakes]
+        self._save_state()
 
     def handle_stall(self, name: str) -> None:
         if name not in self.stalls:
@@ -1793,15 +1932,20 @@ class Watcher:
         if self.retired_family(name):
             self.stalls.pop(name, None)
             self.family_at_hold.pop(name, None)
+            self._save_state()
             log(f"{name}: quiet wake dropped (family retired)", self.pane)
             return
-        _, round_, armed_at = self.stalls.pop(name)
+        timer = self.stalls.pop(name)
+        round_, armed_at = timer[1], timer[2]
+        wakes = timer[3] if len(timer) > 3 else round_
         if self.fresh_report(name):
             self.family_at_hold.pop(name, None)
+            self._save_state()
             return
         entry = next((item for item in self.panes.values() if item["name"] == name), None)
         if not entry or entry["status"] not in ("idle", "done"):
             self.family_at_hold.pop(name, None)
+            self._save_state()
             return
         slug = name.removeprefix("foreman-")
         waiting = self.family_working(slug)
@@ -1811,7 +1955,7 @@ class Watcher:
             why = "a child is working" if waiting else ("a child is active" if child_moved else "he is active")
             log(f"{name}: quiet but {why} - re-arming", self.pane)
             self.family_at_hold.pop(name, None)
-            self.arm_stall(name, round_ + 1)
+            self.arm_stall(name, round_ + 1, wakes + 1)
             return
         minutes = max(1, round(self.quiet_ms / 60))
         status = f"quiet {minutes}m: no report, nothing working, no activity"
@@ -1838,6 +1982,7 @@ class Watcher:
         if self.retired_family(name):
             self.pending.pop(name, None)
             self.clear_stall(name)
+            self._save_state()
             log(f"{name}: {status} (family retired, not delivered)", self.pane)
             return
 
@@ -1851,6 +1996,7 @@ class Watcher:
                 log(f"{name}: working again, dropped from the batch", self.pane)
             if not self.pending:
                 self.flush_at = None
+            self._save_state()
             return
 
         speak = self.should_speak(previous, status, name)
@@ -1909,6 +2055,7 @@ class Watcher:
             self.panes = kept
             log(f"empty snapshot - keeping {len(kept)} known pane(s)", self.pane)
             return
+        self._validate_restored_pending()
         for pid, entry in self.panes.items():
             previous = before.get(pid)
             current = entry["status"]
@@ -2074,12 +2221,14 @@ class Watcher:
                 self.fails += 1
                 log(f"watcher loop failed ({self.fails}/5):\n{traceback.format_exc()}", self.pane)
                 if self.fails >= 5:
+                    self._save_state()
                     self._write_dead(error)
                     self.close_socket()
                     return 3
                 self._sleep(min(2 ** self.fails, 30))
             else:
                 self.fails = 0
+        self._save_state()  # loop-exit after _stop: pending/stalls/flush survive restart
         self.close_socket()
         log("watcher stop", self.pane)
         return 0
@@ -2501,7 +2650,8 @@ def selftest() -> int:
         return subprocess.CompletedProcess(args=["herdr"], returncode=1, stdout="", stderr="agent_blocked")
 
     globals()["run"] = broken_run
-    watcher.pending = {"worker-a": "done"}
+    watcher.pending = {"worker-a": {"name": "worker-a", "status": "done",
+                                     "enq_wall": time.time(), "fire_wall": time.time(), "seq": None}}
     watcher.flush()
     globals()["run"] = real_run
     kept = watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
@@ -2636,6 +2786,148 @@ def selftest() -> int:
           dead_line)
     dead_file(loopy.pane).unlink(missing_ok=True)
     loopy.state_path.unlink(missing_ok=True)
+
+    # 20. P0-3b: pending/stalls/flush persist as state v2 (wall clock) and a
+    # restarted watcher fires restored pending exactly once, only if the child
+    # is still settled at the seq stored at enqueue.
+    def fake_watcher(label: str, seq_map: dict, snap_panes: dict, fresh: bool = True):
+        w = Watcher(pane, "", allow=[])
+        w.state_path = TMP / f"herdr-watch-state.selftest-{label}.json"
+        if fresh:
+            w.state_path.unlink(missing_ok=True)
+        w.inbox_path = TMP / f"wake-inbox.selftest-{label}.md"
+        w.inbox_path.unlink(missing_ok=True)
+        w.coalesce = 0.3
+        box: list[str] = []
+        w.deliver = lambda message: box.append(message)
+        w.read_seq = lambda name: seq_map.get(name)
+
+        def snap() -> None:
+            w.panes = {pid: dict(entry) for pid, entry in snap_panes.items()}
+
+        w.refresh = snap
+        return w, box
+
+    rt_panes = {"w9:pA": {"name": "worker-rt", "status": "idle", "named": True},
+                "w9:pB": {"name": "worker-busy2", "status": "working", "named": True}}
+    rt_seqs = {"worker-rt": 11, "worker-busy2": 5, "foreman-rt": 7}
+    src, _src_sent = fake_watcher("v2rt", rt_seqs, rt_panes)
+    src.panes = {pid: dict(entry) for pid, entry in rt_panes.items()}
+    src.quiet_ms = 600.0
+    src.live_family = lambda slug: [{"name": "worker-rt", "status": "idle"}]
+    src.enqueue("worker-rt", "idle")  # buffered behind the working sibling
+    src.arm_stall("foreman-rt", round_=1, wakes=1)
+    src.report_at_work["worker-rt"] = 123456789
+    src._save_state()
+    payload = json.loads(src.state_path.read_text())
+    rt_entry = payload["pending"][0] if payload.get("pending") else {}
+    rt_stall = payload.get("stalls", {}).get("foreman-rt", [])
+    check("v2 round-trip (semantic): pending/flush_wall/stalls/family_at_hold/report_at_work",
+          payload.get("v") == 2 and isinstance(payload.get("saved_wall"), (int, float))
+          and rt_entry.get("name") == "worker-rt" and rt_entry.get("status") == "idle"
+          and rt_entry.get("seq") == 11
+          and isinstance(rt_entry.get("enq_wall"), (int, float))
+          and isinstance(rt_entry.get("fire_wall"), (int, float))
+          and abs(rt_entry["fire_wall"] - rt_entry["enq_wall"] - 0.3) < 2
+          and isinstance(payload.get("flush_wall"), (int, float))
+          and abs(payload["flush_wall"] - rt_entry["fire_wall"]) < 2
+          and len(rt_stall) == 4 and rt_stall[1] == 1 and rt_stall[2] == 7 and rt_stall[3] == 1
+          and time.time() - 5 < rt_stall[0] < time.time() + 605
+          and payload.get("family_at_hold") == {"foreman-rt": {"worker-rt": 11}}
+          and payload.get("report_at_work", {}).get("worker-rt") == 123456789,
+          f"v={payload.get('v')} pending={payload.get('pending')} stalls={payload.get('stalls')}")
+
+    (OUT / "worker-rt.md").write_text("# worker-rt\n\nrestarted result\n")
+    dst, dst_sent = fake_watcher("v2rt", rt_seqs, rt_panes, fresh=False)
+    dst._load_state()
+    dst.reconcile()
+    time.sleep(0.6)
+    dst.run_timers()
+    dst.run_timers()
+    dst2, dst2_sent = fake_watcher("v2rt", rt_seqs, rt_panes, fresh=False)
+    dst2._load_state()
+    dst2.reconcile()
+    dst2.run_timers()
+    check("restart fires-once: restored pending delivered exactly once, not duplicated",
+          len(dst_sent) == 1 and "worker-rt" in dst_sent[0] and len(dst2_sent) == 0,
+          f"first={len(dst_sent)} second={len(dst2_sent)}")
+    (OUT / "worker-rt.md").unlink(missing_ok=True)
+    src.state_path.unlink(missing_ok=True)
+
+    exp_now = time.time()
+    (OUT / "worker-exp.md").write_text("# worker-exp\n\nexpired result\n")
+    exp_panes = {"w9:pX": {"name": "worker-exp", "status": "idle", "named": True},
+                 "w9:pY": {"name": "worker-busyx", "status": "working", "named": True}}
+    expw, exp_sent = fake_watcher("v2exp", {"worker-exp": 21}, exp_panes)
+    expw.state_path.write_text(json.dumps({
+        "v": 2, "saved_wall": exp_now, "panes": exp_panes, "announced": {},
+        "pending": [{"name": "worker-exp", "status": "idle", "enq_wall": exp_now - 20,
+                     "fire_wall": exp_now - 10, "seq": 21}],
+        "flush_wall": exp_now - 10, "stalls": {}, "family_at_hold": {}, "report_at_work": {}}))
+    expw._load_state()
+    expw.reconcile()
+    expw.run_timers()
+    expw.run_timers()
+    check("expired-once: past fire_wall fires once on first tick",
+          len(exp_sent) == 1 and "worker-exp" in exp_sent[0], f"{len(exp_sent)} prompt(s)")
+    (OUT / "worker-exp.md").unlink(missing_ok=True)
+    expw.state_path.unlink(missing_ok=True)
+
+    drop_now = time.time()
+    drop_live = {"w9:pD1": {"name": "worker-drop", "status": "idle", "named": True},
+                 "w9:pD2": {"name": "worker-wrk", "status": "working", "named": True},
+                 "w9:pD3": {"name": "worker-busy3", "status": "working", "named": True}}
+    drop_base = {pid: dict(entry) for pid, entry in drop_live.items()}
+    drop_base["w9:pD2"]["status"] = "idle"
+    dw, dw_sent = fake_watcher("v2drop", {"worker-drop": 32, "worker-wrk": 41}, drop_live)
+    dw.state_path.write_text(json.dumps({
+        "v": 2, "saved_wall": drop_now, "panes": drop_base, "announced": {},
+        "pending": [{"name": "worker-drop", "status": "idle", "enq_wall": drop_now - 5,
+                     "fire_wall": drop_now - 1, "seq": 31},
+                    {"name": "worker-wrk", "status": "idle", "enq_wall": drop_now - 5,
+                     "fire_wall": drop_now - 1, "seq": 41}],
+        "flush_wall": drop_now - 1, "stalls": {}, "family_at_hold": {}, "report_at_work": {}}))
+    dw._load_state()
+    dw.reconcile()
+    dw.run_timers()
+    check("working-dropped: seq mismatch / no longer settled at first refresh -> no fire",
+          len(dw_sent) == 0 and not dw.pending, f"{len(dw_sent)} prompt(s), pending={list(dw.pending)}")
+    dw.state_path.unlink(missing_ok=True)
+
+    age_now = time.time()
+    age_panes = {"w9:pAge": {"name": "worker-age", "status": "idle", "named": True}}
+    aw, age_sent = fake_watcher("v2aged", {"worker-age": 1}, age_panes)
+    aw.state_path.write_text(json.dumps({
+        "v": 2, "saved_wall": age_now - STATE_MAX_AGE_S - 3600, "panes": age_panes,
+        "announced": {"worker-age": 123},
+        "pending": [{"name": "worker-age", "status": "idle", "enq_wall": age_now - 100,
+                     "fire_wall": age_now - 90, "seq": 1}],
+        "flush_wall": age_now - 90, "stalls": {"foreman-age": [age_now - 90, 2, 9, 2]},
+        "family_at_hold": {"foreman-age": {"worker-age": 1}},
+        "report_at_work": {"worker-age": 999}}))
+    aw._load_state()
+    aw.reconcile()
+    aw.run_timers()
+    check("aged-ignored: v2 keys older than STATE_MAX_AGE_S dropped, v1 panes/announced load",
+          aw.announced == {"worker-age": 123}
+          and any(entry["name"] == "worker-age" for entry in aw.panes.values())
+          and not aw._restored_pending and not aw.pending and not aw.stalls
+          and not aw.family_at_hold and not aw.report_at_work and aw.flush_at is None
+          and len(age_sent) == 0, f"announced={aw.announced} sent={len(age_sent)}")
+    aw.state_path.unlink(missing_ok=True)
+
+    v1_panes = {"w9:pV1": {"name": "worker-v1", "status": "idle", "named": True}}
+    vw, v1_sent = fake_watcher("v1", {}, v1_panes)
+    vw.state_path.write_text(json.dumps({"panes": v1_panes, "announced": {"worker-v1": 456}}))
+    vw._load_state()
+    vw.reconcile()
+    vw.run_timers()
+    check("v1-empty: state without v2 keys loads as today",
+          vw.announced == {"worker-v1": 456}
+          and any(entry["name"] == "worker-v1" for entry in vw.panes.values())
+          and not vw._restored_pending and not vw.pending and not vw.stalls and len(v1_sent) == 0,
+          f"announced={vw.announced} sent={len(v1_sent)}")
+    vw.state_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
