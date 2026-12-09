@@ -91,8 +91,8 @@ thread findable. Update stage/scope/outcome via `orq registry set <slug> <key>
 [key]` is the intake lookup read. Create the record first with
 `orq registry init <slug> --task "<text>"`; `orq spawn foreman <slug>` refuses
 without a `scope` unless `--no-scope "<reason>"` is passed. Set
-`acceptance_cmd` (a runnable top-level JSON string) and `green` (prose,
-top-level) separately. Legacy `scope.acceptance` prose still parses via
+`acceptance_cmd` (a runnable top-level JSON string) separately. Legacy
+`scope.acceptance` prose still parses via
 `orq registry get`, but is never run — `orq verify <slug>` runs
 `acceptance_cmd` in the record worktree and gates `stage: "shipped"`.
 
@@ -104,6 +104,9 @@ successful:
 - `stage` is `planning` / `working` / `review` - the thread is open; continue it.
 - `outcome` is `shipped` - the work landed; the family still holds the design
   context, so reuse it for a follow-up on the same subsystem.
+- `stage` is `retired` - the thread is closed and its panes are gone; do not
+  reuse it as a live thread. Spawn fresh for new work; the record stays
+  readable via `orq registry get`.
 - `outcome` is `abandoned` or the last attempt failed, was reverted, or the plan
   was thrown away - **spawn fresh** under a new attempt slug:
   `foreman-<slug>v<N>`, `planner-<slug>v<N>`, `worker-<slug>v<N>`,
