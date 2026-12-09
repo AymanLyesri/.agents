@@ -2530,6 +2530,31 @@ class Watcher:
         self.stop = True
 
 
+def _poll_pid_dead(pid: int, attempts: int) -> bool:
+    for _ in range(attempts):
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not pid_alive(pid)
+
+
+def _restart_watcher(pane: str) -> bool:
+    """Stop the watcher for pane, unlinking its pid file only once the pid
+    is confirmed dead. SIGTERM gets a 10s grace, then one SIGKILL and a
+    brief re-poll. False means still alive: caller must not unlink and
+    must not start a second watcher (ensure_watcher's pid-alive
+    early-return is the backstop, but do not rely on asking it)."""
+    pid = read_pid(pane)
+    if pid and pid_alive(pid):
+        os.kill(pid, signal.SIGTERM)
+        if not _poll_pid_dead(pid, 100):  # 100 x 0.1s = 10s SIGTERM grace
+            os.kill(pid, signal.SIGKILL)
+            if not _poll_pid_dead(pid, 20):
+                return False
+    pid_file(pane).unlink(missing_ok=True)
+    return True
+
+
 def cmd_watch(args) -> int:
     if args.selftest:
         return selftest()
@@ -2550,15 +2575,11 @@ def cmd_watch(args) -> int:
         return 0
     if args.restart:
         pane = args.pane or require_pane()
-        pid = read_pid(pane)
-        if pid and pid_alive(pid):
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(20):
-                if not pid_alive(pid):
-                    break
-                time.sleep(0.1)
-        pid_file(pane).unlink(missing_ok=True)
-        print(ensure_watcher(pane))
+        if _restart_watcher(pane):
+            print(ensure_watcher(pane))
+        else:
+            print(f"watcher for {pane} still alive after SIGTERM+SIGKILL; "
+                  "pid file kept, not restarted")
         try:
             print("\n".join(LOG.read_text().splitlines()[-4:]))
         except OSError:
@@ -4186,6 +4207,64 @@ def selftest() -> int:
           f"{len(bw_sent)} prompt(s) stalls={list(bw.stalls)}")
     bw.state_path.unlink(missing_ok=True)
     bw.meter_path.unlink(missing_ok=True)
+
+    # 31. P1-G: watch --restart death poll, via fake pid_alive/kill/ensure
+    # seams on the real pid file under the drill TMP (no real watcher is
+    # signalled): dies on SIGTERM -> no SIGKILL and unlink; survives
+    # SIGTERM -> exactly one SIGKILL, then death and unlink; never dies ->
+    # no unlink and no second start.
+    restart_real = {name: globals()[name] for name in
+                    ("refuse_leaf", "read_pid", "pid_alive", "ensure_watcher")}
+    restart_real_kill = os.kill
+    restart_real_sleep = time.sleep
+    restart_pane = "w9:pRestart"
+    restart_pid_path = pid_file(restart_pane)
+
+    def run_restart(mode):
+        rstate = {"alive": True, "signals": [], "ensure": []}
+
+        def fake_kill(pid, sig):
+            rstate["signals"].append(sig)
+            if sig == signal.SIGKILL and mode != "never":
+                rstate["alive"] = False
+            elif sig == signal.SIGTERM and mode == "dies":
+                rstate["alive"] = False
+
+        globals().update({
+            "refuse_leaf": lambda *_a, **_k: None,
+            "read_pid": lambda pane: 424242,
+            "pid_alive": lambda pid: rstate["alive"],
+            "ensure_watcher": lambda pane: rstate["ensure"].append(pane) or "watcher started (pid 999)",
+        })
+        os.kill = fake_kill
+        time.sleep = lambda *_a, **_k: None
+        restart_pid_path.parent.mkdir(parents=True, exist_ok=True)
+        restart_pid_path.write_text("424242")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cmd_watch(argparse.Namespace(
+                selftest=False, stop=False, restart=True, pane=restart_pane))
+        return rc, out.getvalue(), rstate, restart_pid_path.exists()
+
+    try:
+        rc_a, _out_a, st_a, exists_a = run_restart("dies")
+        rc_b, _out_b, st_b, exists_b = run_restart("survives")
+        rc_c, out_c, st_c, exists_c = run_restart("never")
+        check("restart waits death, SIGKILL once, unlink only when dead",
+              rc_a == 0 and st_a["signals"] == [signal.SIGTERM]
+              and not exists_a and st_a["ensure"] == [restart_pane]
+              and rc_b == 0 and st_b["signals"] == [signal.SIGTERM, signal.SIGKILL]
+              and not exists_b and st_b["ensure"] == [restart_pane]
+              and rc_c == 0 and st_c["signals"] == [signal.SIGTERM, signal.SIGKILL]
+              and exists_c and st_c["ensure"] == [] and "still alive" in out_c,
+              f"dies rc={rc_a} sig={st_a['signals']} exists={exists_a} ensure={st_a['ensure']}; "
+              f"survives rc={rc_b} sig={st_b['signals']} exists={exists_b} ensure={st_b['ensure']}; "
+              f"never rc={rc_c} sig={st_c['signals']} exists={exists_c} ensure={st_c['ensure']}")
+    finally:
+        globals().update(restart_real)
+        os.kill = restart_real_kill
+        time.sleep = restart_real_sleep
+        restart_pid_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
