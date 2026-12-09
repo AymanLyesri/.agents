@@ -5652,6 +5652,78 @@ def selftest() -> int:
           f"doc_real_ok={'OK   shell-block sha256 identical' in shell_doc_real} "
           f"doc_mut_warn={'WARN shell-block sha256 identical across six profiles: worker' in shell_doc_mut}")
 
+    # 38. P2-6 prune-dedupe evidence: manual cmd_prune capture vs the
+    #     sweep_idle Namespace capture (S6 pattern, section 23 stubs reused)
+    #     run through real cmd_prune, on the same fake 2-workspace rows.
+    def _orphans38(text):
+        slugs = set()
+        in_orph = False
+        for line in text.splitlines():
+            if line.startswith("orphan families"):
+                in_orph = True
+                continue
+            if in_orph:
+                if line.startswith("  --apply"):
+                    break
+                if line.startswith("  ") and line.strip():
+                    slugs.add(line.strip().split()[0])
+                elif line.strip():
+                    break
+        return slugs
+
+    rows38 = [prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
+              prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta"),
+              prune_row("worker-gamma", "ws-a", "w9:pG1", "sid-gamma", "working")]
+    try:
+        prune_setup(rows38, rows38, ws_value="ws-a")
+        _out38 = io.StringIO()
+        with contextlib.redirect_stdout(_out38):
+            cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                         idle_hours=2.0, all_workspaces=False))
+        manual_scoped38 = _orphans38(_out38.getvalue())
+        prune_setup(rows38, rows38, ws_value="ws-a")
+        _out38 = io.StringIO()
+        with contextlib.redirect_stdout(_out38):
+            cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                         idle_hours=2.0, all_workspaces=True))
+        manual_global38 = _orphans38(_out38.getvalue())
+
+        captured38: list = []
+        real_prune38 = globals()["cmd_prune"]
+
+        def _capturing38(ns):
+            captured38.append(ns)
+            return 0
+
+        globals()["cmd_prune"] = _capturing38
+        try:
+            sweep_idle("ws-a")
+            sweep_idle("")
+        finally:
+            globals()["cmd_prune"] = real_prune38
+        prune_setup(rows38, rows38, ws_value="ws-a")
+        _out38 = io.StringIO()
+        with contextlib.redirect_stdout(_out38):
+            cmd_prune(captured38[0])
+        sweep_scoped38 = _orphans38(_out38.getvalue())
+        prune_setup(rows38, rows38, ws_value="ws-a")
+        _out38 = io.StringIO()
+        with contextlib.redirect_stdout(_out38):
+            cmd_prune(captured38[1])
+        sweep_global38 = _orphans38(_out38.getvalue())
+        dedupe_ok38 = (manual_scoped38 == sweep_scoped38 == {"alpha"}
+                       and manual_global38 == sweep_global38 == {"alpha", "beta"}
+                       and [(c.workspace, c.all_workspaces) for c in captured38]
+                       == [("ws-a", False), ("", True)])
+    finally:
+        globals().update(prune_real)
+        shutil.rmtree(prune_tmp, ignore_errors=True)
+    check("prune dedupe evidence: manual capture == sweep_idle-Namespace capture orphans on same fake 2-ws rows",
+          dedupe_ok38,
+          f"manual_scoped={sorted(manual_scoped38)} sweep_scoped={sorted(sweep_scoped38)} "
+          f"manual_global={sorted(manual_global38)} sweep_global={sorted(sweep_global38)} "
+          f"captured={[(c.workspace, c.all_workspaces) for c in captured38]}")
+
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
 
