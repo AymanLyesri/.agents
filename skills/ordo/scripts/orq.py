@@ -1282,8 +1282,8 @@ def cmd_fresh(args) -> int:
     row = rows.get(name)
     if not row:
         raise OrqError(f"no such agent: {name} (spawn it instead)")
-    if row.get("agent_status") == "working":
-        raise OrqError(f"refusing: {name} is working; reset it between slices, not during one")
+    if row.get("agent_status") in ("working", "blocked"):
+        raise OrqError(f"refusing: {name} is {row.get('agent_status')}; reset it between slices, not during one")
     model = role_model(role)
     old_sid = (row.get("agent_session") or {}).get("value")
     proc = run(
@@ -1369,17 +1369,28 @@ def cmd_retire(args) -> int:
 
     pane = self_pane()
     allow = read_allow(pane) if pane else []
+    failed: list[tuple[str, str, int, str]] = []
     for row in rows:
         if row["pane_id"] == pane:
             continue
         closed = run(["herdr", "pane", "close", row["pane_id"]], timeout=30)
         if closed.returncode == 0:
             print(f"closed {row['name']} ({row['pane_id']})")
+        else:
+            failed.append((row["name"], row["pane_id"], closed.returncode,
+                           (closed.stderr or closed.stdout or "").strip()))
         if row["pane_id"] in allow:
             allow.remove(row["pane_id"])
     if pane:
         list_file(pane).write_text("".join(f"{item}\n" for item in allow))
+    if failed:
+        print("failed to close:")
+        for name, pane_id, rc, error in failed:
+            print(f"  {name} {pane_id} rc={rc} {error}".rstrip())
 
+    # Session deletion below keeps its existing behaviour for failed closes:
+    # still_live re-lists live agents, so a still-live pane's session is
+    # skipped; only a session herdr no longer lists would be deleted.
     if not args.keep_sessions:
         still_live = live_session_ids()
         gone = 0
@@ -1412,7 +1423,7 @@ def cmd_retire(args) -> int:
             print(f"registry: {slug} closed; the family {family} stays as it is")
         elif changed:
             print(f"registry: {slug} -> retired")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_reviewpack(args) -> int:
@@ -3826,6 +3837,101 @@ def selftest() -> int:
         globals()["REVIEWS"] = real_reviews
         shutil.rmtree(pack_repo, ignore_errors=True)
         shutil.rmtree(pack_out, ignore_errors=True)
+
+    # 28. P1-11: retire collects pane-close failures -> listing + exit 1
+    #     (0 only when all close), failed-close session kept via still_live,
+    #     busy/blocked refusal intact first; fresh refuses blocked too.
+    #     All closes are stubbed `run` calls: zero real pane operations.
+    retire_real = {name: globals()[name] for name in
+                   ("refuse_leaf", "agent_rows", "self_pane", "self_ws", "list_file",
+                    "run", "live_session_ids", "delete_session", "registry_update", "role_model")}
+    retire_tmp = TMP / "selftest-retire-tmp"
+    allow_path = retire_tmp / "allow.txt"
+    rstate: dict = {}
+
+    def retire_row(name, pane_id, sid, status="idle"):
+        return {"name": name, "pane_id": pane_id, "agent_status": status,
+                "agent_session": {"value": sid}, "cwd": None}
+
+    def retire_run(cmd, timeout=60, cwd=None):
+        rstate["close"].append(list(cmd))
+        return subprocess.CompletedProcess(cmd, rstate["close_rc"].get(cmd[-1], 0),
+                                           stdout="", stderr="stub close boom")
+
+    def retire_setup(rows, close_rc=None, live=()):
+        rstate.clear()
+        rstate.update(rows=rows, close_rc=close_rc or {}, close=[], delete=[], live=set(live))
+        retire_tmp.mkdir(parents=True, exist_ok=True)
+        allow_path.write_text("".join(f"{r['pane_id']}\n" for r in rows))
+
+    def retire_registry(mutate):
+        return mutate({})
+
+    try:
+        globals().update({
+            "refuse_leaf": lambda *_a, **_k: None,
+            "agent_rows": lambda ws=None: [dict(r) for r in rstate["rows"]],
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: "ws-a",
+            "list_file": lambda pane: allow_path,
+            "run": retire_run,
+            "live_session_ids": lambda: set(rstate["live"]),
+            "delete_session": lambda s: rstate["delete"].append(s.get("id")) or True,
+            "registry_update": retire_registry,
+            "role_model": lambda role: "stub-model",
+        })
+        retire_args = argparse.Namespace(target="ordofix", force=False, keep_sessions=False)
+        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+                     close_rc={"w9:pBad": 3}, live={"sid-bad"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_retire = cmd_retire(retire_args)
+        retire_text = out.getvalue()
+        fresh_err = None
+        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad", "blocked")])
+        rstate["close"] = []
+        try:
+            cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
+        except OrqError as error:
+            fresh_err = str(error)
+        check("retire exit1 on failed close; fresh refuses blocked",
+              rc_retire == 1 and [c[-1] for c in rstate["close"]] == []
+              and "failed to close:" in retire_text
+              and "worker-ordofix w9:pBad rc=3 stub close boom" in retire_text
+              and "closed worker-ordofix-2 (w9:pOk)" in retire_text
+              and fresh_err is not None and "blocked" in fresh_err,
+              f"rc={rc_retire} fresh={fresh_err!r} text={retire_text!r}")
+        # Re-run the failed-close scenario to inspect session deletion: the
+        # still-live failed pane's session is skipped, the closed one deleted.
+        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+                     close_rc={"w9:pBad": 3}, live={"sid-bad"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_retire2 = cmd_retire(retire_args)
+        check("retire failed close (new): all targets attempted, still-live session kept, closed session deleted",
+              rc_retire2 == 1 and [c[-1] for c in rstate["close"]] == ["w9:pBad", "w9:pOk"]
+              and rstate["delete"] == ["sid-ok"],
+              f"close={rstate['close']} delete={rstate['delete']}")
+        retire_setup([retire_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_retire_ok = cmd_retire(retire_args)
+        check("retire all-close-ok control (new): exit 0, no failed listing",
+              rc_retire_ok == 0 and "failed to close:" not in out.getvalue()
+              and rstate["delete"] == ["sid-ok"],
+              f"rc={rc_retire_ok} out={out.getvalue()!r}")
+        retire_setup([retire_row("worker-ordofix", "w9:pBlocked", "sid-x", "blocked")])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_retire_busy = cmd_retire(retire_args)
+        check("retire busy/blocked refusal intact first (new): exit 1, zero closes attempted",
+              rc_retire_busy == 1 and rstate["close"] == []
+              and "still working or blocked" in out.getvalue(),
+              f"rc={rc_retire_busy} close={rstate['close']}")
+    finally:
+        globals().update(retire_real)
+        shutil.rmtree(retire_tmp, ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
