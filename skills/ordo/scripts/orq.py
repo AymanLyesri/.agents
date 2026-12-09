@@ -276,17 +276,20 @@ def save_registry(data: dict) -> None:
 
 @contextlib.contextmanager
 def registry_lock():
+    # Writer path only (registry_update): lock failure raises, never warn-yields
+    # and proceeds unlocked. Readers (load_registry/get/status) take no lock, so
+    # their tolerance ({}/OrqError from load_registry) is unchanged.
     lock_path = TMP / "registry.lock"
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock = lock_path.open("a")
     except OSError as error:
-        # A read-only TMP must not kill a reader (get/status); writers fail at save.
-        print(f"orq: warning: registry lock unavailable ({lock_path}: {error})", file=sys.stderr)
-        yield
-        return
+        raise OrqError(f"registry lock unavailable ({lock_path}: {error})") from error
     with lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as error:
+            raise OrqError(f"registry lock unavailable ({lock_path}: {error})") from error
         yield
 
 
@@ -3829,6 +3832,34 @@ def selftest() -> int:
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (OUT / "gatefix.verify.log").unlink(missing_ok=True)
+
+    # 21b. P2-6 lock fallback: writer raises; reader (load_registry, no lock)
+    #      proceeds. Stub contention: registry.lock as a directory.
+    lock_tmp = TMP / "selftest-lock-tmp"
+    _real_tmp_lock = globals()["TMP"]
+    _real_state_lock = globals()["STATE"]
+    try:
+        shutil.rmtree(lock_tmp, ignore_errors=True)
+        lock_tmp.mkdir(parents=True)
+        (lock_tmp / "registry.lock").mkdir()
+        globals()["TMP"] = lock_tmp
+        globals()["STATE"] = lock_tmp / "tasks.json"
+        save_registry({"lockfix": {"task": "lock selftest", "stage": "planning", "agents": {}}})
+        _reader = load_registry()
+        _writer_err = None
+        try:
+            registry_update(lambda data: data.__setitem__("lockfix2", {"stage": "planning"}))
+        except OrqError as error:
+            _writer_err = str(error)
+        check("writer-raise/reader-warn-yield",
+              _writer_err is not None and "lock" in _writer_err
+              and _reader.get("lockfix", {}).get("stage") == "planning"
+              and "lockfix2" not in load_registry(),
+              f"writer={_writer_err!r} reader={_reader}")
+    finally:
+        globals()["TMP"] = _real_tmp_lock
+        globals()["STATE"] = _real_state_lock
+        shutil.rmtree(lock_tmp, ignore_errors=True)
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
     #     checks take the caller name as an argument, so no pane lookup is
