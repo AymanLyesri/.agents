@@ -94,7 +94,8 @@ without a `scope` unless `--no-scope "<reason>"` is passed. Set
 `acceptance_cmd` (a runnable top-level JSON string) separately. Legacy
 `scope.acceptance` prose still parses via
 `orq registry get`, but is never run — `orq verify <slug>` runs
-`acceptance_cmd` in the record worktree and gates `stage: "shipped"`.
+`acceptance_cmd` in the record worktree and gates `stage: "shipped"` only on
+exit 0, no timeout, same HEAD, cmd-match and clean.
 
 ### Reuse policy
 
@@ -113,7 +114,8 @@ successful:
   `reviewer-<slug>v<N>`. An agent that watched its own approach fail argues from
   it, and you pay for its wrong turns twice. Attempt slug: `<slug>v<N>` for the
   smallest N>=2 unused in the registry and in `orq status`; exempt from the
-  16-char cap — never truncate the base slug.
+  16-char cap — never truncate the base slug. It is
+  computed by hand; no code does it.
 
 Reusing means: check the named agents still exist (`orq status`), read the
 registry for what the thread already knows, then brief only the delta. Say in
@@ -123,9 +125,11 @@ Retire a family when the user is done with the thread, when its panes are gone,
 or when it has sat untouched across several unrelated tasks. Retiring means
 `orq retire <slug>`: it closes the family's panes, deletes their sessions and
 marks the record `stage: "retired"`. The record stays, the panes do not. It
-refuses while any of them is working, and it only touches this workspace.
+refuses while any of them is working or blocked (exit 1 on failed close), and
+it only touches this workspace.
 
-Retirement also happens on its own. Every 30 minutes the watcher runs the same
+Retirement also happens on its own:
+each watcher sweeps its own workspace every 30 minutes, running the same
 sweep as `orq prune --apply --close-orphans`: a family where no agent is
 `working` and whose newest session was last touched more than `--idle-hours`
 ago (2 by default) is closed, its sessions deleted, its record `retired`. The
@@ -136,8 +140,9 @@ because briefing starts an agent, and spawning a fresh one counts as a touch.
 **A pane closing does not end the session.** The conversation, its tool output
 and its snapshot stay on disk until something deletes them, so a family you
 never retire leaks disk and clutter for every slice it ever ran. `orq prune`
-reports what is loose - agent sessions with no live agent, idle agents whose
-slug is not a live record, watch-list entries for panes that are gone - and
+reports what is loose - agent sessions with no live agent,
+orphans by name/busy/idle, registry-free (slug from the agent name, no working/blocked sibling, idle past the threshold),
+watch-list entries for panes that are gone - and
 `--apply` deletes the sessions and prunes the lists, while `--close-orphans`
 also closes the panes. It never touches a working agent or a `blocked` one, and
 it prints everything before it acts.
@@ -189,6 +194,7 @@ is the result; a running commentary goes to `<name>.progress.md`. The orchestrat
 watcher treats the first file as a finished answer, so a provisional report written
 to it reads as a task that is done. If he must stop mid-task, the progress file
 says what is done and what is not — the deliverable stays absent until it is true.
+On a later brief, the report path rotates to .prev.md on rewrite; brief is overwritten.
 
 **The evidence rule is his weak point.** A summary is a claim. His report carries
 the acceptance command's output verbatim, `git status --short` and `git diff
@@ -210,9 +216,9 @@ three things:
    is written at close and never before;
 2. **he blocks** — always immediate, never batched;
 3. **one quiet wake** — after `HERDR_WATCH_QUIET_MS` (default 20 min) in which
-   *all* of these hold: no report, nothing of his working, his own Herdr
+   *all* of these hold: no fresh report, nothing of his working, his own Herdr
    `state_change_seq` frozen, and every one of his children's frozen. Then it
-   re-arms up to four times (four more 20-min rounds) and nudges once — 100 min after the original arm if something moves every round, 20 min if nothing does. It never repeats.
+   re-arms up to four times (four more 20-min rounds) and nudges once — 100 min after the original arm if something moves every round, 20 min if nothing does — then a second wake once at +QUIET if still frozen. Never-repeats is per-episode: no third wake this episode; a new episode re-arms.
 
 Pane status alone is not progress and must not be read as death: a foreman waits
 on a 20-minute dry run, and a child can end its turn while a long command keeps
@@ -421,25 +427,27 @@ orq spawn <role> <slug>       # new family agent, own tab, honours $HERDR_SPAWN_
 orq registry init <slug> --task "<text>"   # create a planning record (slug validated)
 orq registry get <slug> [key]              # print a record or one key; never writes
 orq registry set <slug> <key> <json-value> [--force]   # locked update; --force recorded as last_force
-orq verify <slug>                          # run acceptance_cmd in the record worktree; gates stage=shipped
+orq verify <slug>                          # run acceptance_cmd; gates shipped on exit 0, no timeout, same HEAD, cmd-match, clean
 orq brief <role> <slug>       # brief file + report convention + meter, body on stdin
 orq dispatch <role> <slug>    # prompt a live agent; 0 only on an observed transition to working, 3 delivered not yet working, 4 already working
-orq fresh <role> <slug>       # new session in the same pane, old session deleted
-orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked, hunks
+orq fresh <role> <slug>       # new session in the same pane; old session deleted unless --keep-old or delete fails
+orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked contents capped at 50 KiB (binary skipped), hunks
 orq retire <slug|agent>       # close panes, delete sessions, mark the record
 orq prune [--apply]           # dead sessions, orphan panes, stale watch lists
-                              # (the watcher runs this hourly-ish, see above)
+                              # (the watcher runs this every 30 minutes (SWEEP, orq.py:83), see above)
 orq watch --restart           # arm this pane's watcher
 orq watch --selftest          # the rules, proved without a socket or a model
 orq status                    # what is running, and where
-orq doctor                    # check the wiring everything else depends on
+orq doctor                    # check the wiring; role-aware watcher check (FAIL angel/foreman, WARN leaf)
 ```
 
 `reviewpack` is packaging, `spawn`/`fresh`/`brief`/`retire` act on binary facts,
 and `brief`'s meter only prints numbers - it never blocks a dispatch, because
 whether a brief is good enough is a judgement and a green light from a regex
 would be a lie. Read its numbers: high `path:line refs`, many quoted spans, few
-chores. `doctor` is what you run before blaming an agent for silence.
+chores. `doctor` is what you run before blaming an agent for silence; its
+watcher check is role-aware — FAIL for angel/foreman (and check-required
+unnamed), WARN only for a leaf caller.
 
 Everything else stays in prose on purpose: "send the scout before the planner",
 "don't spend a role on a decision you can defend", "reset between slices". A
@@ -480,7 +488,7 @@ Verify and record, then arm the wake:
 ```bash
 orq status                             # family, statuses, panes, registry stage
 orq watch --restart                    # arm THIS pane's watcher, then tail the log
-orq doctor                             # when anything is silent
+orq doctor                             # when anything is silent (role-aware watcher check)
 ```
 
 `spawn` starts the watcher if none is running, but tell him to run
@@ -558,11 +566,13 @@ honest.
 - **Event subscription (native, preferred).** The backend socket API pushes
   `pane.agent_status_changed` over `events.subscribe`; one long-lived subscriber
   turns a child settling into a prompt in your pane carrying the first 20 lines
-  of the child's report, with no polling and no model in the loop. It is
+  of the child's report, with no polling and no model in the loop;
+  event-driven by socket, with a 10 s snapshot reconcile. It is
   `orq watch` (`scripts/orq.py`), started with `orq watch --restart`, log
   `/tmp/opencode/herdr-watch.log` (each wake logs its byte size - check that
-  number before blaming the child). **One watcher per orchestrator pane**, scoped
-  to that pane's workspace: `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` come from
+  number before blaming the child). **One watcher per orchestrator pane**:
+  scoped when started with a workspace, otherwise any workspace.
+  `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` come from
   your shell, so start it from your own shell, never a detached one. Two sessions
   each arm their own; they never wake each other, and a session that arms none
   hears nothing at all - that is the bug that reads as "the other agent never got
@@ -583,15 +593,16 @@ honest.
   set (spawn appends children, never self), and the watcher exits only after
   10 minutes of healthy snapshots with no sign of its own pane. Pane statuses
   and announced reports persist to `herdr-watch-state.<pane>.json`, so a
-  restart reconciles settles that landed while it was down instead of
-  re-baselining them away. (All three rules exist because the opposite logic
+  restart/socket recovers from snapshot — settles that landed while it was
+  down are reconciled and held settles/stalls persist across a restart,
+  instead of re-baselining them away. (All three rules exist because the opposite logic
   lost a scout settle on 2026-12-05: list rewrite without the own pane, a
   subset snapshot, then a restart.)
 - **Settles are batched.** With another child still `working`, a settle is held
-  `COALESCE_MS` (3 s) and shipped together with anything that lands behind it, so
-  N children settling at once cost one turn, not N. A `blocked` never waits, and
-  a child that starts `working` again drops its held settle. Single-chain work
-  sees no difference: nobody else is working, so it sends immediately. A wake
+  `COALESCE_MS` (3 s) and shipped together with anything that lands behind it:
+  one turn while a sibling is still working (COALESCE_MS, orq.py:67); otherwise immediate.
+  A `blocked` never waits, and
+  a child that starts `working` again drops its held settle. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
   in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
@@ -615,7 +626,8 @@ head -20 <the report path orq brief printed>    # the summary the wake quoted
 ```
 
 The wake message already carries that summary (`orq watch` prints the
-first 20 lines of the report, capped at 1.6 KiB). Reading the file again to
+first 20 lines of the report, capped at 1.6 KiB;
+cap governs wakes/reports; acceptance output is read in full). Reading the file again to
 re-confirm is a wasted turn, and `--lines 200` pulls the whole pane into your
 context where it stays.
 
@@ -667,7 +679,8 @@ you can see what it did not look at. Where it says `recalled`, go measure.
 
 A brief is a file, not a message. Compose it, then hand it to `orq brief <role> <slug>`
 (stdin); briefs live at the path `orq brief` prints, and dispatch the path; the body then
-costs you 60 bytes per turn instead of its own size. `orq brief` allocates the file and
+costs you about 76 bytes, path-dependent (audit-measured), per turn instead of
+its own size. `orq brief` allocates the file and
 appends the report section below, so the convention never has to be remembered at
 dispatch time.
 
@@ -820,7 +833,7 @@ Angel-spawned leaf:
 | "He gave me enough, I'll start while he answers" | Scope not confirmed means nothing is dispatched. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
 | "Four foremen at once, why not" | The cap is three. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
-| "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it. |
+| "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it; note a leaf may brief and dispatch itself (orq.py:817-822,885-892), itself only. |
 | "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
@@ -842,5 +855,5 @@ Angel-spawned leaf:
 
 ## Incident log
 
-- Provider-capacity deaths: a free-tier session can die mid-turn — pane goes idle, turn unfinished. Respawn the same session via your agent manager (with its session id) and re-dispatch the brief; do not write a fresh brief.
+- Provider-capacity deaths: a free-tier session can die mid-turn — pane goes idle, turn unfinished; a capacity death surfaces as GONE or STALLED; no classifier distinguishes it. Respawn the same session via your agent manager (with its session id) and re-dispatch the brief; do not write a fresh brief.
 - Build-profile respawn trap: a hand-run direct spawn without a session id from an `opencode run --agent <role> --model <model>` spawn starts a default Build session with no model or brief. Create sessions through `orq spawn` (opencode run --agent --model, then attach --session).
