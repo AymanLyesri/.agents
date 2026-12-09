@@ -59,19 +59,23 @@ SPAWNERS = ("angel", "foreman")
 LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
 SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
 
+def _envnum(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
 COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
 QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
 QUIET_ROUNDS = 4
 MAX_PENDING = 6
 BATCH_CAP = 1800
-TICK = 10.0
+TICK = _envnum("ORQ_TICK_S", 10.0)
 # Own-pane absence in a snapshot is not death: snapshots arrive as subsets
 # (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
 # workspace exited on it). Only a long run of healthy snapshots with no sign
 # of the own pane means the pane really was retired under us.
 PANE_MISSING_GRACE = float(os.environ.get("HERDR_WATCH_PANE_MISSING_S", 600))
 ABSENT_TICKS = 60  # healthy ticks a missing pane is retained in the baseline
-SWEEP = 1800.0  # how often the watcher looks for families nobody is using
+SWEEP = _envnum("ORQ_SWEEP_S", 1800.0)  # how often the watcher looks for families nobody is using
 IDLE = 2.0      # hours untouched before such a family is retired
 HOLD = "hold"
 
@@ -2032,6 +2036,8 @@ class Watcher:
 
 
 def cmd_watch(args) -> int:
+    if args.selftest:
+        return selftest()
     refuse_leaf("run the watcher")
     if args.stop:
         pane = args.pane or require_pane()
@@ -2063,8 +2069,6 @@ def cmd_watch(args) -> int:
         except OSError:
             print("(no log yet)")
         return 0
-    if args.selftest:
-        return selftest()
     if args.print_wake:
         watcher = Watcher(args.pane or self_pane() or "w9:p1", args.workspace or self_ws())
         watcher.refresh()
