@@ -234,6 +234,8 @@ catches the case where he does not.
 
 Small work does not get a foreman: one worker, or inline. He earns his context
 when tasks would otherwise pile three settlements each into Angel's pane.
+Direct Angel handling is only the closed list in Exceptions; everything
+substantive routes through a foreman (see Routing).
 
 ## Decomposition (one request, many foremen)
 
@@ -307,37 +309,46 @@ For every task the user gives you:
    anything is dispatched, one slice one worker. If the next part reads what the
    last one writes, the seam is not there — say so and run one, because a fan-out
    with a merge cost is worse than a queue of one.
-5. **Complicated -> planner first.** Any design choice, ambiguous requirement,
-   architecture call, or multi-step plan goes to `planner-<slug>` before work
-   starts. The planner confirms or corrects the slice boundaries.
-6. **Execution -> worker.** Implementation, debugging, research, tests, file
-   changes go to `worker-<slug>`. One worker per slice, spawned together:
+5. **Complicated -> his planner first.** Inside a foreman's task, any design
+   choice, ambiguous requirement, architecture call, or multi-step plan goes
+   to the foreman's `planner-<slug>` before work starts; the foreman dispatches
+   him to confirm or correct the slice boundaries.
+6. **Execution -> his worker.** Inside a foreman's task, implementation,
+   debugging, research, tests and file changes go to the foreman's
+   `worker-<slug>`; he dispatches one worker per slice, spawned together:
    `worker-<slug>`, `worker-<slug>-2`, `worker-<slug>-3` (mechanics under
    Dispatch).
-7. **Complicated -> reviewer after.** Once the work exists, send the diff to
-   `reviewer-<slug>` before you call it done. Review of a landed slice can run
-   while the next slice is still building.
+7. **Complicated -> his reviewer after.** Once the work exists, the foreman
+   sends the diff to his `reviewer-<slug>` before reporting it done; review of
+   a landed slice can run while his next slice is still building. Angel
+   verifies the evidence, not the chain.
 8. **You verify the evidence and report to the user.**
 
-| Task | Route |
-|---|---|
-| One-line answer, lookup, status | inline, no family |
-| Substantive task: design, build, review | `foreman-<slug>` — he runs the chain and reports once; you verify the evidence |
-| Need the facts for a brief (where is X, what does it do, which command) | `scout-<slug>` |
-| Design, plan, trade-off, "how should we" | `planner-<slug>`, then worker |
-| Build, fix, refactor, test, research | `worker-<slug>` |
-| Bug a command can check | worker (not planner) |
-| Substantive change, before merge | `reviewer-<slug>` |
-| Trivial edit | inline |
+Angel routes to a foreman by default; the foreman-internal column is his crew,
+dispatched by him. Angel's only direct-to-leaf routes are the closed list in
+Exceptions.
 
-A task can need all three: planner decides, worker builds, reviewer checks. That
-is the normal path for substantial work, not the exception.
+| Task | Angel route | Foreman-internal route |
+|---|---|---|
+| One-line answer, lookup, status | inline, no family | — |
+| Substantive task: design, build, review | `foreman-<slug>` — he runs the chain and reports once; you verify the evidence | planner, worker, reviewer under him |
+| Need the facts for a brief (where is X, what does it do, which command) | `foreman-<slug>` | `scout-<slug>` |
+| Design, plan, trade-off, "how should we" | `foreman-<slug>` | `planner-<slug>`, then worker |
+| Build, fix, refactor, test, research | `foreman-<slug>` | `worker-<slug>` |
+| Bug a command can check | `foreman-<slug>` | worker (not planner) |
+| Substantive change, before merge | `foreman-<slug>` | `reviewer-<slug>` |
+| Trivial edit | inline | — |
+
+Inside a foreman's task, all three can be needed: his planner decides, his
+worker builds, his reviewer checks. That is the normal path for substantial
+work, not the exception.
 
 **Substantive vs trivial.** A task is substantive, even when the diff looks
 small, if it changes behavior on a live path, touches auth/payments/data, adds a
 dependency, or needs a design decision. "It is one small vertical slice" is a
-classification, not a reason to keep it inline. A one-line lookup or a status
-check is trivial; almost everything else routes.
+classification, not a reason to keep it inline. Trivial is only a one-line
+lookup, a status check, or a one-line edit with none of those triggers; every
+other direct Angel handling is only under Exceptions.
 
 The `orq` commands are authoritative for mechanics. This skill is the policy.
 
@@ -611,10 +622,8 @@ agent exists and started. The work settles on `idle`, `done` or `blocked`:
 A timeout or a stalled prompt does not prove it was never delivered: inspect
 before resubmitting.
 
-The chain is turn-based: dispatch the planner, return, and when it settles
-dispatch the worker from the plan; likewise hand the diff to the reviewer after
-the work. "Settles" means the watcher told you, or the user asked - never a timer
-you set yourself.
+Inside a foreman's task he dispatches planner, then worker, then reviewer in
+turn; "settles" means his watcher told him, or the user asked — never a timer.
 
 ## Scout
 
@@ -740,8 +749,22 @@ casually mid-task; model identity is part of the contract you rely on.
 
 ## Exceptions
 
-- Trivial asks stay inline; do not spin up a family for a one-liner.
-- Bugs a command can check stay on the worker; a second no-oracle attempt is
+The Angel->leaf exceptions are closed — this is the sole list; everything
+else substantive goes through a foreman:
+
+Inline — nothing spawned:
+- I1 trivial/inline: one-liners stay in Angel's pane; do not spin up a family
+  for a one-liner.
+- I2 evidence re-run: Angel re-runs `orq verify` herself before calling a task
+  shipped.
+
+Angel-spawned leaf:
+- L1 intake lookup: a read-only scout pre-confirmation (see P1-1), used to
+  check the registry and one inline lookup before scope is confirmed.
+- L2 blocked/dead foreman: if the foreman is blocked or his pane is dead,
+  Angel dispatches a leaf directly.
+
+- Bugs a command can check stay on the foreman's worker; a second no-oracle attempt is
   planning (heavy thinking), so escalate it to the planner.
 - No private context delegated. Send only what the task needs.
 - Do not duplicate a child's work while it runs; move to another slice or ask.
