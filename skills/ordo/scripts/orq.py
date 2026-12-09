@@ -799,6 +799,11 @@ edit is read with the `read` tool and a range, never compressed.
 
 def cmd_brief(args) -> int:
     role, slug = args.role, args.slug
+    try:
+        validate_slug(slug)
+    except OrqError as error:
+        print(f"orq: {error}", file=sys.stderr)
+        return 2
     name = f"{role}-{slug}"
     caller = caller_role()
     if caller is not None and caller not in ("angel", "foreman") and caller not in LEAF_ROLES:
@@ -810,15 +815,19 @@ def cmd_brief(args) -> int:
             print(f"refusing: {caller} is a leaf and does not brief another agent. "
                   f"Only {' and '.join(SPAWNERS)} brief; report the need upward.")
             return 1
-    brief = BRIEFS / f"{name}.md"
-    report = OUT / f"{name}.md"
-    brief.parent.mkdir(parents=True, exist_ok=True)
-    report.parent.mkdir(parents=True, exist_ok=True)
     if sys.stdin.isatty():
         print(f"body on stdin: orq brief {role} {slug} < draft.md")
         return 2
 
     body = sys.stdin.read()
+    if not body.strip():
+        print("refusing: empty brief body on stdin; nothing written")
+        return 2
+    brief = BRIEFS / f"{name}.md"
+    report = OUT / f"{name}.md"
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    meter(body, role)
     # Every role, scout included: the wake reads the report file, and a scout
     # briefed without the convention settles in-pane with nothing to read
     # (scout-stablepairs, 2026-12-05).
@@ -826,14 +835,15 @@ def cmd_brief(args) -> int:
     body += SHELL_RULE
     if report.exists():
         report.replace(report.with_suffix(".prev.md"))
-    brief.write_text(body)
+    tmp = brief.with_name(f"{brief.name}.{os.getpid()}.tmp")
+    tmp.write_text(body)
+    tmp.replace(brief)
 
     print(f"brief:  {brief} ({len(body)} B)")
     print(f"report: {report}")
     print("dispatch:")
     print(f"  orq dispatch {role} {slug}")
     print()
-    meter(body, role)
     return 0
 
 
@@ -3569,6 +3579,84 @@ def selftest() -> int:
         globals().update(dispatch_real)
         time.sleep = real_sleep
         shutil.rmtree(dbriefs, ignore_errors=True)
+
+    # 25. P1-8: brief slug/empty exits pre-write, meter caller-only, tmp+replace
+    #     overwrite with report-only rotation.
+    brief_real = {name: globals()[name] for name in ("caller_role", "BRIEFS", "OUT", "meter")}
+    real_stdin = sys.stdin
+    bbriefs = TMP / "selftest-briefs-p18"
+    bout = TMP / "selftest-out-p18"
+    bname = "worker-ordofix"
+    bbrief = bbriefs / f"{bname}.md"
+    breport = bout / f"{bname}.md"
+    bprev = bout / f"{bname}.prev.md"
+    metered: list = []
+
+    def b_setup(body_text):
+        bbriefs.mkdir(parents=True, exist_ok=True)
+        bout.mkdir(parents=True, exist_ok=True)
+        bbrief.write_text("OLD BRIEF\n")
+        breport.write_text("OLD REPORT\n")
+        bprev.unlink(missing_ok=True)
+        metered.clear()
+        sys.stdin = io.StringIO(body_text)
+
+    try:
+        globals().update({
+            "caller_role": lambda: None,
+            "BRIEFS": bbriefs,
+            "OUT": bout,
+            "meter": lambda body, role: metered.append(body),
+        })
+
+        b_setup("  \n\t\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_empty = main(["brief", "worker", "ordofix"])
+        check("empty brief exit2 pre-write; rewrite rotates report only (empty case: no write, no rotate)",
+              rc_empty == 2 and bbrief.read_text() == "OLD BRIEF\n"
+              and breport.read_text() == "OLD REPORT\n" and not bprev.exists()
+              and metered == [] and list(bbriefs.glob("*.tmp")) == [],
+              f"rc={rc_empty} metered={metered} out={out.getvalue().strip()!r}")
+
+        caller_body = "CallerBodyMarker fact orq.py:123 `quoted` measured\n"
+        b_setup(caller_body)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_ok = main(["brief", "worker", "ordofix"])
+        stdout_text = out.getvalue()
+        brief_text = bbrief.read_text() if bbrief.exists() else ""
+        check("rewrite rotates report only; brief overwritten via tmp+replace, meter sees caller only",
+              rc_ok == 0 and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
+              and brief_text.startswith(caller_body) and "OLD BRIEF" not in brief_text
+              and "## Report" in brief_text and "Every shell command starts with `rtk`" in brief_text
+              and list(bbriefs.glob("*.prev.md")) == [] and list(bbriefs.glob("*.tmp")) == []
+              and metered == [caller_body],
+              f"rc={rc_ok} prev={list(bbriefs.glob('*.prev.md'))} metered={metered!r}")
+        check("brief stdout is 3-part (brief path, report path, dispatch line), body never on stdout",
+              f"brief:  {bbrief}" in stdout_text and f"report: {breport}" in stdout_text
+              and "dispatch:" in stdout_text and "orq dispatch worker ordofix" in stdout_text
+              and "CallerBodyMarker" not in stdout_text,
+              stdout_text.replace("\n", " | "))
+
+        before_files = sorted(p.name for p in bbriefs.iterdir())
+        b_setup("some body\n")
+        bbrief.write_text("OLD BRIEF\n")
+        breport.write_text("OLD REPORT\n")
+        metered.clear()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_slug = main(["brief", "worker", "BAD!!"])
+        check("brief invalid slug exit2 before any write",
+              rc_slug == 2 and "invalid slug" in err.getvalue() and metered == []
+              and bbrief.read_text() == "OLD BRIEF\n" and breport.read_text() == "OLD REPORT\n"
+              and sorted(p.name for p in bbriefs.iterdir()) == before_files,
+              f"rc={rc_slug} err={err.getvalue().strip()}")
+    finally:
+        globals().update(brief_real)
+        sys.stdin = real_stdin
+        shutil.rmtree(bbriefs, ignore_errors=True)
+        shutil.rmtree(bout, ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
