@@ -716,6 +716,7 @@ def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug
 def ensure_watcher(pane: str) -> str:
     lock_path = TMP / "orq.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    started_pid: int | None = None
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pid = read_pid(pane)
@@ -732,8 +733,11 @@ def ensure_watcher(pane: str) -> str:
                 close_fds=True,
             )
         pid_file(pane).write_text(str(child.pid))
-        time.sleep(0.6)
-        return f"watcher started (pid {child.pid})"
+        started_pid = child.pid
+    # Survival sleep outside the flock: the lock is released (with-block exit)
+    # before sleeping, so other ensure_watcher callers are not blocked on it.
+    time.sleep(0.6)
+    return f"watcher started (pid {started_pid})"
 
 
 def cmd_spawn(args) -> int:
@@ -5405,6 +5409,82 @@ def selftest() -> int:
           f"rotate_ok={rot_ok} rotate_fail_swallowed={rot2_ok} "
           f"save_logged={sf_ok} ({sf_raised!r}) load_logged={lf_ok} ({lf_raised!r}) "
           f"limit={LOG_ROTATE_BYTES}")
+
+    # 35. P2-6 ensure_watcher: survival sleep(0.6) outside the flock (stub
+    #     lock/sleep order recording; sleep probes lock-free with LOCK_NB),
+    #     and the /proc cmdline survival check (_pid_is_our_watcher) present.
+    ensure_real_globals = {name: globals()[name] for name in
+                           ("TMP", "read_pid", "pid_alive", "_pid_is_our_watcher",
+                            "watcher_log_file", "dead_file", "pid_file", "self_ws")}
+    ensure_real_flock = fcntl.flock
+    ensure_real_popen = subprocess.Popen
+    ensure_real_sleep = time.sleep
+    ensure_tmp = TMP / "selftest-ensure-tmp"
+    shutil.rmtree(ensure_tmp, ignore_errors=True)
+    ensure_tmp.mkdir(parents=True, exist_ok=True)
+    ensure_events: list = []
+    ensure_free: dict = {}
+
+    def _ensure_flock(fd, op):
+        ensure_events.append(("flock", op))
+        return ensure_real_flock(fd, op)
+
+    class _FakeChild:
+        pid = 999001
+
+    def _ensure_popen(cmd, **_kw):
+        ensure_events.append(("spawn", list(cmd)))
+        return _FakeChild()
+
+    def _ensure_sleep(seconds):
+        ensure_events.append(("sleep", seconds))
+        try:
+            with (ensure_tmp / "orq.lock").open("a") as probe:
+                try:
+                    ensure_real_flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    ensure_free["free"] = True
+                    ensure_real_flock(probe, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    ensure_free["free"] = False
+        except OSError:
+            ensure_free["free"] = False
+
+    ensure_result = ensure_pid_text = ""
+    try:
+        globals().update({
+            "TMP": ensure_tmp,
+            "read_pid": lambda pane: None,
+            "pid_alive": lambda pid: False,
+            "_pid_is_our_watcher": lambda pid, pane: False,
+            "watcher_log_file": lambda pane: ensure_tmp / "watcher.log",
+            "dead_file": lambda pane: ensure_tmp / "watcher.dead",
+            "pid_file": lambda pane: ensure_tmp / "watcher.pid",
+            "self_ws": lambda: "ws-test",
+        })
+        fcntl.flock = _ensure_flock
+        subprocess.Popen = _ensure_popen  # type: ignore[misc]
+        time.sleep = _ensure_sleep
+        ensure_result = ensure_watcher("w9:pEnsure")
+        ensure_pid_text = (ensure_tmp / "watcher.pid").read_text() \
+            if (ensure_tmp / "watcher.pid").exists() else ""
+    finally:
+        globals().update(ensure_real_globals)
+        fcntl.flock = ensure_real_flock
+        subprocess.Popen = ensure_real_popen  # type: ignore[misc]
+        time.sleep = ensure_real_sleep
+        shutil.rmtree(ensure_tmp, ignore_errors=True)
+    _ev_kinds = [kind for kind, _detail in ensure_events]
+    _src35 = Path(__file__).read_text()
+    _ensure_seg = _src35[_src35.index("def ensure_watcher"):_src35.index("def cmd_spawn")]
+    _survive_ok = ("_pid_is_our_watcher(pid, pane)" in _ensure_seg
+                   and "/proc/" in _src35[_src35.index("def _pid_is_our_watcher"):
+                                           _src35.index("def watcher_dead")])
+    check("ensure_watcher sleep(0.6) outside flock (stub lock/sleep order recording)",
+          ensure_result == "watcher started (pid 999001)" and ensure_pid_text == "999001"
+          and _ev_kinds == ["flock", "spawn", "sleep"] and ensure_free.get("free") is True
+          and _survive_ok,
+          f"result={ensure_result!r} events={_ev_kinds} lock_free_during_sleep={ensure_free} "
+          f"cmdline_survival_present={_survive_ok}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
