@@ -761,6 +761,10 @@ def cmd_spawn(args) -> int:
     role, slug = args.role, args.slug
     if role not in ROLES:
         raise OrqError(f"role must be one of {', '.join(ROLES)}")
+    # Placement: here, before the dry-run return and any session creation,
+    # so a dry-run validates --model "" too.
+    if getattr(args, "model", None) == "":
+        raise OrqError('refusing: --model "" is empty; pass a provider/model or omit --model')
     caller = caller_role()
     refuse_leaf("spawn agents")
     if role == "foreman" and caller == "foreman":
@@ -795,7 +799,7 @@ def cmd_spawn(args) -> int:
     if any(row["name"] == name for row in agent_rows()):
         print(f"exists: {name}")
         return 0
-    model = role_model(role)
+    model = getattr(args, "model", None) or role_model(role)
     workdir = Path(os.environ.get("HERDR_SPAWN_CWD") or os.getcwd()).resolve()
 
     if args.dry_run:
@@ -4177,7 +4181,7 @@ def selftest() -> int:
 
     spawn_real_globals = {name: globals()[name] for name in
                           ("caller_name", "caller_role", "self_pane", "agent_rows",
-                           "run", "herdr_json", "require_pane")}
+                           "run", "herdr_json", "require_pane", "role_model")}
     try:
         globals()["self_pane"] = lambda: "w9:pOwn"
         globals()["agent_rows"] = lambda *a, **k: [
@@ -4223,6 +4227,38 @@ def selftest() -> int:
         check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
               rc == 0 and require_calls == [] and "session:" in out.getvalue(),
               f"rc={rc} require_calls={len(require_calls)}")
+
+        role_model_calls: list = []
+
+        def stub_role_model(role):
+            role_model_calls.append(role)
+            return "stub/role-model"
+
+        globals()["role_model"] = stub_role_model
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
+                                         no_scope=None, model="test/model-x"))
+        override_out = out.getvalue()
+        override_calls = list(role_model_calls)
+        role_model_calls.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None))
+        check("spawn --model override wins over role file; absent falls back to role_model",
+              "--model test/model-x" in override_out and override_calls == []
+              and "--model stub/role-model" in out.getvalue() and role_model_calls == ["worker"],
+              f"override={override_out!r} override_calls={override_calls} "
+              f"fallback={out.getvalue()!r} calls={role_model_calls}")
+        empty_refused = None
+        try:
+            cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
+                                         no_scope=None, model=""))
+        except OrqError as error:
+            empty_refused = str(error)
+        check('spawn --model "" refused before dry-run return',
+              empty_refused is not None and "--model" in empty_refused,
+              f"refused={empty_refused!r}")
     finally:
         globals().update(spawn_real_globals)
 
@@ -5738,6 +5774,7 @@ def main(argv: list[str] | None = None) -> int:
     spawn = sub.add_parser("spawn", help="new family agent in its own tab")
     spawn.add_argument("role", choices=ROLES)
     spawn.add_argument("slug")
+    spawn.add_argument("--model", metavar="PROVIDER/MODEL", default=None)
     spawn.add_argument("--dry-run", action="store_true")
     spawn.add_argument("--no-scope", metavar="REASON", default=None)
     spawn.set_defaults(func=cmd_spawn)
