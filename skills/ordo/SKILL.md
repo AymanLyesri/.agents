@@ -163,10 +163,13 @@ can read. Any number of foremen run side by side; that is the point.
 **Only Angel and a foreman spawn.** The family is two levels, so
 `planner`, `worker`, `reviewer` and `scout` are leaves: a leaf that spawns is how
 a worker grows its own chain and a pane nobody briefed appears. A foreman never
-spawns a foreman. This is enforced, not just written: `orq spawn` reads the
-caller's agent name and refuses a leaf (and refuses a foreman spawning a
-foreman). The name carries the role because `orq spawn` names every agent
-`<role>-<slug>`; an unnamed pane, like Angel's, is not refused. Calling the
+spawns a foreman. This is enforced, not just written: `orq spawn` calls
+`caller_role()`, which is pane-scoped — it reads this pane's agent name and
+returns the role prefix, or `None` when the pane carries no `<role>-<slug>`
+name — and refuses a leaf (and refuses a foreman spawning a foreman). `None`
+is not refused: an unnamed pane, like Angel's, carries no role to refuse on.
+In-session subagents share the pane and are invisible to `caller_role()`;
+the guard sees panes, not sessions. Calling the
 backend directly would bypass `orq`, so every profile also denies `herdr *`
 at the shell: the guard makes the mistake impossible, the prose makes it
 unattractive.
@@ -232,8 +235,9 @@ His children are in *his* pane list, not in the watcher's subscription, so the
 check asks the backend for every pane named `<role>-<slug>` (slices included) in this
 workspace and reads their counters directly — a grandchild is visible without
 being watched. Subagents run *inside* his own session are invisible to every
-watcher: he is told to use panes spawned via `orq spawn` for children, and the nudge is what
-catches the case where he does not.
+watcher and to pane-scoped `caller_role()`: he is told to use panes spawned via
+`orq spawn` for children, and the nudge is what catches the case where he does
+not.
 
 Small work does not get a foreman: one worker, or inline. He earns his context
 when tasks would otherwise pile three settlements each into Angel's pane.
