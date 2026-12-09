@@ -36,6 +36,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -169,6 +170,14 @@ def state_file(pane: str) -> Path:
     return control_file(f"herdr-watch-state.{pane_slug(pane)}.json")
 
 
+def watcher_log_file(pane: str) -> Path:
+    return control_file(f"herdr-watch.{pane_slug(pane)}.log")
+
+
+def dead_file(pane: str) -> Path:
+    return control_file(f"watch-{pane_slug(pane)}.dead")
+
+
 def read_allow(pane: str) -> list[str]:
     try:
         lines = list_file(pane).read_text().splitlines()
@@ -200,6 +209,19 @@ def read_pid(pane: str) -> int | None:
         return int(pid_file(pane).read_text().strip())
     except (OSError, ValueError):
         return None
+
+
+def watcher_dead(pane: str) -> str | None:
+    # shortcut: pid-reuse accepted (a recycled pid reads as alive); P2-6 adds the /proc cmdline check.
+    pid = read_pid(pane)
+    if pid and pid_alive(pid):
+        return None
+    try:
+        text = dead_file(pane).read_text().splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    wall, _, error = text.partition(" ")
+    return f"watcher dead since {wall or 'unknown'}: {error or 'unknown error'}"
 
 
 # --- registry ---------------------------------------------------------------
@@ -467,14 +489,16 @@ def ensure_watcher(pane: str) -> str:
         pid = read_pid(pane)
         if pid and pid_alive(pid):
             return f"watcher running (pid {pid})"
-        child = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "watch", "--pane", pane, "--workspace", self_ws()],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+        with watcher_log_file(pane).open("a") as log_handle:
+            dead_file(pane).unlink(missing_ok=True)
+            child = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "watch", "--pane", pane, "--workspace", self_ws()],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_handle,
+                start_new_session=True,
+                close_fds=True,
+            )
         pid_file(pane).write_text(str(child.pid))
         time.sleep(0.6)
         return f"watcher started (pid {child.pid})"
@@ -1293,6 +1317,8 @@ class Watcher:
         self.read_seq = self._state_seq
         self.live_family = self._live_family
         self.refresh = self._refresh
+        self.fails = 0
+        self._sleep = time.sleep
 
     # -- external facts ------------------------------------------------------
 
@@ -2007,6 +2033,31 @@ class Watcher:
             return
         self.ingest(data.get("pane_id"), data.get("agent_status"))
 
+    def _loop_once(self) -> None:
+        try:
+            events = self.sel.select(self.next_timeout())
+        except OSError:
+            events = []
+        for key, _ in events:
+            if key.fileobj is self.sock:
+                self.read_socket()
+        self.run_timers()
+        if now() >= self.next_tick_at:
+            self.tick()
+            self.next_tick_at = now() + TICK
+
+    def _write_dead(self, error: Exception) -> None:
+        line = f"{iso()} {type(error).__name__}: {' '.join(str(error).split())}\n"
+        for path in (dead_file(self.pane), TMP / dead_file(self.pane).name):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(line)
+                return
+            except OSError:
+                continue
+        # log() swallows OSError, so a marker that cannot be written must surface on stderr instead.
+        print(f"watcher dead marker could not be written for {self.pane}: {line.strip()}", file=sys.stderr)
+
     def loop(self) -> int:
         signal.signal(signal.SIGTERM, self._stop)
         signal.signal(signal.SIGINT, self._stop)
@@ -2015,18 +2066,20 @@ class Watcher:
         self._load_state()
         self._load_outbox()
         self._announce_preexisting_blocked()
+        self.fails = 0
         while not self.stop:
             try:
-                events = self.sel.select(self.next_timeout())
-            except OSError:
-                events = []
-            for key, _ in events:
-                if key.fileobj is self.sock:
-                    self.read_socket()
-            self.run_timers()
-            if now() >= self.next_tick_at:
-                self.tick()
-                self.next_tick_at = now() + TICK
+                self._loop_once()
+            except Exception as error:
+                self.fails += 1
+                log(f"watcher loop failed ({self.fails}/5):\n{traceback.format_exc()}", self.pane)
+                if self.fails >= 5:
+                    self._write_dead(error)
+                    self.close_socket()
+                    return 3
+                self._sleep(min(2 ** self.fails, 30))
+            else:
+                self.fails = 0
         self.close_socket()
         log("watcher stop", self.pane)
         return 0
@@ -2088,7 +2141,10 @@ def cmd_status(_args) -> int:
     ws = self_ws()
     print(f"pane {pane or '-'}  workspace {ws or '-'}")
     pid = read_pid(pane) if pane else None
-    if pid and pid_alive(pid):
+    dead_line = watcher_dead(pane) if pane else None
+    if dead_line:
+        print(f"FAIL {dead_line}")
+    elif pid and pid_alive(pid):
         print(f"watcher pid {pid} (running)")
     else:
         print("watcher: not running  -> orq watch --restart")
@@ -2189,7 +2245,11 @@ def cmd_doctor(_args) -> int:
 
     if pane:
         pid = read_pid(pane)
-        check(bool(pid and pid_alive(pid)), f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart")
+        dead_line = watcher_dead(pane)
+        if dead_line:
+            check(False, dead_line)
+        else:
+            check(bool(pid and pid_alive(pid)), f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart")
         allow = read_allow(pane)
         live_panes = {row["pane_id"] for row in agent_rows()}
         dead = [item for item in allow if item not in live_panes]
@@ -2526,6 +2586,56 @@ def selftest() -> int:
           len(sent2) == 1 and "worker-restart" in sent2[0],
           f"{len(sent2)} prompt(s)")
     restarted.state_path.unlink(missing_ok=True)
+
+    # 19. the loop survives tick failures: 2 injected failures do not kill it,
+    # a success resets the consecutive-failure count, and 5 in a row write the
+    # .dead marker and exit 3 instead of dying silently.
+    loopy = Watcher("w9:loop", "", allow=[])
+    loopy.state_path = TMP / "herdr-watch-state.selftest-loop.json"
+    loopy.state_path.unlink(missing_ok=True)
+    loopy.inbox_path = TMP / "wake-inbox.selftest-loop.md"
+    loopy.inbox_path.unlink(missing_ok=True)
+    loopy.refresh = lambda: None
+    loopy.deliver = lambda message: True
+    sleeps: list[float] = []
+    loopy._sleep = lambda seconds: sleeps.append(seconds)
+    seen_fails: list[int] = []
+    calls = {"count": 0}
+
+    def flaky() -> None:
+        calls["count"] += 1
+        seen_fails.append(loopy.fails)
+        if calls["count"] <= 2:
+            raise RuntimeError("injected tick failure")
+        loopy.stop = True
+
+    loopy.tick = flaky
+    rc = loopy.loop()
+    check("watcher loop survives 2 injected tick failures", rc == 0 and seen_fails == [0, 1, 2],
+          f"rc={rc} seen={seen_fails} sleeps={sleeps}")
+    check("watcher loop fails reset on success", loopy.fails == 0, f"fails={loopy.fails}")
+
+    def doomed() -> None:
+        raise RuntimeError("injected fatal failure")
+
+    dead_file(loopy.pane).unlink(missing_ok=True)
+    loopy.tick = doomed
+    loopy.stop = False
+    rc = loopy.loop()
+    try:
+        dead_text = dead_file(loopy.pane).read_text()
+    except OSError:
+        dead_text = ""
+    check("5 consecutive loop failures write .dead and exit 3",
+          rc == 3 and "injected fatal failure" in dead_text,
+          f"rc={rc} dead={dead_text.strip()!r} sleeps={sleeps}")
+    pid_file(loopy.pane).unlink(missing_ok=True)  # the watcher process is gone now
+    dead_line = watcher_dead(loopy.pane) or ""
+    check("dead marker renders the watcher-dead line for status/doctor",
+          dead_line.startswith("watcher dead since ") and "injected fatal failure" in dead_line,
+          dead_line)
+    dead_file(loopy.pane).unlink(missing_ok=True)
+    loopy.state_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
