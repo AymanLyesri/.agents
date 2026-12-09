@@ -125,6 +125,23 @@ def log(line: str, pane: str | None = None) -> None:
         pass
 
 
+def _tail_lines(path: Path, count: int = 200) -> list[str]:
+    """Last `count` lines via seek-end block reads; never a full-file read
+    unless the file itself is within the final block(s). OSError propagates."""
+    if count <= 0:
+        return []
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        pos = handle.tell()
+        data = b""
+        while pos > 0 and data.count(b"\n") <= count:
+            step = min(65536, pos)
+            pos -= step
+            handle.seek(pos)
+            data = handle.read(step) + data
+    return data.decode(errors="replace").splitlines()[-count:]
+
+
 def run(cmd: list[str], timeout: float = 60, cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None
@@ -3034,7 +3051,7 @@ def cmd_doctor(_args) -> int:
             dead = [item for item in allow if item not in live_panes]
             warn(not dead, f"watch list has {len(dead)} dead pane(s) (harmless, pruned by retire)")
         try:
-            subscribed = any(f"[{pane}] subscribed to" in line for line in LOG.read_text().splitlines()[-200:])
+            subscribed = any(f"[{pane}] subscribed to" in line for line in _tail_lines(LOG, 200))
         except OSError:
             subscribed = False
         warn(subscribed, f"watcher log has a subscription for {pane} ({LOG})")
@@ -5485,6 +5502,66 @@ def selftest() -> int:
           and _survive_ok,
           f"result={ensure_result!r} events={_ev_kinds} lock_free_during_sleep={ensure_free} "
           f"cmdline_survival_present={_survive_ok}")
+
+    # 36. P2-6 doctor bounded tail: _tail_lines helper exact on a >200-line
+    #     fixture, doctor subscription semantics over the last 200 only
+    #     (in -> OK, absent/early-only/missing -> WARN), no LOG.read_text in doctor.
+    tail_fixture = TMP / "herdr-watch.selftest-tail.log"
+    def _tail_fixture(marker_line):
+        lines = []
+        for i in range(1, 501):
+            lines.append("[w9:pSelf] subscribed to w9:p2" if i == marker_line else f"line {i}")
+        tail_fixture.write_text("\n".join(lines) + "\n")
+    _tail_fixture(450)
+    tail_lines = _tail_lines(tail_fixture, 200)
+    tail_helper_ok = (len(tail_lines) == 200 and tail_lines[0] == "line 301"
+                      and tail_lines[-1] == "line 500"
+                      and any("[w9:pSelf] subscribed to" in line for line in tail_lines)
+                      and _tail_lines(tail_fixture, 0) == [])
+    _src36 = Path(__file__).read_text()
+    _doctor_seg = _src36[_src36.index("def cmd_doctor"):_src36.index("def shutil_which")]
+    tail_grep_ok = "LOG.read_text" not in _doctor_seg and "_tail_lines(LOG" in _doctor_seg
+
+    tail_real = {name: globals()[name] for name in
+                 ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
+                  "pid_alive", "agent_rows", "load_registry", "read_allow", "LOG")}
+    try:
+        globals().update({
+            "caller_role": lambda: "worker",
+            "self_pane": lambda: "w9:pSelf",
+            "self_ws": lambda: "",
+            "read_pid": lambda pane: None,
+            "watcher_dead": lambda pane: None,
+            "pid_alive": lambda pid: False,
+            "agent_rows": lambda *a, **k: [],
+            "load_registry": lambda: {},
+            "read_allow": lambda pane: [],
+            "LOG": tail_fixture,
+        })
+        def _doctor_tail_run():
+            _out = io.StringIO()
+            with contextlib.redirect_stdout(_out):
+                cmd_doctor(None)
+            return _out.getvalue()
+        _tail_fixture(450)  # in last 200
+        tail_doc_in = _doctor_tail_run()
+        _tail_fixture(10)  # subscription only before the last 200
+        tail_doc_early = _doctor_tail_run()
+        globals()["LOG"] = TMP / "herdr-watch.selftest-tail-missing.log"
+        tail_doc_missing = _doctor_tail_run()
+    finally:
+        globals().update(tail_real)
+        tail_fixture.unlink(missing_ok=True)
+    _tail_label = "watcher log has a subscription for w9:pSelf"
+    check("doctor-tail: bounded last-200 (in-last200 detected; absent/OSError warned; helper exact)",
+          tail_helper_ok and tail_grep_ok
+          and f"OK   {_tail_label}" in tail_doc_in
+          and f"WARN {_tail_label}" in tail_doc_early
+          and f"WARN {_tail_label}" in tail_doc_missing,
+          f"helper_first={tail_lines[0] if tail_lines else None!r} helper_n={len(tail_lines)} "
+          f"grep_no_full_read={tail_grep_ok} in_ok={f'OK   {_tail_label}' in tail_doc_in} "
+          f"early_warn={f'WARN {_tail_label}' in tail_doc_early} "
+          f"missing_warn={f'WARN {_tail_label}' in tail_doc_missing}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
