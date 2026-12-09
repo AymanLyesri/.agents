@@ -1563,6 +1563,9 @@ class Watcher:
         self._restored_pending: list[dict] = []
         self._restored_flush_wall: float | None = None
         self.stalls: dict[str, list] = {}
+        # name -> pane_id whose disappearance already woke GONE once;
+        # cleared when the pane reappears in a snapshot.
+        self.gone: dict[str, str] = {}
         self.family_at_hold: dict[str, dict] = {}
         self.report_at_work: dict[str, int | None] = {}
         self.announced: dict[str, int] = {}
@@ -1690,6 +1693,7 @@ class Watcher:
                 "pending": list(pending_by_name.values()),
                 "flush_wall": flush_wall,
                 "stalls": stalls,
+                "gone": self.gone,
                 "family_at_hold": self.family_at_hold,
                 # mtimes are already wall clock: serialise AS-IS, do not convert.
                 "report_at_work": self.report_at_work,
@@ -1720,7 +1724,7 @@ class Watcher:
                               if isinstance(mtime, (int, float))}
         # v2 keys are optional: absent = v1 behaviour (empty).
         if not any(key in payload for key in
-                   ("pending", "flush_wall", "stalls", "family_at_hold", "report_at_work")):
+                   ("pending", "flush_wall", "stalls", "gone", "family_at_hold", "report_at_work")):
             return
         saved_wall = payload.get("saved_wall")
         if not isinstance(saved_wall, (int, float)) or time.time() - saved_wall > STATE_MAX_AGE_S:
@@ -1770,6 +1774,10 @@ class Watcher:
             # AS-IS wall mtimes: no conversion.
             self.report_at_work = {name: mtime for name, mtime in report.items()
                                    if mtime is None or isinstance(mtime, (int, float))}
+        gone = payload.get("gone")
+        if isinstance(gone, dict):
+            self.gone = {name: marker for name, marker in gone.items()
+                         if isinstance(name, str) and isinstance(marker, str)}
 
     def _validate_restored_pending(self) -> None:
         """First-refresh gate for loaded pending: keep only entries whose child
@@ -2357,6 +2365,24 @@ class Watcher:
                 self.ingest(pid, current, from_snapshot=True)
         for pid in [item for item in before if item not in self.panes]:
             log(f"{pid}: gone from snapshot", self.pane)
+            gone_entry = kept.get(pid) or {}
+            gone_name = gone_entry.get("name") or ""
+            # GONE only once ABSENT_TICKS retention has expired (a subset
+            # snapshot or an allow-list drop never gets here), exactly once
+            # per disappearance: the persisted marker blocks repeats until
+            # the same pane reappears in a snapshot (cleared below).
+            if (not gone_name or not gone_entry.get("named") or pid == self.pane
+                    or self.absent.get(pid, 0) <= ABSENT_TICKS or gone_name in self.gone):
+                continue
+            self.gone[gone_name] = pid
+            self.enqueue(gone_name, "gone")
+        present_names = {entry["name"] for pid, entry in self.panes.items()
+                         if pid not in self.absent and entry.get("named") and entry.get("name")}
+        cleared_gone = [name for name in self.gone if name in present_names]
+        for name in cleared_gone:
+            del self.gone[name]
+        if cleared_gone:
+            self._save_state()
 
     def tick(self) -> None:
         allow = read_allow(self.pane)
@@ -4265,6 +4291,94 @@ def selftest() -> int:
         os.kill = restart_real_kill
         time.sleep = restart_real_sleep
         restart_pid_path.unlink(missing_ok=True)
+
+    # 32. P1-GONE: exactly one GONE wake (status gone, via enqueue/flush/
+    # meter) when a pane drops out after ABSENT_TICKS retention; the
+    # persisted once-marker blocks repeats, clears on reappear so a
+    # second disappearance wakes again, and subset/empty snapshots
+    # never fire. Refresh stubs mimic _refresh's absent bookkeeping.
+    (OUT / "worker-gone.md").unlink(missing_ok=True)
+    gw, gw_sent = fake_watcher("gone1", {"worker-gone": 9, "worker-stay": 4}, {})
+    gw.meter_path = TMP / "meter.selftest-gone1.jsonl"
+    gw.meter_path.unlink(missing_ok=True)
+    gone_target, gone_filler = "w9:pGone", "w9:pStay"
+    gone_entry = {"name": "worker-gone", "status": "idle", "named": True}
+    stay_entry = {"name": "worker-stay", "status": "idle", "named": True}
+
+    def gw_snap(panes):
+        def _snap():
+            gw.panes = {pid: dict(entry) for pid, entry in panes.items()}
+        return _snap
+
+    gw.panes = {gone_target: dict(gone_entry), gone_filler: dict(stay_entry)}
+    gw.absent = {gone_target: ABSENT_TICKS + 1}
+    gw.refresh = gw_snap({gone_filler: stay_entry})
+    gw.reconcile()  # retention expired: the one GONE fires
+    gone_first_sent = len(gw_sent)
+    gone_payload_first = json.loads(gw.state_path.read_text()) if gw.state_path.exists() else {}
+    gw.panes = {gone_target: dict(gone_entry), gone_filler: dict(stay_entry)}
+    gw.refresh = gw_snap({gone_filler: stay_entry})
+    gw.reconcile()  # baseline re-lists it absent: marker blocks a repeat
+    gone_repeat_sent = len(gw_sent)
+    gw2, _gw2_sent = fake_watcher("gone1", {"worker-gone": 9}, {}, fresh=False)
+    gw2._load_state()
+    gw_loaded_gone = dict(gw2.gone)
+    gw.absent.pop(gone_target, None)
+    gw.refresh = gw_snap({gone_target: gone_entry, gone_filler: stay_entry})
+    gw.reconcile()  # reappears in the snapshot: marker clears, no wake
+    gone_reappear_sent = len(gw_sent)
+    gone_payload_cleared = json.loads(gw.state_path.read_text()) if gw.state_path.exists() else {}
+    gw.absent[gone_target] = ABSENT_TICKS + 1
+    gw.refresh = gw_snap({gone_filler: stay_entry})
+    gw.reconcile()  # second disappearance: second (and only) GONE again
+    try:
+        gone_meter = [json.loads(line) for line in gw.meter_path.read_text().splitlines() if line.strip()]
+    except OSError:
+        gone_meter = []
+    check("exactly one GONE per disappearance",
+          gone_first_sent == 1 and gone_repeat_sent == 1 and gone_reappear_sent == 1
+          and len(gw_sent) == 2
+          and all("worker-gone is gone" in message for message in gw_sent)
+          and gone_payload_first.get("gone") == {"worker-gone": gone_target}
+          and gw_loaded_gone == {"worker-gone": gone_target}
+          and gone_payload_cleared.get("gone") == {}
+          and gw.gone == {"worker-gone": gone_target}
+          and [row.get("status") for row in gone_meter if row.get("name") == "worker-gone"] == ["gone", "gone"],
+          f"first={gone_first_sent} repeat={gone_repeat_sent} reappear={gone_reappear_sent} "
+          f"total={len(gw_sent)} payload={gone_payload_first.get('gone')} loaded={gw_loaded_gone} "
+          f"cleared={gone_payload_cleared.get('gone')} meter={gone_meter}")
+    gw.state_path.unlink(missing_ok=True)
+    gw.meter_path.unlink(missing_ok=True)
+
+    subw, sub_sent = fake_watcher("gone-sub", {"worker-sub": 1, "worker-stay2": 2}, {})
+    subw.meter_path = TMP / "meter.selftest-gone-sub.jsonl"
+    subw.meter_path.unlink(missing_ok=True)
+    sub_target, sub_filler = "w9:pSub", "w9:pStay2"
+    sub_entry = {"name": "worker-sub", "status": "idle", "named": True}
+    sub_stay = {"name": "worker-stay2", "status": "idle", "named": True}
+    subw.panes = {sub_target: dict(sub_entry), sub_filler: dict(sub_stay)}
+    subw.absent = {sub_target: 1}
+
+    def sub_snap():
+        subw.panes = {sub_filler: dict(sub_stay)}
+
+    subw.refresh = sub_snap
+    subw.reconcile()  # subset snapshot, first absent tick: no GONE
+    sub_subset_sent = len(sub_sent)
+    subw.panes = {sub_target: dict(sub_entry), sub_filler: dict(sub_stay)}
+
+    def empty_snap():
+        subw.panes = {}
+        subw.last_snapshot_count = 0
+
+    subw.refresh = empty_snap
+    subw.reconcile()  # empty snapshot: defensive keep-baseline, no GONE
+    check("subset/empty snapshot no GONE: retention not expired, empty baseline kept",
+          sub_subset_sent == 0 and len(sub_sent) == 0 and not subw.gone
+          and set(subw.panes) == {sub_target, sub_filler},
+          f"subset={sub_subset_sent} sent={len(sub_sent)} gone={subw.gone} panes={sorted(subw.panes)}")
+    subw.state_path.unlink(missing_ok=True)
+    subw.meter_path.unlink(missing_ok=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
