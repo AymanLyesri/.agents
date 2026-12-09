@@ -2801,28 +2801,44 @@ def cmd_status(_args) -> int:
     else:
         print("watcher: not running  -> orq watch --restart")
 
-    rows = agent_rows(ws or None)
+    # Single snapshot: fetch once unscoped, partition locally by workspace.
+    all_rows = [row for row in agent_rows() if isinstance(row, dict)]
+    rows = [row for row in all_rows if not ws or row.get("workspace_id") == ws]
+    others = [row for row in all_rows if ws and row.get("workspace_id") != ws]
     listed = set(read_allow(pane)) if pane else set()
     registry = load_registry()
+    if not isinstance(registry, dict):
+        print(f"warning: registry is not an object ({type(registry).__name__}); treating as empty")
+        registry = {}
     stages = {}
+    skipped = 0
     for slug, record in registry.items():
-        for name in (record.get("agents") or {}):
+        if not isinstance(record, dict):
+            skipped += 1
+            continue
+        agents = record.get("agents")
+        if not isinstance(agents, dict):
+            continue
+        for name in agents:
             stages[name] = record.get("stage")
+    if skipped:
+        print(f"warning: skipped {skipped} non-dict registry record(s)")
     print("\nfamily:")
-    for row in sorted(rows, key=lambda item: item["name"]):
-        mark = "*" if row["pane_id"] in listed else " "
-        print(f" {mark} {row['name']:<28} {str(row.get('agent_status')):<8} "
-              f"{row['pane_id']:<8} {stages.get(row['name']) or '-'}")
+    for row in sorted(rows, key=lambda item: item.get("name") or ""):
+        name = row.get("name") or "-"
+        pane_id = row.get("pane_id") or "-"
+        mark = "*" if pane_id in listed else " "
+        print(f" {mark} {name:<28} {str(row.get('agent_status')):<8} "
+              f"{pane_id:<8} {stages.get(name) or '-'}")
     if not rows:
         print("  (none in this workspace)")
-    others = [row for row in agent_rows() if ws and row.get("workspace_id") != ws]
     if others:
         print(f"\nelsewhere ({len(others)} agent(s) in other workspaces):")
-        for row in sorted(others, key=lambda item: item["name"]):
-            print(f"   {row['name']:<28} {str(row.get('agent_status')):<8} "
-                  f"{row['pane_id']:<8} {row.get('workspace_id')}")
+        for row in sorted(others, key=lambda item: item.get("name") or ""):
+            print(f"   {(row.get('name') or '-'):<28} {str(row.get('agent_status')):<8} "
+                  f"{(row.get('pane_id') or '-'):<8} {row.get('workspace_id')}")
         print("  sweep them with: orq prune")
-    dead = listed - {row["pane_id"] for row in rows}
+    dead = listed - {row["pane_id"] for row in rows if row.get("pane_id")}
     if dead:
         print(f"\nstale watch entries: {len(dead)} (orq retire <slug>, or they are ignored)")
     print(f"\nregistry: {len(registry)} record(s) in {STATE}")
@@ -3937,6 +3953,45 @@ def selftest() -> int:
           _get_slug_err is not None and "invalid slug" in _get_slug_err
           and _set_slug_err is not None and "invalid slug" in _set_slug_err,
           f"get={_get_slug_err!r} set={_set_slug_err!r} (OrqError -> main exit 1)")
+
+    # 21c. P2-6 status: single snapshot + non-dict/missing-key records render.
+    _status_real = {name: globals()[name] for name in ("self_pane", "self_ws", "agent_rows", "load_registry")}
+    try:
+        _status_calls: list = []
+        _fake_rows = [
+            {"name": "worker-aaa1", "pane_id": "w1:p1", "workspace_id": "w1", "agent_status": "idle"},
+            {"name": "foreman-bbb2", "pane_id": "w2:p2", "workspace_id": "w2", "agent_status": "working"},
+            "junk-row",
+            {"name": "scout-ccc3"},
+        ]
+
+        def _fake_agent_rows(ws_arg=None):
+            _status_calls.append(ws_arg)
+            return list(_fake_rows)
+
+        globals()["self_pane"] = lambda: ""
+        globals()["self_ws"] = lambda: "w1"
+        globals()["agent_rows"] = _fake_agent_rows
+        globals()["load_registry"] = lambda: {
+            "aaa1": {"stage": "working", "agents": {"worker-aaa1": {"role": "worker"}}},
+            "bbb2": {"stage": "planning", "agents": {"foreman-bbb2": {"role": "foreman"}}},
+            "badstr": "not-a-dict",
+            "badnum": 42,
+            "missagents": {"stage": "legacy-x"},
+            "emptyrec": {},
+        }
+        _status_buf = io.StringIO()
+        with contextlib.redirect_stdout(_status_buf):
+            _status_rc = cmd_status(argparse.Namespace())
+        _status_out = _status_buf.getvalue()
+        check("mixed records render",
+              _status_rc == 0 and len(_status_calls) == 1
+              and "worker-aaa1" in _status_out and "working" in _status_out
+              and "foreman-bbb2" in _status_out and "scout-ccc3" in _status_out
+              and "skipped 2 non-dict" in _status_out,
+              f"rc={_status_rc} calls={_status_calls} out={_status_out!r}")
+    finally:
+        globals().update(_status_real)
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
     #     checks take the caller name as an argument, so no pane lookup is
