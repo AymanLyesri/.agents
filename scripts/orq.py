@@ -179,6 +179,10 @@ def dead_file(pane: str) -> Path:
     return control_file(f"watch-{pane_slug(pane)}.dead")
 
 
+def meter_file() -> Path:
+    return control_file("meter.jsonl")
+
+
 def read_allow(pane: str) -> list[str]:
     try:
         lines = list_file(pane).read_text().splitlines()
@@ -1552,6 +1556,7 @@ class Watcher:
         self.last_snapshot_count = 1  # unknown yet; 0 means the snapshot was empty
         self.absent: dict[str, int] = {}
         self.state_path = state_file(pane)
+        self.meter_path = meter_file()
         self.flush_at: float | None = None
         # Loaded v2 pending, validated against the first refresh snapshot
         # before joining self.pending (see _validate_restored_pending).
@@ -2028,14 +2033,36 @@ class Watcher:
     def others_working(self) -> bool:
         return any(entry["named"] and entry["status"] == "working" for entry in self.panes.values())
 
+    def meter_row(self, item: dict) -> None:
+        # No token/step field exists in any herdr row payload this code reads
+        # (agent_rows pass-through, snapshot agents, agent get): the only numeric
+        # source is state_change_seq, logged as seq — never relabelled as steps.
+        row = {"ts": time.time(), "name": item["name"], "status": item["status"],
+               "seq": item.get("seq"), "enq_wall": item.get("enq_wall")}
+        try:
+            with self.meter_path.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except OSError as error:
+            log(f"meter append failed for {item['name']}: {error}", self.pane)
+
     def flush(self) -> None:
         self.flush_at = None
         if not self.pending:
             return
-        items = [{"name": entry["name"], "status": entry["status"]}
-                 if isinstance(entry, dict) else {"name": name, "status": entry}
-                 for name, entry in self.pending.items()]
+        items = []
+        for name, entry in self.pending.items():
+            if isinstance(entry, dict):
+                items.append({"name": entry["name"], "status": entry["status"],
+                              "seq": entry.get("seq") if isinstance(entry.get("seq"), int) else None,
+                              "enq_wall": entry.get("enq_wall")
+                              if isinstance(entry.get("enq_wall"), (int, float)) else None})
+            else:
+                items.append({"name": name, "status": entry, "seq": None, "enq_wall": None})
+        # Cleared before delivery, so metering here fires exactly once per settle:
+        # immediate, held/coalesced, stall and restored pending all pass through.
         self.pending = {}
+        for item in items:
+            self.meter_row(item)
         if len(items) == 1:
             message, announced = self.compose_wake(items[0]["name"], items[0]["status"])
         else:
@@ -4014,6 +4041,55 @@ def selftest() -> int:
     finally:
         globals().update(doctor_real)
         shutil.rmtree(TMP / "selftest-doctor-agents", ignore_errors=True)
+
+    # P1-13: per-settle meter.jsonl. One row per flush (pending cleared first);
+    # no token/step field exists in herdr rows, so rows carry state_change_seq.
+    meter_path = meter_file()
+
+    def meter_rows() -> list[dict]:
+        try:
+            return [json.loads(line) for line in meter_path.read_text().splitlines() if line.strip()]
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    watcher.meter_path = meter_path
+    watcher.panes = {}
+    seqs["worker-meter"] = 4242
+    seed("w9:p70", "worker-meter", "working")
+    before_rows, before_sent = len(meter_rows()), len(sent)
+    watcher.ingest("w9:p70", "idle")
+    rows = meter_rows()
+    last = rows[-1] if rows else {}
+    check("meter.jsonl (new): settle appends exactly one parseable row (ts/name/status/seq)",
+          len(rows) == before_rows + 1 and len(sent) == before_sent + 1
+          and last.get("name") == "worker-meter" and last.get("status") == "idle"
+          and last.get("seq") == 4242 and isinstance(last.get("ts"), (int, float)),
+          f"rows {before_rows}->{len(rows)} last={last}")
+    watcher.ingest("w9:p70", "idle")  # same status: quiet, never re-enqueued
+    watcher.flush()  # pending already cleared by the first flush
+    check("meter.jsonl (new): duplicate settle/flush at same seq appends no second row",
+          len(meter_rows()) == before_rows + 1, f"rows={len(meter_rows())} (want {before_rows + 1})")
+    meter_dir = TMP / "meter.selftest-dir"
+    meter_dir.mkdir(exist_ok=True)
+    watcher.meter_path = meter_dir
+    seqs["worker-meter2"] = 777
+    seed("w9:p71", "worker-meter2", "working")
+    before_sent = len(sent)
+    try:
+        log_before = LOG.read_text(errors="replace")
+    except OSError:
+        log_before = ""
+    watcher.ingest("w9:p71", "idle")
+    try:
+        log_after = LOG.read_text(errors="replace")
+    except OSError:
+        log_after = ""
+    watcher.meter_path = meter_path
+    meter_dir.rmdir()
+    check("meter.jsonl (new): append failure WARNs and never blocks settle delivery",
+          len(sent) == before_sent + 1
+          and "meter append failed for worker-meter2" in log_after[len(log_before):],
+          f"sent {before_sent}->{len(sent)}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
