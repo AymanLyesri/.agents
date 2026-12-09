@@ -1802,17 +1802,31 @@ class Watcher:
         # self.absent) proves nothing about the child now.
         by_name = {entry["name"]: entry for pid, entry in self.panes.items()
                    if pid not in self.absent and entry.get("named") and entry.get("name")}
+        # Baseline (merged) panes include absent-retained entries: a child
+        # missing from this present snapshot but still in the baseline may
+        # just be a subset snapshot, so defer rather than drop (B-2).
+        baseline_names = {entry.get("name") for entry in self.panes.values()
+                          if entry.get("named") and entry.get("name")}
         valid: list[dict] = []
+        deferred: list[dict] = []
         for entry in entries:
             name = entry["name"]
             pane = by_name.get(name)
-            if name in self.pending or pane is None \
-                    or pane.get("status") not in ("idle", "done", "blocked"):
+            if name in self.pending:
+                continue
+            if pane is None:
+                if name in baseline_names:
+                    deferred.append(entry)
+                continue
+            if pane.get("status") not in ("idle", "done", "blocked"):
                 continue
             seq, current = entry.get("seq"), self.read_seq(name)
             if seq is not None and current is not None and current != seq:
                 continue
             valid.append(entry)
+        self._restored_pending = deferred
+        if deferred:
+            self._restored_flush_wall = flush_wall
         valid = valid[:MAX_PENDING]
         for entry in valid:
             self.pending[entry["name"]] = entry
@@ -1824,10 +1838,10 @@ class Watcher:
                 candidates.append(flush_wall)
             target_wall = min(candidates) if candidates else now_wall
             self.flush_at = now() + (target_wall - now_wall)  # past = fire on next timers
-        dropped = len(entries) - len(valid)
-        if dropped:
-            log(f"restored pending: kept {len(valid)}, dropped {dropped} (not settled at seq)",
-                self.pane)
+        dropped = len(entries) - len(valid) - len(deferred)
+        if dropped or deferred:
+            log(f"restored pending: kept {len(valid)}, dropped {dropped}, "
+                f"deferred {len(deferred)} (not settled at seq)", self.pane)
         self._save_state()
 
     def watched_ids(self) -> list[str]:
@@ -3355,6 +3369,47 @@ def selftest() -> int:
     check("working-dropped: seq mismatch / no longer settled at first refresh -> no fire",
           len(dw_sent) == 0 and not dw.pending, f"{len(dw_sent)} prompt(s), pending={list(dw.pending)}")
     dw.state_path.unlink(missing_ok=True)
+
+    # B-2: restored pending whose child is in baseline panes but absent from
+    # the present (subset) snapshot defers (kept in _restored_pending, not
+    # fired, not dropped) and fires when the child reappears present+settled.
+    # Refresh stub mimics _refresh merged/absent bookkeeping for the subset.
+    sub_now = time.time()
+    sub_base_b2 = {"w9:pSubB1": {"name": "worker-subb2", "status": "idle", "named": True},
+                   "w9:pSubB2": {"name": "worker-stayb2", "status": "idle", "named": True}}
+    (OUT / "worker-subb2.md").write_text("# worker-subb2\n\nsubset result\n")
+    subw_b2, sub_sent_b2 = fake_watcher("v2subb2", {"worker-subb2": 51}, sub_base_b2)
+    sub_present = {"now": False}
+
+    def sub_refresh_b2() -> None:
+        subw_b2.panes = {pid: dict(entry) for pid, entry in sub_base_b2.items()}
+        if sub_present["now"]:
+            subw_b2.absent = {}
+            subw_b2.last_snapshot_count = 2
+        else:
+            subw_b2.absent = {"w9:pSubB1": 1}
+            subw_b2.last_snapshot_count = 1
+
+    subw_b2.refresh = sub_refresh_b2
+    subw_b2.state_path.write_text(json.dumps({
+        "v": 2, "saved_wall": sub_now, "panes": sub_base_b2, "announced": {},
+        "pending": [{"name": "worker-subb2", "status": "idle", "enq_wall": sub_now - 5,
+                     "fire_wall": sub_now - 1, "seq": 51}],
+        "flush_wall": sub_now - 1, "stalls": {}, "family_at_hold": {}, "report_at_work": {}}))
+    subw_b2._load_state()
+    subw_b2.reconcile()
+    subw_b2.run_timers()
+    _b2_deferred = bool(subw_b2._restored_pending) and not subw_b2.pending and not sub_sent_b2
+    sub_present["now"] = True
+    subw_b2.reconcile()
+    subw_b2.run_timers()
+    subw_b2.run_timers()
+    check("restored-pending subset-deferred then fires on reappear (B-2)",
+          _b2_deferred and len(sub_sent_b2) == 1 and "worker-subb2" in sub_sent_b2[0]
+          and not subw_b2._restored_pending,
+          f"deferred={_b2_deferred} sent={len(sub_sent_b2)} restored={bool(subw_b2._restored_pending)}")
+    (OUT / "worker-subb2.md").unlink(missing_ok=True)
+    subw_b2.state_path.unlink(missing_ok=True)
 
     age_now = time.time()
     age_panes = {"w9:pAge": {"name": "worker-age", "status": "idle", "named": True}}
