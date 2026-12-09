@@ -1836,7 +1836,10 @@ class Watcher:
             if pane.get("status") not in ("idle", "done", "blocked"):
                 continue
             seq, current = entry.get("seq"), self.read_seq(name)
-            if seq is not None and current is not None and current != seq:
+            if seq is not None and current is None:
+                deferred.append(entry)  # B-6: seq unknown, not a positive match
+                continue
+            if seq is not None and current != seq:
                 continue
             valid.append(entry)
         self._restored_pending = deferred
@@ -3430,6 +3433,33 @@ def selftest() -> int:
           f"deferred={_b2_deferred} sent={len(sub_sent_b2)} restored={bool(subw_b2._restored_pending)}")
     (OUT / "worker-subb2.md").unlink(missing_ok=True)
     subw_b2.state_path.unlink(missing_ok=True)
+
+    # B-6: stored seq present but current seq unknown (read_seq None) defers;
+    # fires only on a positive seq match.
+    seq_now = time.time()
+    seq_panes_b6 = {"w9:pSeqB6": {"name": "worker-seqb6", "status": "idle", "named": True}}
+    seq_map_b6: dict = {}
+    (OUT / "worker-seqb6.md").write_text("# worker-seqb6\n\nseq result\n")
+    seqw_b6, seq_sent_b6 = fake_watcher("v2seqb6", seq_map_b6, seq_panes_b6)
+    seqw_b6.state_path.write_text(json.dumps({
+        "v": 2, "saved_wall": seq_now, "panes": seq_panes_b6, "announced": {},
+        "pending": [{"name": "worker-seqb6", "status": "idle", "enq_wall": seq_now - 5,
+                     "fire_wall": seq_now - 1, "seq": 61}],
+        "flush_wall": seq_now - 1, "stalls": {}, "family_at_hold": {}, "report_at_work": {}}))
+    seqw_b6._load_state()
+    seqw_b6.reconcile()
+    seqw_b6.run_timers()
+    _b6_deferred = bool(seqw_b6._restored_pending) and not seqw_b6.pending and not seq_sent_b6
+    seq_map_b6["worker-seqb6"] = 61
+    seqw_b6.reconcile()
+    seqw_b6.run_timers()
+    seqw_b6.run_timers()
+    check("restored seq-unknown deferred then fires on known match (B-6)",
+          _b6_deferred and len(seq_sent_b6) == 1 and "worker-seqb6" in seq_sent_b6[0]
+          and not seqw_b6._restored_pending,
+          f"deferred={_b6_deferred} sent={len(seq_sent_b6)} restored={bool(seqw_b6._restored_pending)}")
+    (OUT / "worker-seqb6.md").unlink(missing_ok=True)
+    seqw_b6.state_path.unlink(missing_ok=True)
 
     age_now = time.time()
     age_panes = {"w9:pAge": {"name": "worker-age", "status": "idle", "named": True}}
