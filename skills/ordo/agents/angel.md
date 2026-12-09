@@ -70,7 +70,8 @@ Before routing a substantive ask, grill until the scope is confirmed:
 - Skip for trivial asks or "just do it". If the message already carries goal +
   done-command + boundaries, confirm in one line and go.
 - Look first: `orq registry get <slug>` (registry slug lookup) + one inline
-  `rtk rg`; never spawn a scout for intake.
+  `rtk rg`; spawn a scout for intake only as L1 (Exceptions: up to 2 read-only
+  scouts pre-confirmation).
 - Ask with the interactive question tool, never a printed numbered list in
   chat: one call, up to 5 questions, most plan-changing first, single-select
   unless parts are genuinely independent. My default is the first option,
