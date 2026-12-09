@@ -724,6 +724,28 @@ def cmd_spawn(args) -> int:
             time.sleep(1)
         else:
             raise OrqError(f"start failed: {last[:300]}")
+
+        existing = read_allow(require_pane())
+        if pane_id not in existing:
+            with list_file(require_pane()).open("a") as handle:
+                handle.write(f"{pane_id}\n")
+        # The watcher drops a settle only when a record exists whose stage is
+        # not live (`record is not None` in retired_family); spawn writes
+        # stage=working so this family is explicitly live, not merely no-record.
+        # A slice (`3dchart-2`) is the same family: its record is the family's,
+        # and its agent lives in that record's agents map under the full name.
+        family = re.sub(r"-\d+$", "", slug)
+
+        def mutate(registry):
+            record = registry.setdefault(family, {"task": "", "created": iso()})
+            record["stage"] = "working"
+            record.setdefault("agents", {})[name] = {"role": role}
+            if role == "foreman" and getattr(args, "no_scope", None):
+                record["no_scope_reason"] = args.no_scope
+                if slug != family and isinstance(registry.get(slug), dict):
+                    registry[slug]["no_scope_reason"] = args.no_scope
+
+        registry_update(mutate)
     except Exception:
         try:
             if pane_id:
@@ -742,30 +764,6 @@ def cmd_spawn(args) -> int:
         except Exception:
             pass
         raise
-
-    existing = read_allow(require_pane())
-    if pane_id not in existing:
-        with list_file(require_pane()).open("a") as handle:
-            handle.write(f"{pane_id}\n")
-    # The watcher drops a settle from any family the registry does not mark live,
-    # so spawn has to write the record it is about to depend on.
-    # A slice (`3dchart-2`) is the same family: its record is the family's,
-    # and its agent lives in that record's agents map under the full name.
-    family = re.sub(r"-\d+$", "", slug)
-
-    def mutate(registry):
-        record = registry.setdefault(family, {"task": "", "created": iso()})
-        record["stage"] = "working"
-        record.setdefault("agents", {})[name] = {"role": role}
-        if role == "foreman" and getattr(args, "no_scope", None):
-            record["no_scope_reason"] = args.no_scope
-            if slug != family and isinstance(registry.get(slug), dict):
-                registry[slug]["no_scope_reason"] = args.no_scope
-
-    try:
-        registry_update(mutate)
-    except OrqError as error:
-        print(f"registry: {error}")
     print(f"spawned {name} pane={pane_id}")
     print(ensure_watcher(require_pane()))
     tab = os.environ.get("HERDR_TAB_ID")
@@ -3657,6 +3655,93 @@ def selftest() -> int:
         sys.stdin = real_stdin
         shutil.rmtree(bbriefs, ignore_errors=True)
         shutil.rmtree(bout, ignore_errors=True)
+
+    # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
+    #     OrqError exit 1 via main, no "spawned" print; success control.
+    spawn9_real = {name: globals()[name] for name in
+                   ("caller_role", "caller_name", "agent_rows", "role_model",
+                    "require_pane", "run", "herdr_json", "delete_session",
+                    "registry_update", "ensure_watcher", "TMP", "LEGACY")}
+    s_tmp = TMP / "selftest-spawn-p19-tmp"
+    sstate: dict = {}
+
+    def s_run(cmd, timeout=60, cwd=None):
+        sstate["run"].append(list(cmd))
+        if cmd and cmd[0] == "opencode":
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"sessionID": "stub-sid"}', stderr="")
+        if cmd[:3] == ["herdr", "agent", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"result": {"agent": {"name": "x"}}}', stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    def s_herdr(*a, **_k):
+        sstate["herdr"].append(a)
+        if a[:2] == ("pane", "split"):
+            return {"result": {"pane": {"pane_id": "w9:pNew"}}}
+        return {"result": {"move_result": {"pane_id": "w9:pNew"}}}
+
+    def s_registry_fail(_mutate):
+        sstate["registry_calls"] += 1
+        raise OrqError("registry unwritable: stubbed")
+
+    def s_registry_ok(mutate):
+        sstate["registry_calls"] += 1
+        data: dict = {}
+        mutate(data)
+        sstate["registry_data"] = data
+
+    def s_setup(ok):
+        shutil.rmtree(s_tmp, ignore_errors=True)
+        s_tmp.mkdir(parents=True, exist_ok=True)
+        sstate.clear()
+        sstate.update(run=[], herdr=[], deleted=[], watched=[], registry_calls=0, registry_data=None)
+        globals()["registry_update"] = s_registry_ok if ok else s_registry_fail
+
+    try:
+        globals().update({
+            "caller_role": lambda: None,
+            "caller_name": lambda: None,
+            "agent_rows": lambda *a, **k: [],
+            "role_model": lambda role: "stub-model",
+            "require_pane": lambda: "w9:pOwn",
+            "run": s_run,
+            "herdr_json": s_herdr,
+            "delete_session": lambda session: sstate["deleted"].append(session) or True,
+            "ensure_watcher": lambda pane: sstate["watched"].append(pane) or "watcher stub",
+            "TMP": s_tmp,
+            "LEGACY": s_tmp,
+        })
+
+        s_setup(ok=False)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc_fail = main(["spawn", "worker", "ordofix"])
+        closed = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "close"]]
+        allow_left = read_allow("w9:pOwn")
+        check("registry-write failure -> cleanup + exit1, no spawned-on-failure print",
+              rc_fail == 1 and "spawned" not in out.getvalue()
+              and "spawned" not in err.getvalue()
+              and "registry unwritable: stubbed" in err.getvalue()
+              and closed == [["herdr", "pane", "close", "w9:pNew"]]
+              and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
+              and allow_left == [] and sstate["watched"] == []
+              and sstate["registry_calls"] == 1,
+              f"rc={rc_fail} out={out.getvalue()!r} err={err.getvalue().strip()!r} "
+              f"closed={closed} deleted={sstate['deleted']} allow={allow_left}")
+
+        s_setup(ok=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_spawn_ok = main(["spawn", "worker", "ordofix"])
+        reg = (sstate["registry_data"] or {}).get("ordofix", {})
+        check("spawn success control: registry-ok prints spawned, watcher ensured, pane allowed",
+              rc_spawn_ok == 0 and "spawned worker-ordofix pane=w9:pNew" in out.getvalue()
+              and sstate["watched"] == ["w9:pOwn"] and read_allow("w9:pOwn") == ["w9:pNew"]
+              and reg.get("stage") == "working"
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
+              f"rc={rc_spawn_ok} out={out.getvalue().strip()!r} reg={reg}")
+    finally:
+        globals().update(spawn9_real)
+        shutil.rmtree(s_tmp, ignore_errors=True)
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
