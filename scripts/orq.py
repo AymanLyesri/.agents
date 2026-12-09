@@ -246,6 +246,10 @@ def watcher_dead(pane: str) -> str | None:
 
 # --- registry ---------------------------------------------------------------
 
+# Canonical stages, SKILL.md:86-87: planning -> working -> review ->
+# shipped | abandoned | retired. Warn-on-write only; reads never warn/refuse.
+STAGES = ("planning", "working", "review", "shipped", "abandoned", "retired")
+
 
 def load_registry() -> dict:
     try:
@@ -297,11 +301,18 @@ def registry_update(mutate):
     """Run mutate(data) under the registry lock; save only if mutate returns. Returns mutate's result."""
     with registry_lock():
         data = load_registry()
+        before = {slug: (rec.get("stage") if isinstance(rec, dict) else None)
+                  for slug, rec in data.items()}
         result = mutate(data)
         try:
             save_registry(data)
         except OSError as error:
             raise OrqError(f"registry unwritable: {STATE}: {error}") from error
+        for slug, rec in data.items():
+            stage = rec.get("stage") if isinstance(rec, dict) else None
+            if isinstance(rec, dict) and stage not in STAGES and stage != before.get(slug):
+                print(f"orq: warning: stage {stage!r} for {slug} is not a canonical stage "
+                      f"{STAGES}; written anyway (warn-on-write only)", file=sys.stderr)
         return result
 
 
@@ -3828,6 +3839,26 @@ def selftest() -> int:
         reuse_marker.unlink(missing_ok=True)
         set_field("acceptance_cmd", json.dumps("true"))
         verify_now()
+
+        # P2-6 stage enum: warn-on-write only (canonical list at SKILL.md:86-87).
+        _stage_warn = io.StringIO()
+        with contextlib.redirect_stderr(_stage_warn):
+            set_field("stage", json.dumps("dropped_unmeasurable"))
+        _stage_after = load_registry()["gatefix"]["stage"]
+        _legacy_data = load_registry()
+        _legacy_data["gatefix"]["stage"] = "second-pass (coverage)"
+        save_registry(_legacy_data)  # legacy on-disk record, bypasses write path
+        _legacy_loaded = load_registry()["gatefix"]["stage"]
+        _get_buf = io.StringIO()
+        with contextlib.redirect_stdout(_get_buf):
+            cmd_registry_get(argparse.Namespace(slug="gatefix", key="stage"))
+        check("legacy off-enum record still loads; off-enum write warns but succeeds",
+              _stage_after == "dropped_unmeasurable" and "warning" in _stage_warn.getvalue()
+              and "dropped_unmeasurable" in _stage_warn.getvalue()
+              and _legacy_loaded == "second-pass (coverage)"
+              and "second-pass" in _get_buf.getvalue(),
+              f"warn={_stage_warn.getvalue().strip()!r} after={_stage_after!r} legacy={_legacy_loaded!r}")
+        set_field("stage", '"working"')
     finally:
         globals()["STATE"] = real_state
         globals()["refuse_leaf"] = real_refuse
