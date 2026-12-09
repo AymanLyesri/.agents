@@ -422,6 +422,11 @@ def _timeout_arg(text: str) -> int:
 
 def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
     """None iff shipped is allowed; cur_head/cur_dirty must be rechecked at gate time."""
+    # acceptance_cmd is checked here, at shipped mutate -- never at load, so
+    # legacy records with an empty/missing acceptance_cmd still load/get fine.
+    cmd = record.get("acceptance_cmd")
+    if not isinstance(cmd, str) or not cmd:
+        return "acceptance_cmd missing/empty; set acceptance_cmd and re-run orq verify"
     ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
     if ver.get("exit") != 0:
         return f"verify exit={ver.get('exit')!r}"
@@ -429,8 +434,7 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
         return "verify timed_out missing; re-run orq verify"
     if ver.get("timed_out"):
         return f"verify timed out after {ver.get('timeout_s')!r}s"
-    cmd = record.get("acceptance_cmd")
-    if not isinstance(cmd, str) or not cmd or ver.get("cmd") != cmd:
+    if ver.get("cmd") != cmd:
         return "verify cmd missing or != acceptance_cmd; re-run orq verify"
     if ver.get("dirty") or cur_dirty:
         return f"dirty tree (verify dirty={ver.get('dirty')!r} now={cur_dirty!r})"
@@ -3859,6 +3863,31 @@ def selftest() -> int:
               and "second-pass" in _get_buf.getvalue(),
               f"warn={_stage_warn.getvalue().strip()!r} after={_stage_after!r} legacy={_legacy_loaded!r}")
         set_field("stage", '"working"')
+
+        # P2-6 acceptance_cmd: empty/missing refused at shipped mutate, loads fine.
+        def _empty_acc(data):
+            data["gatefix"]["acceptance_cmd"] = ""
+            data["gatefix"]["stage"] = "working"
+        registry_update(_empty_acc)
+        _acc_loaded = load_registry()["gatefix"].get("acceptance_cmd")
+        _acc_get_buf = io.StringIO()
+        with contextlib.redirect_stdout(_acc_get_buf):
+            cmd_registry_get(argparse.Namespace(slug="gatefix", key="acceptance_cmd"))
+        _acc_reason = try_shipped()
+
+        def _del_acc(data):
+            data["gatefix"].pop("acceptance_cmd", None)
+            data["gatefix"]["stage"] = "working"
+        registry_update(_del_acc)
+        _acc_missing_reason = try_shipped()
+        check("empty acceptance_cmd refused at mutate, loads fine",
+              _acc_loaded == "" and '""' in _acc_get_buf.getvalue()
+              and _acc_reason is not None and "set acceptance_cmd" in _acc_reason and "re-run" in _acc_reason
+              and _acc_missing_reason is not None and "set acceptance_cmd" in _acc_missing_reason
+              and load_registry()["gatefix"]["stage"] != "shipped",
+              f"loaded={_acc_loaded!r} reason={_acc_reason!r} missing_reason={_acc_missing_reason!r}")
+        set_field("acceptance_cmd", json.dumps("true"))
+        verify_now()
     finally:
         globals()["STATE"] = real_state
         globals()["refuse_leaf"] = real_refuse
