@@ -91,8 +91,8 @@ Before routing a substantive ask, grill until the scope is confirmed:
   then write the confirmed scope card in ONE call before any dispatch:
   `orq registry set <slug> scope '{"goal": "...", "non_goals": [], "acceptance": "<done-command> + <expected green>", "boundaries": [], "parts": [], "assumptions": []}'`.
   It becomes the Decisions section of the foreman's brief. Set `acceptance_cmd`
-  (runnable top-level JSON string) and `green` (prose, top-level) separately;
-  legacy `scope.acceptance` prose still parses via `orq registry get` but is
+  (runnable top-level JSON string) separately; legacy `scope.acceptance`
+  prose still parses via `orq registry get` but is
   never run — `orq verify <slug>` runs `acceptance_cmd` and gates `shipped`.
 
 ## Orchestrator
