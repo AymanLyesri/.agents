@@ -1928,13 +1928,14 @@ class Watcher:
                 line = (f"- {item['name']} {item['status']} - {report['path']} "
                         f"({max(1, round(report['bytes'] / 1024))} KiB): "
                         f"\"{self.first_line(report['head'])[:160]}\"")
-                announced.append((item["name"], report["mtime"]))
             else:
                 line = (f"- {item['name']} {item['status']} - no report file; "
                         f"herdr agent read {item['name']} --lines 40")
             if used + len(line) > BATCH_CAP:
                 dropped += 1
                 continue
+            if report:
+                announced.append((item["name"], report["mtime"]))
             used += len(line) + 1
             lines.append(line)
         if dropped:
@@ -3012,6 +3013,32 @@ def selftest() -> int:
     wait(0.3)
     check("an announced report is not announced twice", len(sent) == first, f"{len(sent) - first} prompt(s)")
     (OUT / "foreman-report2.md").unlink(missing_ok=True)
+
+    # 14b. P1-F2: BATCH_CAP is 1800 chars; a settle dropped by the cap is not
+    # announced, so a later compose can still deliver it.
+    cap_names = [f"worker-cap{i:02d}" for i in range(10)]
+    for cap_name in cap_names:
+        (OUT / f"{cap_name}.md").write_text(f"{cap_name} " + "x" * 200 + "\n\nbody\n")
+    cap_items = [{"name": cap_name, "status": "done"} for cap_name in cap_names]
+    cap_msg, cap_announced = watcher.compose_batch(cap_items)
+    cap_included = [n for n in cap_names if f"- {n} " in cap_msg]
+    cap_dropped = [n for n in cap_names if n not in cap_included]
+    cap_chars = sum(len(line) for line in cap_msg.splitlines()
+                    if line.startswith("- worker-cap"))
+    cap_retry_msg, cap_retry_announced = (
+        watcher.compose_batch([{"name": cap_dropped[0], "status": "done"}])
+        if cap_dropped else ("", []))
+    cap_mtime = watcher.report_head(cap_dropped[0])["mtime"] if cap_dropped else None
+    check("cap-dropped settle not in announced; BATCH_CAP chars not count",
+          bool(cap_dropped) and len(cap_included) > 3 and cap_chars > 1200
+          and [n for n, _ in cap_announced] == cap_included
+          and all(n not in dict(cap_announced) for n in cap_dropped)
+          and cap_retry_announced == [(cap_dropped[0], cap_mtime)]
+          and f"- {cap_dropped[0]} " in cap_retry_msg,
+          f"included={len(cap_included)} dropped={cap_dropped} chars={cap_chars} "
+          f"announced={[n for n, _ in cap_announced]} retry_announced={cap_retry_announced}")
+    for cap_name in cap_names:
+        (OUT / f"{cap_name}.md").unlink(missing_ok=True)
 
     # 15. a wake that cannot be delivered is kept, not dropped.
     watcher.inbox_path.unlink(missing_ok=True)
