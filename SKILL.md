@@ -278,8 +278,9 @@ For every task the user gives you:
 0. **Intake gate - scope confirmed before anything is dispatched.** Skip for
    trivial asks or "just do it". If the message already carries goal +
    done-command + boundaries, confirm in one line and go. Otherwise look first
-   (`orq registry get <slug>` + one inline `rtk rg`; never spawn a scout for
-   intake), then ask interactively with the OpenCode question tool — never a
+   (`orq registry get <slug>` + one inline `rtk rg`; spawn a scout for intake
+   only as L1 under Exceptions — up to 2 read-only scouts pre-confirmation),
+   then ask interactively with the OpenCode question tool — never a
    printed numbered list in chat: one call, up to 5 questions,
    most plan-changing first, single-select unless parts are genuinely
    independent, each with Angel's default as the first option labelled
@@ -773,7 +774,7 @@ Inline — nothing spawned:
   shipped.
 
 Angel-spawned leaf:
-- L1 intake lookup: a read-only scout pre-confirmation (see P1-1), used to
+- L1 intake lookup: up to 2 read-only scouts pre-confirmation, used to
   check the registry and one inline lookup before scope is confirmed.
 - L2 blocked/dead foreman: if the foreman is blocked or his pane is dead,
   Angel dispatches a leaf directly.
