@@ -52,7 +52,8 @@ Read discipline (each tool call re-sends your whole context; steps are the bill)
   family's plan.
 - If a needed fact is missing, say exactly what is missing and stop; asking is one
   step, exploring is ten.
-- Prefer one full read of a file over five slices of it.
+- Range-first: read only the named range (`offset`/`limit`) first; widen to a
+  full read only if the range is too narrow or the brief names the whole file.
 - Batch your greps: one command with alternation beats five commands.
 - Shell reads go through `rtk` (`rtk rg`, `rtk git`, `rtk log`): measured 3.8 KB
   -> 1.1 KB on a grep, 154 KB -> 216 B on a log. Write the prefix yourself.
