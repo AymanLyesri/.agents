@@ -677,12 +677,10 @@ you can see what it did not look at. Where it says `recalled`, go measure.
 
 ## Briefs
 
-A brief is a file, not a message. Compose it, then hand it to `orq brief <role> <slug>`
-(stdin); briefs live at the path `orq brief` prints, and dispatch the path; the body then
-costs you about 76 bytes, path-dependent (audit-measured), per turn instead of
-its own size. `orq brief` allocates the file and
-appends the report section below, so the convention never has to be remembered at
-dispatch time.
+A brief is a file, not a message (see Dispatch). Compose it for
+`orq brief <role> <slug>` (stdin); the dispatched path costs you
+about 76 bytes, path-dependent (audit-measured), per turn instead of its own
+size.
 
 A brief is not a vibe. Give the agent three parts:
 
@@ -750,8 +748,8 @@ mid-commit, land the tail yourself.
 ## Review
 
 The foreman dispatches `reviewer-<slug>` and owns the findings.
-Angel does not dispatch reviewers. The foreman sends the pack's path, not the diff's
-text: `orq reviewpack <slug> [rev]` writes the change to the review path
+Angel does not dispatch reviewers. For the pack he follows Cost discipline
+rule 2: `orq reviewpack <slug> [rev]` writes the change to the review path
 `orq reviewpack` prints, and he dispatches
 `"Read <the review path orq reviewpack printed> ..."` so the diff stays in
 the reviewer's session and never in Angel's. Ask for correctness, security
