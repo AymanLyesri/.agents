@@ -6,9 +6,6 @@ permissions:
   - action: edit
     resource: "*"
     effect: deny
-  - action: skill
-    resource: ponytail
-    effect: allow
   - action: shell
     resource: "ls *"
     effect: deny
@@ -74,7 +71,7 @@ Use it only when all of these hold:
 3. the index is not older than the work you are describing.
 
 ```bash
-ls -d .codegraph && codegraph explore "<symbol names or the question>"
+rtk ls -d .codegraph && codegraph explore "<symbol names or the question>"
 ```
 
 Always state the index age in your facts (`measured`: newest commit vs the
@@ -85,8 +82,6 @@ and say so when a quoted line no longer matches.
 For "what is the exact type / route / class name / command", read the file. Grep
 and a read are exact; a stale index is confidently wrong, which is the one thing
 your output must never be.
-
-The `ponytail` skill is allowed for this role but does not apply here: a scout gathers facts and changes nothing, so least-code is not a dimension of your output.
 
 ## Tools
 
