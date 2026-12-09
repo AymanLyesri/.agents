@@ -383,7 +383,8 @@ Same job class: planner ~8x apart (403,856 vs 49,372), reviewer ~1.7x apart (281
    turns a planning turn into a few steps. A brief that says "look around" turns
    it into twenty. If you cannot supply a dossier, send the scout first - it is
    cheaper than the planner's exploration.
-2. **The reviewer gets the diff, not the tree.** Paste the change and the exact
+2. **The reviewer gets the diff, not the tree.**
+   Send reviewer pack's path (orq reviewpack), never diff text, and the exact
    questions; forbid dependency source, other families' plans, and "understand
    the codebase" greps. If it needs a snippet you did not send, it asks.
 3. **Reset between slices.** A role that has carried two or more slices is
