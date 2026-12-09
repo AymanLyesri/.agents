@@ -693,9 +693,13 @@ warns on low refs and never blocks.
 If a plan disagrees with the code, correct it and name each correction. If the
 decisions no longer fit one page, split the slice.
 
-A reused agent already holds the thread: brief the delta and name what is
-settled. Do not replay the plan to an agent that wrote it - that is how a
-follow-up turns into a re-litigation.
+A reused agent already holds the thread: brief the delta only, in a capped
+settled paragraph. Do not replay the plan to an agent that wrote it - that is
+how a follow-up turns into a re-litigation.
+
+> **Settled so far** (one page at most, five fields, no tool output or logs):
+> *Decisions taken*; *Facts* (one `path:line` each); *Acceptance status*
+> (command, last result); *Open risks and unknowns*; *Tried and failed*.
 
 ## Ownership and depth
 
