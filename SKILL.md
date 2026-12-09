@@ -260,7 +260,9 @@ shared part is finished first and handed down as a fact.
 5. **Cap: three foremen at once** — one Angel, three foremen, their crews. Past
    that the panes stop being readable and the machine thrashes. The rest wait for
    a settle; tell the user they are queued. Queuing *across* families is your
-   call, never a busy child's.
+   call, never a busy child's. The cap stays 3 until measured (POLICY, pending
+   E6); any Tier W/R numbers are POLICY labels pending that measurement, not
+   exact targets.
 6. **You land them in the order you chose, not the order they finished.** Each
    foreman returns a branch, a diff and the evidence; you merge one at a time
    against green.
@@ -667,6 +669,9 @@ A brief is not a vibe. Give the agent three parts:
    column names, units. Facts, not summaries.
 3. **Boundaries** - files the agent owns and must not touch, services it must
    not restart, the scratch directory for writes. Live data is read-only.
+
+Every brief carries `lands:` and `seam-owner:` headers: what lands, and who
+owns the seam the slice touches.
 
 Mark each fact **measured at a commit** or **recalled**. A recalled fact goes
 stale and the child cannot tell. Where a brief disagrees with the artifact, the
