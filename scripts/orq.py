@@ -83,6 +83,7 @@ QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
 QUIET_ROUNDS = 4
 MAX_PENDING = 6
 STATE_MAX_AGE_S = 6 * 3600  # policy: v2 persisted keys older than this are ignored on load
+LOG_ROTATE_BYTES = 10 * 1024 * 1024  # policy: rotate LOG past 10MB to a single .1 backup
 BATCH_CAP = 1800
 OUTBOX_BACKOFF_BASE_S = 5.0  # policy: first outbox retry delay, doubles per failed attempt
 OUTBOX_BACKOFF_CAP_S = 60.0  # policy: outbox retry delay cap
@@ -113,6 +114,11 @@ def now() -> float:
 def log(line: str, pane: str | None = None) -> None:
     try:
         LOG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if LOG.stat().st_size > LOG_ROTATE_BYTES:  # policy: >10MB, single .1
+                LOG.replace(Path(str(LOG) + ".1"))
+        except OSError:
+            pass  # rotation failure dropped silently; append below unaffected
         with LOG.open("a") as handle:
             handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.000Z [{pane or '-'}] {line}\n")
     except OSError:
@@ -1802,14 +1808,17 @@ class Watcher:
             tmp = self.state_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload))
             tmp.replace(self.state_path)
-        except (OSError, TypeError, ValueError):
-            pass
+        except (OSError, TypeError, ValueError) as error:
+            log(f"WARN state save failed: {error}", self.pane)  # log() swallows its own OSError
 
     def _load_state(self) -> None:
         try:
             payload = json.loads(self.state_path.read_text())
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            return
+        except FileNotFoundError:
+            return  # first start: no state yet, not a failure
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+            log(f"WARN state load failed: {error}", self.pane)
+            return  # defaults stand (existing tolerance)
         if not isinstance(payload, dict):
             return
         panes = payload.get("panes")
@@ -5315,6 +5324,87 @@ def selftest() -> int:
             os.environ["HERDR_WATCH_HOLD_MAX_MS"] = _hold_env_old
     check("HERDR_WATCH_HOLD_MAX_MS env: 0/valid honored, invalid/negative -> 120s policy default",
           _env_ok, "120000->120 0->0 45000->45 unset/bogus/-5/1.5->120")
+
+    # 34. P2-6 log rotation (>10MB policy, single .1, failure swallowed) and
+    #     save/load failure WARN logging (no crash, defaults stand).
+    _real_log34 = globals()["LOG"]
+    rot_log = TMP / "herdr-watch.selftest-rotate.log"
+    rot_log.write_bytes(b"ROTATE-MARKER\n" + b"x" * LOG_ROTATE_BYTES)
+    Path(str(rot_log) + ".1").write_text("old backup\n")
+    globals()["LOG"] = rot_log
+    try:
+        log("after-rotate-marker", "w9:pSelf")
+    finally:
+        globals()["LOG"] = _real_log34
+    rot_backup = Path(str(rot_log) + ".1")
+    rot_backup_head = rot_backup.read_bytes()[:32] if rot_backup.exists() else b""
+    rot_fresh = rot_log.read_text(errors="replace") if rot_log.exists() else ""
+    rot_ok = (rot_backup.exists() and rot_backup.stat().st_size > LOG_ROTATE_BYTES
+              and rot_backup_head.startswith(b"ROTATE-MARKER")
+              and "after-rotate-marker" in rot_fresh and "ROTATE-MARKER" not in rot_fresh
+              and rot_log.stat().st_size < LOG_ROTATE_BYTES)
+    rot_log.unlink(missing_ok=True)
+    rot_backup.unlink(missing_ok=True)
+    # Rotation failure (.1 is a directory): dropped silently, append lands.
+    rot2_log = TMP / "herdr-watch.selftest-rotate2.log"
+    rot2_log.write_bytes(b"ROTATE2-MARKER\n" + b"y" * LOG_ROTATE_BYTES)
+    Path(str(rot2_log) + ".1").mkdir(exist_ok=True)
+    globals()["LOG"] = rot2_log
+    rot2_raised = None
+    try:
+        log("after-rotate2-marker", "w9:pSelf")
+    except Exception as error:  # noqa: BLE001 - asserted below
+        rot2_raised = error
+    finally:
+        globals()["LOG"] = _real_log34
+    rot2_ok = (rot2_raised is None and rot2_log.exists()
+               and "after-rotate2-marker" in rot2_log.read_text(errors="replace"))
+    rot2_log.unlink(missing_ok=True)
+    Path(str(rot2_log) + ".1").rmdir()
+
+    sfw, _sfw_sent = fake_watcher("savefail", {}, {})
+    sf_blocker = TMP / "selftest-savefail-blocker"
+    sf_blocker.write_text("not a directory\n")
+    sfw.state_path = sf_blocker / "state.json"
+    try:
+        _log_before34 = LOG.read_text(errors="replace")
+    except OSError:
+        _log_before34 = ""
+    sf_raised = None
+    try:
+        sfw._save_state()
+    except Exception as error:  # noqa: BLE001 - asserted below
+        sf_raised = error
+    try:
+        _log_after34 = LOG.read_text(errors="replace")
+    except OSError:
+        _log_after34 = ""
+    sf_ok = sf_raised is None and "WARN state save failed" in _log_after34[len(_log_before34):]
+    sf_blocker.unlink(missing_ok=True)
+
+    lfw, _lfw_sent = fake_watcher("loadfail", {}, {})
+    lfw.state_path.write_text("not json{{")
+    try:
+        _log_before34b = LOG.read_text(errors="replace")
+    except OSError:
+        _log_before34b = ""
+    lf_raised = None
+    try:
+        lfw._load_state()
+    except Exception as error:  # noqa: BLE001 - asserted below
+        lf_raised = error
+    try:
+        _log_after34b = LOG.read_text(errors="replace")
+    except OSError:
+        _log_after34b = ""
+    lf_ok = (lf_raised is None and lfw.panes == {} and lfw.announced == {}
+             and "WARN state load failed" in _log_after34b[len(_log_before34b):])
+    lfw.state_path.unlink(missing_ok=True)
+    check(">10MB rotates once; save/load failure logged not swallowed",
+          rot_ok and rot2_ok and sf_ok and lf_ok,
+          f"rotate_ok={rot_ok} rotate_fail_swallowed={rot2_ok} "
+          f"save_logged={sf_ok} ({sf_raised!r}) load_logged={lf_ok} ({lf_raised!r}) "
+          f"limit={LOG_ROTATE_BYTES}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
