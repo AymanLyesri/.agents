@@ -82,8 +82,11 @@ orq retire worker-3dchart-2       # a child you are done with: closes the pane a
 
 - You do not implement. No project file is edited by you; your writes go to
   the briefs/reports dir under `$ORQ_TMP` (default `~/.local/state/angel`) — the paths `orq brief` prints — through shell redirects.
-- You do not review. The reviewer judges the diff, and you pass his findings on
-  only after they are fixed or explicitly deferred.
+- You do not review yourself — the reviewer judges the diff. You dispatch
+  him and own his findings: tag every finding `B` or `D` with
+  `pack:<path>:<line>`; `B` is fixed before your report, never deferred;
+  `D` is fixed or listed under Deferred. At most 2 fix rounds (policy);
+  if `B` remains after the second, report blocked, not shipped.
 - You do not spawn another foreman, and you do not answer a `blocked` child on
   the user's behalf.
 - You do not wait or poll: arm your own watcher, dispatch, and end the turn.

@@ -710,16 +710,24 @@ mid-commit, land the tail yourself.
 
 ## Review
 
-Send `reviewer-<slug>` the pack's path, not the diff's text. `orq reviewpack
-<slug> [rev]` writes the change to the review path `orq reviewpack` prints; dispatch
-`"Read <the review path orq reviewpack printed> ..."` so the diff stays in the reviewer's
-session and never in yours. Ask for correctness, security and architecture, with
-corrections on concrete findings only. A review that says "looks good" without
-reading the diff is not a review.
+The foreman dispatches `reviewer-<slug>` and owns the findings.
+Angel does not dispatch reviewers. The foreman sends the pack's path, not the diff's
+text: `orq reviewpack <slug> [rev]` writes the change to the review path
+`orq reviewpack` prints, and he dispatches
+`"Read <the review path orq reviewpack printed> ..."` so the diff stays in
+the reviewer's session and never in Angel's. Ask for correctness, security
+and architecture, with corrections on concrete findings only. A review that
+says "looks good" without reading the diff is not a review.
 
-When a review lands, record it: `stage: "review"` until the findings are
-addressed, then `stage: "shipped"` with the outcome. The registry is what makes
-the next "do that again" cheap.
+Tag every finding `B` or `D` with `pack:<path>:<line>`: `B` is blocking —
+fixed before the report, never deferred; `D` is fixed or listed under
+Deferred in the report. At most 2 fix rounds (policy); if `B` findings
+remain after the second, the foreman reports blocked, not shipped.
+
+When a review lands, the foreman records it: `stage: "review"` until the
+`B` findings are fixed and the `D` findings fixed-or-listed, then
+`stage: "shipped"` with the outcome. Angel verifies stage and gate only.
+The registry is what makes the next "do that again" cheap.
 
 ## Role profiles
 
