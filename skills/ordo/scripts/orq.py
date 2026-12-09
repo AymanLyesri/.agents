@@ -369,6 +369,8 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
     ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
     if ver.get("exit") != 0:
         return f"verify exit={ver.get('exit')!r}"
+    if "timed_out" not in ver:
+        return "verify timed_out missing; re-run orq verify"
     if ver.get("timed_out"):
         return f"verify timed out after {ver.get('timeout_s')!r}s"
     cmd = record.get("acceptance_cmd")
@@ -378,7 +380,9 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
         return f"dirty tree (verify dirty={ver.get('dirty')!r} now={cur_dirty!r})"
     if not ver.get("head") or not cur_head or ver.get("head") != cur_head:
         return f"verify head={ver.get('head')!r} current={cur_head!r}"
-    if "head_pre" in ver and ver.get("head_pre") != ver.get("head"):
+    if "head_pre" not in ver:
+        return "verify head_pre missing; re-run orq verify"
+    if ver.get("head_pre") != ver.get("head"):
         return f"HEAD moved during verify (head_pre={ver.get('head_pre')!r} head={ver.get('head')!r})"
     return None
 
@@ -3570,6 +3574,26 @@ def selftest() -> int:
         legacy_reason = try_shipped()
         check("shipped refused for legacy verify with no cmd (re-run message)",
               legacy_reason is not None and "re-run" in legacy_reason, legacy_reason or "")
+        verify_now()
+
+        def drop_gate_keys(*keys):
+            def _mut(data):
+                for _k in keys:
+                    data["gatefix"]["verify"].pop(_k, None)
+                data["gatefix"]["stage"] = "working"
+            registry_update(_mut)
+
+        drop_gate_keys("head_pre", "timed_out")  # cmd/exit/head only: legacy shape
+        _r_both = try_shipped()
+        edit_verify(timed_out=False)  # head_pre still absent
+        _r_nopre = try_shipped()
+        edit_verify(head_pre=gate_head)  # both present, equal: ... then drop timed_out alone
+        drop_gate_keys("timed_out")
+        _r_notout = try_shipped()
+        check("legacy-verify-refused: no head_pre and/or no timed_out -> re-run orq verify",
+              _r_both is not None and "re-run" in _r_both and _r_nopre is not None
+              and "re-run" in _r_nopre and _r_notout is not None and "re-run" in _r_notout,
+              f"both={_r_both!r} nopre={_r_nopre!r} notout={_r_notout!r}")
         verify_now()
         edit_verify(head_pre="0" * 40)
         check("shipped refused when head_pre != head", try_shipped() is not None)
