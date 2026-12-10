@@ -2059,7 +2059,7 @@ class Watcher:
         worktree = ""
         for line in lines[:6]:
             if not commit_hash:
-                match = re.search(r"(?:HEAD|commit)\D*?([0-9a-fA-F]{7,40})\b", line, re.I)
+                match = re.search(r"\b(?:HEAD|commit)\b\s*(?:[:=\-]\s*)?([0-9a-fA-F]{7,40})(?![0-9A-Za-z])", line, re.I)
                 if match:
                     commit_hash = match.group(1)
             if not worktree:
@@ -3417,6 +3417,23 @@ def selftest() -> int:
           "| a | b |" not in lean_shipped_msg and "# Ship report" not in lean_shipped_msg
           and "SECRET_BODY_MARKER" not in lean_shipped_msg
           and "first 20 lines" not in lean_shipped_msg and "pane tail" not in lean_shipped_msg)
+    (OUT / "worker-lean-falsehead.md").write_text(
+        "status: done\n"
+        "Headline: cafe1234 is not a hash.\n"
+        "committed cafe123 for review.\n"
+        "HEAD: xyz1234567 is not a hash.\n")
+    lean_false_msg, _ = watcher.compose_wake("worker-lean-falsehead", "done")
+    (OUT / "worker-lean-falsehead.md").unlink(missing_ok=True)
+    (OUT / "worker-lean-commithead.md").write_text(
+        "status: done\n"
+        f"commit {lean_hash}\n")
+    lean_commit_msg, _ = watcher.compose_wake("worker-lean-commithead", "done")
+    (OUT / "worker-lean-commithead.md").unlink(missing_ok=True)
+    check("head regex rejects headline/committed/xyz tokens, accepts HEAD/commit hashes",
+          not any(line.startswith("head: ") for line in lean_false_msg.split("\n"))
+          and f"head: {lean_hash}" in lean_shipped_msg
+          and f"head: {lean_hash}" in lean_commit_msg,
+          repr(lean_false_msg))
     (OUT / "worker-lean-long.md").write_text("status: done\n" + "y" * 300 + "\n")
     lean_long_msg, _ = watcher.compose_wake("worker-lean-long", "done")
     lean_summary_line = next(
