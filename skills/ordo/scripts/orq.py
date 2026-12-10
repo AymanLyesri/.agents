@@ -66,6 +66,12 @@ from orq_impl.registry import (
     VERIFY_MAX_TIMEOUT_S, 
 )
 
+from orq_impl import spawn as _impl_spawn
+from orq_impl.spawn import (
+    role_model, agent_rows, caller_name, caller_role, refuse_leaf, 
+    check_spawn_ownership, ensure_watcher, cmd_spawn, 
+)
+
 # Interim (batch A): selftest() below still lives in this shim-to-be and patches
 # globals() by name. _patch_globals() is that same globals() view, except writes
 # also land in the defining orq_impl module (consumers there read patched names
@@ -73,7 +79,8 @@ from orq_impl.registry import (
 # invisible to them). Reads and restores stay synced both ways until the
 # selftest moves to orq_impl/selftest.py in a later batch.
 _PATCH_MODULES = {name: _impl_paths for name in _PATHS_NAMES}
-_PATCH_MODULES.update({name: _impl_registry for name in ('STAGES, load_registry, save_registry, registry_lock, registry_update, validate_slug, git_head, git_dirty, cmd_registry_init, cmd_registry_get, cmd_registry_set, _timeout_ok, _shipped_refusal, VERIFY_MAX_TIMEOUT_S'.split())})
+_PATCH_MODULES.update({name: _impl_registry for name in ('STAGES load_registry save_registry registry_lock registry_update validate_slug git_head git_dirty cmd_registry_init cmd_registry_get cmd_registry_set _timeout_ok _shipped_refusal VERIFY_MAX_TIMEOUT_S'.split())})
+_PATCH_MODULES.update({name: _impl_spawn for name in ('role_model agent_rows caller_name caller_role refuse_leaf check_spawn_ownership ensure_watcher cmd_spawn'.split())})
 
 
 def _patch_one(name, value):
@@ -242,282 +249,6 @@ def cmd_verify(args) -> int:
     for line in output.splitlines()[-5:]:
         print(line)
     return exit_code
-
-
-# --- one-shot commands ------------------------------------------------------
-
-
-def role_model(role: str) -> str:
-    try:
-        text = (AGENTS / f"{role}.md").read_text()
-    except OSError as error:
-        raise OrqError(f"no role profile for {role}: {error}") from error
-    found = re.search(r"^model:\s*(.+)$", text, re.MULTILINE)
-    if not found:
-        raise OrqError(f"no model: line in {AGENTS / f'{role}.md'}")
-    return found.group(1).strip()
-
-
-def agent_rows(ws: str | None = None) -> list[dict]:
-    agents = herdr_json("agent", "list").get("result", {}).get("agents", [])
-    rows = []
-    for agent in agents:
-        if not agent.get("name"):
-            continue
-        if ws and agent.get("workspace_id") != ws:
-            continue
-        rows.append(agent)
-    return rows
-
-
-def caller_name() -> str | None:
-    """This pane's full agent name (e.g. `foreman-<slug>`), or None when unnamed.
-
-    New alongside `caller_role()`: the role alone discards the slug, and the
-    spawn ownership gate needs the family the caller belongs to. Same pane
-    lookup idiom as `caller_role()`; None is not refused (see there).
-    """
-    pane = self_pane()
-    if not pane:
-        return None
-    for row in agent_rows():
-        if row.get("pane_id") == pane:
-            return row.get("name") or None
-    return None
-
-
-def caller_role() -> str | None:
-    """The role in this pane's agent name, or None when it carries none.
-
-    `orq spawn` names every agent `<role>-<slug>`, so the prefix before the
-    first dash is the role. The orchestrator's own pane has no agent name and
-    a hand-started one may be named anything: None is not refused, because a
-    guard that cannot see the caller is not a reason to block it.
-    """
-    name = caller_name()
-    if not name:
-        return None
-    return name.split("-", 1)[0] or None
-
-
-def refuse_leaf(action: str) -> None:
-    """The mutators are not for leaves: a leaf has no family to manage."""
-    caller = caller_role()
-    if caller in LEAF_ROLES:
-        raise OrqError(
-            f"refusing: {caller} is a leaf role and cannot {action}. "
-            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
-        )
-    if caller is not None and caller not in ("angel", "foreman"):
-        raise OrqError(
-            f"refusing: unknown caller role {caller!r} cannot {action}. "
-            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
-        )
-
-
-def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug: str) -> None:
-    """Family gate for `cmd_spawn`, pure in its arguments (see selftest matrix).
-
-    None/angel may spawn anything (the orchestrator's pane is unnamed);
-    a foreman may spawn leaves only inside its own family, where family
-    strips a trailing `-N` slice suffix, so `foreman-<slug>` may spawn
-    `worker-<slug>-2` and vice versa. A foreman never spawns a foreman,
-    and a leaf never spawns. Unknown named roles are left to
-    `refuse_leaf`, which `cmd_spawn` runs first.
-    """
-    if not caller_name:
-        return
-    caller = caller_name.split("-", 1)[0]
-    if caller == "angel" or caller not in ("foreman", *LEAF_ROLES):
-        return
-    if caller in LEAF_ROLES:
-        raise OrqError(
-            f"refusing: {caller} is a leaf role and cannot spawn agents. "
-            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
-        )
-    if target_role == "foreman":
-        raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
-    caller_slug = caller_name.split("-", 1)[1] if "-" in caller_name else ""
-
-    def family_of(value: str) -> str:
-        return re.sub(r"-\d+$", "", value)
-
-    if family_of(caller_slug) != family_of(target_slug):
-        raise OrqError(
-            f"refusing: {caller_name} (family {family_of(caller_slug)!r}) cannot spawn "
-            f"{target_role}-{target_slug} (family {family_of(target_slug)!r}); "
-            f"a foreman spawns only its own family"
-        )
-
-
-def ensure_watcher(pane: str) -> str:
-    lock_path = TMP / "orq.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    started_pid: int | None = None
-    with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        pid = read_pid(pane)
-        if pid and pid_alive(pid) and _pid_is_our_watcher(pid, pane):
-            return f"watcher running (pid {pid})"
-        with watcher_log_file(pane).open("a") as log_handle:
-            dead_file(pane).unlink(missing_ok=True)
-            child = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "watch", "--pane", pane, "--workspace", self_ws()],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=log_handle,
-                start_new_session=True,
-                close_fds=True,
-            )
-        pid_file(pane).write_text(str(child.pid))
-        started_pid = child.pid
-    # Survival sleep outside the flock: the lock is released (with-block exit)
-    # before sleeping, so other ensure_watcher callers are not blocked on it.
-    time.sleep(0.6)
-    return f"watcher started (pid {started_pid})"
-
-
-def cmd_spawn(args) -> int:
-    role, slug = args.role, args.slug
-    if role not in ROLES:
-        raise OrqError(f"role must be one of {', '.join(ROLES)}")
-    # Placement: here, before the dry-run return and any session creation,
-    # so a dry-run validates --model "" too.
-    if getattr(args, "model", None) == "":
-        raise OrqError('refusing: --model "" is empty; pass a provider/model or omit --model')
-    caller = caller_role()
-    refuse_leaf("spawn agents")
-    if role == "foreman" and caller == "foreman":
-        raise OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
-    validate_slug(slug)
-    if role == "foreman":
-        try:
-            record = load_registry().get(slug)
-        except OrqError:
-            record = None
-        if record is None:
-            raise OrqError(
-                f"refusing: no registry record for {slug}; create it first: "
-                f"orq registry init {slug} --task \"<text>\""
-            )
-        if (
-            isinstance(record, dict)
-            and not record.get("scope")
-            and not getattr(args, "no_scope", None)
-            and not record.get("no_scope_reason")
-        ):
-            raise OrqError(
-                f"refusing: {slug} has no scope; add one to the record, "
-                f"or pass --no-scope \"<reason>\""
-            )
-        if not isinstance(record, dict) and not getattr(args, "no_scope", None):
-            raise OrqError(
-                f"refusing: {slug} has no scope; add one to the record, "
-                f"or pass --no-scope \"<reason>\""
-            )
-    name = f"{role}-{slug}"
-    if any(row["name"] == name for row in agent_rows()):
-        print(f"exists: {name}")
-        return 0
-    model = getattr(args, "model", None) or role_model(role)
-    workdir = Path(os.environ.get("HERDR_SPAWN_CWD") or os.getcwd()).resolve()
-
-    if args.dry_run:
-        print(f"workdir: {workdir}")
-        print(f"session: opencode run --agent {role} --model {model} --title {name} --format json")
-        print("pane:    herdr pane split --current --direction down --new-tab")
-        print(f"agent:   herdr agent start {name} --kind opencode")
-        return 0
-
-    # Gate-first: pane + ownership before any session/pane creation; the
-    # dry-run above stays pane-less on purpose.
-    require_pane()
-    check_spawn_ownership(caller_name(), role, slug)
-
-    proc = run(
-        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
-         "Acknowledge and wait."],
-        timeout=300,
-        cwd=workdir,
-    )
-    sid = ""
-    for line in proc.stdout.splitlines():
-        try:
-            sid = json.loads(line).get("sessionID") or sid
-        except json.JSONDecodeError:
-            continue
-    if not sid:
-        raise OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
-
-    pane_id = None
-    try:
-        pane = herdr_json("pane", "split", "--current", "--direction", "down", "--cwd", str(workdir), "--no-focus")
-        pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
-        moved = herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
-        pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
-
-        last = ""
-        for _ in range(5):
-            started = run(
-                ["herdr", "agent", "start", name, "--kind", "opencode", "--pane", pane_id,
-                 "--timeout", "60000", "--", "--session", sid],
-                timeout=120,
-            )
-            last = (started.stderr or started.stdout).strip()
-            try:
-                if json.loads(started.stdout).get("result", {}).get("agent"):
-                    break
-            except json.JSONDecodeError:
-                pass
-            time.sleep(1)
-        else:
-            raise OrqError(f"start failed: {last[:300]}")
-
-        existing = read_allow(require_pane())
-        if pane_id not in existing:
-            with list_file(require_pane()).open("a") as handle:
-                handle.write(f"{pane_id}\n")
-        # The watcher drops a settle only when a record exists whose stage is
-        # not live (`record is not None` in retired_family); spawn writes
-        # stage=working so this family is explicitly live, not merely no-record.
-        # A slice (`3dchart-2`) is the same family: its record is the family's,
-        # and its agent lives in that record's agents map under the full name.
-        family = re.sub(r"-\d+$", "", slug)
-
-        def mutate(registry):
-            record = registry.setdefault(family, {"task": "", "created": iso()})
-            record["stage"] = "working"
-            record.setdefault("agents", {})[name] = {"role": role}
-            if role == "foreman" and getattr(args, "no_scope", None):
-                record["no_scope_reason"] = args.no_scope
-                if slug != family and isinstance(registry.get(slug), dict):
-                    registry[slug]["no_scope_reason"] = args.no_scope
-
-        registry_update(mutate)
-    except Exception:
-        try:
-            if pane_id:
-                run(["herdr", "pane", "close", pane_id], timeout=30)
-        except Exception:
-            pass
-        try:
-            if sid:
-                delete_session({"id": sid, "directory": str(workdir)})
-        except Exception:
-            pass
-        try:
-            if pane_id:
-                remaining = [p for p in read_allow(require_pane()) if p != pane_id]
-                list_file(require_pane()).write_text("".join(f"{p}\n" for p in remaining))
-        except Exception:
-            pass
-        raise
-    print(f"spawned {name} pane={pane_id}")
-    print(ensure_watcher(require_pane()))
-    tab = os.environ.get("HERDR_TAB_ID")
-    if tab:
-        run(["herdr", "tab", "focus", tab], timeout=10)
-    return 0
 
 
 def report_convention(report: Path) -> str:
@@ -5377,9 +5108,10 @@ def selftest() -> int:
         time.sleep = ensure_real_sleep
         shutil.rmtree(ensure_tmp, ignore_errors=True)
     _ev_kinds = [kind for kind, _detail in ensure_events]
-    _src35 = Path(__file__).read_text()
+    _impl_dir = Path(__file__).resolve().parent / "orq_impl"
+    _src35 = (_impl_dir / "spawn.py").read_text()
     _ensure_seg = _src35[_src35.index("def ensure_watcher"):_src35.index("def cmd_spawn")]
-    _src35p = (Path(__file__).resolve().parent / "orq_impl" / "paths.py").read_text()
+    _src35p = (_impl_dir / "paths.py").read_text()
     _survive_ok = ("_pid_is_our_watcher(pid, pane)" in _ensure_seg
                    and "/proc/" in _src35p[_src35p.index("def _pid_is_our_watcher"):
                                            _src35p.index("def watcher_dead")])
