@@ -53,7 +53,10 @@ already cost S60 one read.
 `sig-api` (live API + paper writer), `sig-web` (dashboard), `sig-book`, `sig-book-perp`,
 `sig-positioning`, `trader-tape` and `trader-xs` (timers), `trader-ci` and `trader-backup`
 (timers; both have failed before). `systemctl --user is-failed …` is read-only; check
-before assuming health. Never restart, stop or kill one without asking.
+before assuming health. Never restart, stop or kill one without asking — except
+restarting the affected unit as part of an Always-deploy-live deployment after the
+green gate and push; never stop or kill one without asking; restart only that
+unit and quote its health afterwards.
 
 ## Commands
 
@@ -77,5 +80,7 @@ PATH="$PWD/target/release:$PATH" sig ledger --check
 
 - Verify live state, don't recall it. Services, paths, counts and store depth change.
 - No secrets in skills, prompts or files; none are needed here.
-- Ask before a service restart, a live-data write, a commit or a push.
+- Ask before a service restart, a live-data write, a commit or a push — except the
+affected unit's restart in an Always-deploy-live deployment after the green gate and
+push (changed paths only, stores untouched). Any other restart still needs asking.
 - A failed service is a fact to report, not a thing to silently fix with a restart.
