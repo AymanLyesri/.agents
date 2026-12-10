@@ -91,6 +91,24 @@ def ensure_watcher(pane: str) -> str:
     return f"watcher started (pid {started_pid})"
 
 
+def create_session(role: str, model: str, name: str, cwd=None) -> str:
+    proc = paths.run(
+        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
+         "Acknowledge and wait."],
+        timeout=300,
+        cwd=cwd,
+    )
+    sid = ""
+    for line in proc.stdout.splitlines():
+        try:
+            sid = json.loads(line).get("sessionID") or sid
+        except json.JSONDecodeError:
+            continue
+    if not sid:
+        raise paths.OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+    return sid
+
+
 def cmd_spawn(args) -> int:
     role, slug = args.role, args.slug
     if role not in paths.ROLES:
@@ -148,20 +166,7 @@ def cmd_spawn(args) -> int:
     paths.require_pane()
     check_spawn_ownership(paths.caller_name(), role, slug)
 
-    proc = paths.run(
-        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
-         "Acknowledge and wait."],
-        timeout=300,
-        cwd=workdir,
-    )
-    sid = ""
-    for line in proc.stdout.splitlines():
-        try:
-            sid = json.loads(line).get("sessionID") or sid
-        except json.JSONDecodeError:
-            continue
-    if not sid:
-        raise paths.OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+    sid = create_session(role, model, name, cwd=workdir)
 
     pane_id = None
     try:

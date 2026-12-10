@@ -5,7 +5,6 @@ at call time; live_session_ids stays bare, imported from prune.
 """
 from __future__ import annotations
 
-import json
 import re
 
 from . import paths, registry, spawn
@@ -24,19 +23,7 @@ def cmd_fresh(args) -> int:
         raise paths.OrqError(f"refusing: {name} is {row.get('agent_status')}; reset it between slices, not during one")
     model = spawn.role_model(role)
     old_sid = (row.get("agent_session") or {}).get("value")
-    proc = paths.run(
-        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
-         "Acknowledge and wait."],
-        timeout=300,
-    )
-    sid = ""
-    for line in proc.stdout.splitlines():
-        try:
-            sid = json.loads(line).get("sessionID") or sid
-        except json.JSONDecodeError:
-            continue
-    if not sid:
-        raise paths.OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+    sid = spawn.create_session(role, model, name)
     paths.herdr_json("agent", "start", name, "--kind", "opencode", "--pane", row["pane_id"],
                "--timeout", "60000", "--", "--session", sid)
     print(f"reset {name} -> new session, pane {row['pane_id']}")

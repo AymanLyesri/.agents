@@ -134,6 +134,22 @@ def herdr_json(*args: str, timeout: float = 60) -> dict:
         raise OrqError(f"herdr {' '.join(args)}: not JSON ({error})") from error
 
 
+def snapshot_agents() -> list:
+    return herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+
+
+def lingering(record, live) -> bool:
+    return (
+        record.get("stage") in ("planning", "working", "review")
+        and not any(name in live for name in (record.get("agents") or {}))
+    )
+
+
+def atomic_write(tmp: Path, target: Path, text: str) -> None:
+    tmp.write_text(text)
+    tmp.replace(target)
+
+
 def self_pane() -> str:
     return os.environ.get("HERDR_PANE_ID", "")
 

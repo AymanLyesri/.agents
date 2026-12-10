@@ -171,8 +171,7 @@ def cmd_doctor(_args) -> int:
         live = {row["name"] for row in paths.agent_rows(ws or None)}
         lingering = [
             slug for slug, record in reg.items()
-            if record.get("stage") in ("planning", "working", "review")
-            and not any(name in live for name in (record.get("agents") or {}))
+            if paths.lingering(record, live)
         ]
         warn(not lingering, f"live records with no live agent: {', '.join(lingering) or 'none'}")
     except (paths.OrqError, subprocess.SubprocessError) as error:

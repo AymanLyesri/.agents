@@ -34,7 +34,7 @@ class WatchStateMixin:
         Ask Herdr live by name: a grandchild is visible without being watched.
         """
         try:
-            agents = paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+            agents = paths.snapshot_agents()
         except (paths.OrqError, KeyError, TypeError) as error:
             paths.log(f"family snapshot failed: {error}", self.pane)
             return []
@@ -48,7 +48,7 @@ class WatchStateMixin:
         ]
 
     def _refresh(self) -> None:
-        agents = paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        agents = paths.snapshot_agents()
         self.last_snapshot_count = len(
             [a for a in agents if not self.ws or a.get("workspace_id") == self.ws])
         present: dict[str, dict] = {}
@@ -137,8 +137,7 @@ class WatchStateMixin:
                 "report_at_work": self.report_at_work,
             }
             tmp = self.state_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload))
-            tmp.replace(self.state_path)
+            paths.atomic_write(tmp, self.state_path, json.dumps(payload))
         except (OSError, TypeError, ValueError) as error:
             paths.log(f"WARN state save failed: {error}", self.pane)  # log() swallows its own OSError
 

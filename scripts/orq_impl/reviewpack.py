@@ -95,8 +95,7 @@ def cmd_reviewpack(args) -> int:
         ]
     )
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
-    tmp.write_text(pack)
-    tmp.replace(out)
+    paths.atomic_write(tmp, out, pack)
     changed = len(re.findall(r"^[+-][^+-]", diff, re.MULTILINE))
     size = out.stat().st_size
     print(f"pack: {out}  ({size // 1024} KiB)")

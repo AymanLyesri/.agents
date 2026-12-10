@@ -44,8 +44,7 @@ def load_registry() -> dict:
 def save_registry(data: dict) -> None:
     tmp = paths.STATE.with_name(f"{paths.STATE.name}.{os.getpid()}.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(paths.STATE)
+    paths.atomic_write(tmp, paths.STATE, json.dumps(data, indent=2) + "\n")
 
 
 @contextlib.contextmanager
@@ -91,23 +90,26 @@ def validate_slug(slug: str) -> None:
         raise paths.OrqError(f"refusing: invalid slug {slug!r}: must match ^[a-z0-9]{{4,16}}(v\\d+)?(-\\d+)?$")
 
 
-def git_head(worktree) -> str | None:
+def _git_proc(worktree, *git_args: str) -> subprocess.CompletedProcess | None:
     if not worktree:
         return None
     try:
-        proc = paths.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], timeout=30)
+        return paths.run(["git", "-C", str(worktree), *git_args], timeout=30)
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def git_head(worktree) -> str | None:
+    proc = _git_proc(worktree, "rev-parse", "HEAD")
+    if proc is None:
         return None
     head = (proc.stdout or "").strip()
     return head or None if proc.returncode == 0 else None
 
 
 def git_dirty(worktree) -> bool:
-    if not worktree:
-        return False
-    try:
-        proc = paths.run(["git", "-C", str(worktree), "status", "--porcelain"], timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    proc = _git_proc(worktree, "status", "--porcelain")
+    if proc is None:
         return False
     return proc.returncode == 0 and bool((proc.stdout or "").strip())
 
