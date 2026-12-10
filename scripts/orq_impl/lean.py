@@ -2,7 +2,9 @@
 
 Extracted from Watcher (batch B, with hardening): report_head, _flatten,
 _lean_block, compose_wake, compose_batch. Watcher keeps thin delegating
-shims this batch; fresh_report stays on Watcher (not pure). Hardening:
+shims for report_head/compose_wake/compose_batch this batch (_flatten and
+_lean_block are lean-internal); fresh_report stays on Watcher (not pure).
+Hardening:
 (a) verdict-first summary before any status: line keeps the event token,
 (b) summary picker skips status:/head:/worktree:/blocker: metadata lines,
 (c) worktree token retry past tokens without /, capped at 120 chars,

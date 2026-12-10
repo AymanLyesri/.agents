@@ -44,7 +44,7 @@ def _envnum(name: str, default: float) -> float:
     except (TypeError, ValueError):
         value = float("nan")
     if not math.isfinite(value):
-        print(f"orq: warning: invalid {name}={raw!r}; using default {float(default)}", file=sys.stderr)
+        print(f"orq: warning: invalid {name}={raw!r}; using default {float(default)} (env units)", file=sys.stderr)
         return float(default)
     return value
 
