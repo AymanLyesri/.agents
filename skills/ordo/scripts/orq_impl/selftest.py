@@ -1261,7 +1261,7 @@ def selftest() -> int:
 
     spawn_real_globals = _cap((paths, "caller_name"), (paths, "caller_role"), (paths, "self_pane"),
                               (paths, "agent_rows"), (paths, "run"), (paths, "herdr_json"),
-                              (paths, "require_pane"), (spawn, "role_model"))
+                              (paths, "require_pane"), (spawn, "role_model"), (spawn, "create_session"))
     try:
         paths.self_pane = lambda: "w9:pOwn"
         paths.agent_rows = lambda *a, **k: [
@@ -1271,8 +1271,14 @@ def selftest() -> int:
               paths.caller_name() == "foreman-ordofix" and paths.caller_role() == "foreman")
 
         creates: list = []
+        mint_calls: list = []
 
-        fake_run = _fake_run(creates, stdout='{"sessionID": "stub"}')
+        def stub_create(role, model, name, cwd=None):
+            mint_calls.append((role, model, name, cwd))
+            return "stub-sid"
+
+        spawn.create_session = stub_create
+        fake_run = _fake_run(creates)
 
         def fake_herdr(*a, **k):
             creates.append(a)
@@ -1290,7 +1296,7 @@ def selftest() -> int:
         except paths.OrqError as error:
             refused = str(error)
         check("spawn gate-first: cross-family refusal makes zero create calls",
-              refused is not None and creates == [], f"refused={refused!r} creates={creates}")
+              refused is not None and creates == [] and mint_calls == [], f"refused={refused!r} creates={creates} mint={mint_calls}")
 
         require_calls: list = []
 
@@ -1301,8 +1307,8 @@ def selftest() -> int:
         paths.require_pane = counting_require_pane
         rc, out_text = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
-              rc == 0 and require_calls == [] and "session:" in out_text,
-              f"rc={rc} require_calls={len(require_calls)}")
+              rc == 0 and require_calls == [] and mint_calls == [] and "session:" in out_text,
+              f"rc={rc} require_calls={len(require_calls)} mint={mint_calls}")
 
         role_model_calls: list = []
 
@@ -1629,14 +1635,18 @@ def selftest() -> int:
     # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
     #     OrqError exit 1 via main, no "spawned" print; success control.
     spawn9_real = _cap((paths, "caller_role"), (paths, "caller_name"), (paths, "agent_rows"),
-                       (spawn, "role_model"), (paths, "require_pane"), (paths, "run"),
+                       (spawn, "role_model"), (spawn, "create_session"), (paths, "require_pane"), (paths, "run"),
                        (paths, "herdr_json"), (paths, "delete_session"), (registry, "registry_update"),
-                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"))
+                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (time, "sleep"))
     s_tmp = paths.TMP / "selftest-spawn-p19-tmp"
     sstate: dict = {}
 
+    def s_create(role, model, name, cwd=None):
+        sstate["mint"].append((role, model, name))
+        return "stub-sid"
+
     s_run = _fake_run(lambda: sstate["run"],
-                      stdout=lambda cmd: '{"sessionID": "stub-sid"}' if cmd and cmd[0] == "opencode" else '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] else "{}")
+                      stdout=lambda cmd: '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("agent_ok", True) else "{}")
 
     def s_herdr(*a, **_k):
         sstate["herdr"].append(a)
@@ -1658,12 +1668,13 @@ def selftest() -> int:
         shutil.rmtree(s_tmp, ignore_errors=True)
         s_tmp.mkdir(parents=True, exist_ok=True)
         sstate.clear()
-        sstate.update(run=[], herdr=[], deleted=[], watched=[], registry_calls=0, registry_data=None)
+        sstate.update(run=[], herdr=[], deleted=[], watched=[], mint=[], agent_ok=True, registry_calls=0, registry_data=None)
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
         _set([(paths, "caller_role", lambda: None), (paths, "caller_name", lambda: None),
               (paths, "agent_rows", lambda *a, **k: []), (spawn, "role_model", lambda role: "stub-model"),
+              (spawn, "create_session", s_create),
               (paths, "require_pane", lambda: "w9:pOwn"), (paths, "run", s_run),
               (paths, "herdr_json", s_herdr),
               (paths, "delete_session", lambda session: sstate["deleted"].append(session) or True),
@@ -1696,9 +1707,138 @@ def selftest() -> int:
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
               f"rc={rc_spawn_ok} out={out_text.strip()!r} reg={reg}")
+        check("cleanstart: fresh spawn mints once via create_session, never opencode run",
+              sstate.get("mint") == [("worker", "stub-model", "worker-ordofix")]
+              and not any(c[:2] == ["opencode", "run"] for c in sstate["run"]),
+              f"mint={sstate.get('mint')} run={sstate['run']}")
+
+        s_setup(ok=True)
+        sstate["agent_ok"] = False
+        time.sleep = lambda *a, **k: None
+        paths.list_file("w9:pOwn").write_text("w9:pNew\n")
+        rc_attach, out_text, err_text = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        closed_attach = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "close"]]
+        check("cleanstart: attach failure deletes sid, closes pane, prunes allow",
+              rc_attach == 1 and "start failed" in err_text
+              and closed_attach == [["herdr", "pane", "close", "w9:pNew"]]
+              and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
+              and paths.read_allow("w9:pOwn") == []
+              and sstate.get("mint") == [("worker", "stub-model", "worker-ordofix")],
+              f"rc={rc_attach} err={err_text.strip()!r} closed={closed_attach} deleted={sstate['deleted']}")
+
+        s_setup(ok=True)
+        paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix"}]
+        rc_exists, out_text = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        check("cleanstart: exists path returns 0 with zero mint/run calls",
+              rc_exists == 0 and "exists: worker-ordofix" in out_text
+              and sstate.get("mint") == [] and sstate["run"] == [],
+              f"rc={rc_exists} out={out_text.strip()!r} mint={sstate.get('mint')} run={sstate['run']}")
+
+        spawn_src = Path(spawn.__file__).read_text()
+        check("cleanstart: spawn.py source has no ack literal and no opencode-run mint",
+              "Acknowledge and wait" not in spawn_src and '"opencode", "run"' not in spawn_src)
     finally:
         _uncap(spawn9_real)
         shutil.rmtree(s_tmp, ignore_errors=True)
+
+    # 26b. cleanstart: mint-unit (stubbed Popen/urlopen) + fresh attach cleanup.
+    import base64, urllib.error, urllib.request
+    mint_state: dict = {"popen": [], "reqs": [], "terminated": 0, "posts": [], "fail_post": False}
+
+    class _FakeProc:
+        def __init__(self, cmd, **kw):
+            mint_state["popen"].append((list(cmd), kw))
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            mint_state["terminated"] += 1
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            mint_state["terminated"] += 1
+
+    class _FakeResp:
+        def __init__(self, body):
+            self._body, self.status = body, 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._body
+
+    def _fake_urlopen(req, timeout=None):
+        mint_state["reqs"].append(req)
+        if req.get_method() == "POST":
+            mint_state["posts"].append(json.loads(req.data.decode()))
+            if mint_state["fail_post"]:
+                raise urllib.error.HTTPError(req.full_url, 500, "boom", hdrs=None, fp=io.BytesIO(b"server boom"))
+            return _FakeResp(b'{"data":{"id":"ses_fake"}}')
+        return _FakeResp(b'{"data":[]}')
+
+    mint_real = _cap((subprocess, "Popen"), (urllib.request, "urlopen"))
+    try:
+        subprocess.Popen = _FakeProc  # type: ignore[misc]
+        urllib.request.urlopen = _fake_urlopen  # type: ignore[misc]
+        sid_mint = spawn.create_session("worker", "prov/modx#fast", "worker-ordofix", cwd=Path("/tmp"))
+        pw_used = mint_state["popen"][0][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
+        auth_vals = [r.get_header("Authorization") for r in mint_state["reqs"]]
+        auth_ok = bool(pw_used) and all(
+            v == "Basic " + base64.b64encode(f"opencode:{pw_used}".encode()).decode() for v in auth_vals)
+        popen_cmd = mint_state["popen"][0][0]
+        check("cleanstart: mint-unit POST body shape (incl #variant), env-password auth, serve terminated",
+              sid_mint == "ses_fake"
+              and mint_state["posts"] == [{"title": "worker-ordofix", "agent": "worker",
+                                            "model": {"id": "modx", "providerID": "prov", "variant": "fast"}}]
+              and auth_ok and mint_state["terminated"] >= 1
+              and popen_cmd[:4] == ["opencode", "serve", "--hostname", "127.0.0.1"] and popen_cmd[5].isdigit(),
+              f"posts={mint_state['posts']} auth_ok={auth_ok} term={mint_state['terminated']} popen={popen_cmd}")
+        mint_state["fail_post"] = True
+        mint_state["terminated"] = 0
+        mint_err = None
+        try:
+            spawn.create_session("worker", "prov/modx", "worker-ordofix")
+        except paths.OrqError as error:
+            mint_err = str(error)
+        pw2 = mint_state["popen"][-1][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
+        check("cleanstart: mint POST failure -> scrubbed OrqError, serve terminated in finally",
+              mint_err is not None and pw2 not in mint_err and mint_state["terminated"] >= 1,
+              f"err={mint_err!r} term={mint_state['terminated']}")
+    finally:
+        _uncap(mint_real)
+
+    fresh_deleted: list = []
+
+    def _fresh_boom(*a, **k):
+        raise paths.OrqError("attach boom")
+
+    fresh_real = _cap((paths, "refuse_leaf"), (paths, "agent_rows"), (paths, "herdr_json"),
+                      (paths, "delete_session"), (spawn, "role_model"), (spawn, "create_session"))
+    try:
+        paths.refuse_leaf = lambda *a, **k: None
+        paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix", "pane_id": "w9:pFresh",
+                                             "agent_status": "idle", "agent_session": {"value": "old-sid"}, "cwd": None}]
+        paths.herdr_json = _fresh_boom
+        paths.delete_session = lambda s: fresh_deleted.append(s) or True
+        spawn.role_model = lambda role: "prov/modx"
+        spawn.create_session = lambda role, model, name, cwd=None: "new-sid"
+        fresh_err = None
+        try:
+            lifecycle.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
+        except paths.OrqError as error:
+            fresh_err = str(error)
+        check("cleanstart: fresh attach failure deletes new sid only, old untouched",
+              fresh_err == "attach boom" and [d.get("id") for d in fresh_deleted] == ["new-sid"],
+              f"err={fresh_err!r} deleted={fresh_deleted}")
+    finally:
+        _uncap(fresh_real)
 
     # 27. P1-10: reviewpack untracked contents (real temp git repo fixture):
     #     text <=50KiB full, binary (NUL in first cap+1 bytes read) skipped,
