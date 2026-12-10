@@ -26,6 +26,91 @@ from pathlib import Path
 from . import brief_dispatch, cli, lean, paths, prune, registry, spawn, status_doctor, verify, watcher as watcher_mod
 
 
+def _cap(*pairs):
+    """Capture (module, attr) originals for _uncap; captures stay valid after restore."""
+    return [(mod, name, getattr(mod, name)) for mod, name in pairs]
+
+
+def _uncap(saved):
+    for mod, name, value in saved:
+        setattr(mod, name, value)
+
+
+def _set(pairs):
+    """Apply (module, attr, value) stubs; return capture for _uncap (discard if an outer capture governs)."""
+    saved, seen = [], set()
+    for mod, name, value in pairs:
+        if (id(mod), name) not in seen:
+            seen.add((id(mod), name))
+            saved.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, value)
+    return saved
+
+
+def _capout(fn):
+    """Run fn() capturing stdout; return (result, stdout text)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        return fn(), buf.getvalue()
+
+
+def _capboth(fn):
+    """Run fn() capturing stdout+stderr; return (result, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        return fn(), out.getvalue(), err.getvalue()
+
+
+def _fake_run(log, stdout="", stderr="", rc=0, effect=None):
+    """paths.run fake: append list(cmd) to log (a list, or a callable returning one)."""
+    def run(cmd, timeout=60, cwd=None):
+        (log() if callable(log) else log).append(list(cmd))
+        if effect is not None:
+            effect(cmd)
+        return subprocess.CompletedProcess(
+            cmd, rc(cmd) if callable(rc) else rc,
+            stdout=stdout(cmd) if callable(stdout) else stdout, stderr=stderr)
+    return run
+
+
+def _row(name, pane_id, sid, status="idle", ws=None):
+    """Agent row; ws=None omits workspace_id (retire shape), else prune shape."""
+    row = {"name": name}
+    if ws is not None:
+        row["workspace_id"] = ws
+    row.update(pane_id=pane_id, agent_status=status,
+               agent_session={"value": sid}, cwd=None)
+    return row
+
+
+def _pane(name, status="idle"):
+    return {"name": name, "status": status, "named": True}
+
+
+def _git_repo(repo, tracked):
+    """Init a temp git repo with tracked {relpath: text} committed (secs 21/27)."""
+    for args in (["init", "-q"], ["config", "user.email", "selftest@example.invalid"],
+                 ["config", "user.name", "selftest"]):
+        paths.run(["git", "-C", str(repo), *args], timeout=30)
+    for rel, text in tracked.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    paths.run(["git", "-C", str(repo), "add", *tracked], timeout=30)
+    paths.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], timeout=30)
+
+
+def _doctor_stubs(role="worker"):
+    """The doctor stubs shared by secs 29/36/37 (caller_role returns role)."""
+    return _set([
+        (paths, "caller_role", lambda: role), (paths, "self_pane", lambda: "w9:pSelf"),
+        (paths, "self_ws", lambda: ""), (paths, "read_pid", lambda pane: None),
+        (paths, "watcher_dead", lambda pane: None), (paths, "pid_alive", lambda pid: False),
+        (paths, "agent_rows", lambda *a, **k: []), (registry, "load_registry", lambda: {}),
+        (paths, "read_allow", lambda pane: []),
+    ])
+
+
 def selftest() -> int:
     """The rules, proved without a socket or a model turn.
 
@@ -54,21 +139,40 @@ def selftest() -> int:
 
     pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
     paths.LOG = paths.TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
-    watcher = watcher_mod.Watcher(pane, "", allow=[])
-    watcher.state_path = paths.TMP / "herdr-watch-state.selftest.json"
-    watcher.state_path.unlink(missing_ok=True)
-    watcher.coalesce = 0.3
-    watcher.hold_max = 0.3  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
-    watcher.inbox_path = paths.TMP / "wake-inbox.selftest.md"
-    sent: list[str] = []
-    watcher.deliver = lambda message: sent.append(message)
+    def fake_watcher(label, seq_map=None, snap_panes=None, fresh=True, *, pane_id=None,
+                     allow=None, proof_wait_s=None, meter=False, refresh="snap", fresh_inbox=True):
+        # Snapshot panes are explicitly allowed: empty allow admits nobody.
+        snap_panes = snap_panes or {}
+        w = watcher_mod.Watcher(pane if pane_id is None else pane_id, "",
+                                allow=list(snap_panes) if allow is None else allow)
+        suffix = f"-{label}" if label else ""
+        w.state_path = paths.TMP / f"herdr-watch-state.selftest{suffix}.json"
+        if fresh:
+            w.state_path.unlink(missing_ok=True)
+        w.inbox_path = paths.TMP / f"wake-inbox.selftest{suffix}.md"
+        if fresh_inbox:
+            w.inbox_path.unlink(missing_ok=True)
+        w.coalesce = 0.3
+        w.hold_max = 0.3  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
+        if proof_wait_s is not None:
+            w.proof_wait_s = proof_wait_s
+        if meter:
+            w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
+            w.meter_path.unlink(missing_ok=True)
+        box: list[str] = []
+        w.deliver = lambda message: box.append(message)
+        if seq_map is not None:
+            w.read_seq = lambda name: seq_map.get(name)
+        if refresh == "snap":
+            def snap() -> None:
+                w.panes = {pid: dict(entry) for pid, entry in snap_panes.items()}
+            w.refresh = snap
+        elif refresh == "none":
+            w.refresh = lambda: None
+        return w, box
+
     seqs: dict[str, int] = {}
-
-    def read_seq(name: str) -> int | None:
-        return seqs.get(name)
-
-    watcher.read_seq = read_seq
-    watcher.refresh = lambda: None
+    watcher, sent = fake_watcher("", seqs, {}, allow=[], refresh="none", fresh_inbox=False)
     # A retired family's settle is not news: the session can outlive its pane.
     assert watcher.retired_family("worker-zz", {"zz": {"stage": "abandoned"}})
     assert watcher.retired_family("worker-zz", {"zz": {"stage": "retired"}})
@@ -462,14 +566,8 @@ def selftest() -> int:
     watcher.state_path.unlink(missing_ok=True)
     seed("w9:pZ", "worker-restart", "working")
     watcher._save_state()
-    restarted = watcher_mod.Watcher(pane, "", allow=[])
-    restarted.state_path = watcher.state_path
+    restarted, sent2 = fake_watcher("", None, {}, fresh=False, allow=[], refresh="keep", fresh_inbox=False)
     restarted._load_state()
-    restarted.coalesce = 0.3
-    restarted.hold_max = 0.3
-    restarted.inbox_path = paths.TMP / "wake-inbox.selftest.md"
-    sent2: list[str] = []
-    restarted.deliver = lambda message: sent2.append(message)
 
     def landed() -> None:
         restarted.allow = ["w9:pZ"]  # explicitly allowed, not empty=all
@@ -485,12 +583,7 @@ def selftest() -> int:
     # 19. the loop survives tick failures: 2 injected failures do not kill it,
     # a success resets the consecutive-failure count, and 5 in a row write the
     # .dead marker and exit 3 instead of dying silently.
-    loopy = watcher_mod.Watcher("w9:loop", "", allow=[])
-    loopy.state_path = paths.TMP / "herdr-watch-state.selftest-loop.json"
-    loopy.state_path.unlink(missing_ok=True)
-    loopy.inbox_path = paths.TMP / "wake-inbox.selftest-loop.md"
-    loopy.inbox_path.unlink(missing_ok=True)
-    loopy.refresh = lambda: None
+    loopy, _loopy_box = fake_watcher("loop", None, {}, pane_id="w9:loop", allow=[], refresh="none")
     loopy.deliver = lambda message: True
     sleeps: list[float] = []
     loopy._sleep = lambda seconds: sleeps.append(seconds)
@@ -535,26 +628,6 @@ def selftest() -> int:
     # 20. P0-3b: pending/stalls/flush persist as state v2 (wall clock) and a
     # restarted watcher fires restored pending exactly once, only if the child
     # is still settled at the seq stored at enqueue.
-    def fake_watcher(label: str, seq_map: dict, snap_panes: dict, fresh: bool = True):
-        # Snapshot panes are explicitly allowed: empty allow admits nobody.
-        w = watcher_mod.Watcher(pane, "", allow=list(snap_panes))
-        w.state_path = paths.TMP / f"herdr-watch-state.selftest-{label}.json"
-        if fresh:
-            w.state_path.unlink(missing_ok=True)
-        w.inbox_path = paths.TMP / f"wake-inbox.selftest-{label}.md"
-        w.inbox_path.unlink(missing_ok=True)
-        w.coalesce = 0.3
-        w.hold_max = 0.3  # fixture scale, see main watcher above
-        box: list[str] = []
-        w.deliver = lambda message: box.append(message)
-        w.read_seq = lambda name: seq_map.get(name)
-
-        def snap() -> None:
-            w.panes = {pid: dict(entry) for pid, entry in snap_panes.items()}
-
-        w.refresh = snap
-        return w, box
-
     rt_panes = {"w9:pA": {"name": "worker-rt", "status": "idle", "named": True},
                 "w9:pB": {"name": "worker-busy2", "status": "working", "named": True}}
     rt_seqs = {"worker-rt": 11, "worker-busy2": 5, "foreman-rt": 7}
@@ -847,20 +920,14 @@ def selftest() -> int:
     #     never touches the live registry even without ORQ_TMP.
     gate_repo = paths.TMP / "selftest-gate-repo"
     gate_state = paths.TMP / "tasks.selftest-gate.json"
-    real_state = paths.STATE
-    real_refuse = paths.refuse_leaf
+    gate_real = _cap((paths, "STATE"), (paths, "refuse_leaf"))
     try:
         paths.STATE = gate_state
         paths.refuse_leaf = lambda *_a, **_k: None
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         gate_repo.mkdir(parents=True)
-        for _args in (["init", "-q"], ["config", "user.email", "selftest@example.invalid"],
-                      ["config", "user.name", "selftest"]):
-            paths.run(["git", "-C", str(gate_repo), *_args], timeout=30)
-        (gate_repo / "f.txt").write_text("x\n")
-        paths.run(["git", "-C", str(gate_repo), "add", "f.txt"], timeout=30)
-        paths.run(["git", "-C", str(gate_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], timeout=30)
+        _git_repo(gate_repo, {"f.txt": "x\n"})
         gate_head = registry.git_head(gate_repo)
         assert gate_head
         registry.save_registry({"gatefix": {"task": "gate selftest", "stage": "working", "worktree": str(gate_repo),
@@ -993,10 +1060,7 @@ def selftest() -> int:
 
         def reuse_now(timeout=5, capture=False):
             if capture:
-                _buf = io.StringIO()
-                with contextlib.redirect_stdout(_buf):
-                    _rc = verify.cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout, reuse=True))
-                return _rc, _buf.getvalue()
+                return _capout(lambda: verify.cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout, reuse=True)))
             return verify.cmd_verify(argparse.Namespace(slug="gatefix", timeout=timeout, reuse=True)), ""
 
         _rc_run = verify_now()
@@ -1032,23 +1096,19 @@ def selftest() -> int:
         verify_now()
 
         # P2-6 stage enum: warn-on-write only (canonical list at SKILL.md:86-87).
-        _stage_warn = io.StringIO()
-        with contextlib.redirect_stderr(_stage_warn):
-            set_field("stage", json.dumps("dropped_unmeasurable"))
+        _stage_warn_text = _capboth(lambda: set_field("stage", json.dumps("dropped_unmeasurable")))[2]
         _stage_after = registry.load_registry()["gatefix"]["stage"]
         _legacy_data = registry.load_registry()
         _legacy_data["gatefix"]["stage"] = "second-pass (coverage)"
         registry.save_registry(_legacy_data)  # legacy on-disk record, bypasses write path
         _legacy_loaded = registry.load_registry()["gatefix"]["stage"]
-        _get_buf = io.StringIO()
-        with contextlib.redirect_stdout(_get_buf):
-            registry.cmd_registry_get(argparse.Namespace(slug="gatefix", key="stage"))
+        _get_text = _capout(lambda: registry.cmd_registry_get(argparse.Namespace(slug="gatefix", key="stage")))[1]
         check("legacy off-enum record still loads; off-enum write warns but succeeds",
-              _stage_after == "dropped_unmeasurable" and "warning" in _stage_warn.getvalue()
-              and "dropped_unmeasurable" in _stage_warn.getvalue()
+              _stage_after == "dropped_unmeasurable" and "warning" in _stage_warn_text
+              and "dropped_unmeasurable" in _stage_warn_text
               and _legacy_loaded == "second-pass (coverage)"
-              and "second-pass" in _get_buf.getvalue(),
-              f"warn={_stage_warn.getvalue().strip()!r} after={_stage_after!r} legacy={_legacy_loaded!r}")
+              and "second-pass" in _get_text,
+              f"warn={_stage_warn_text.strip()!r} after={_stage_after!r} legacy={_legacy_loaded!r}")
         set_field("stage", '"working"')
 
         # P2-6 acceptance_cmd: empty/missing refused at shipped mutate, loads fine.
@@ -1057,9 +1117,7 @@ def selftest() -> int:
             data["gatefix"]["stage"] = "working"
         registry.registry_update(_empty_acc)
         _acc_loaded = registry.load_registry()["gatefix"].get("acceptance_cmd")
-        _acc_get_buf = io.StringIO()
-        with contextlib.redirect_stdout(_acc_get_buf):
-            registry.cmd_registry_get(argparse.Namespace(slug="gatefix", key="acceptance_cmd"))
+        _acc_get_text = _capout(lambda: registry.cmd_registry_get(argparse.Namespace(slug="gatefix", key="acceptance_cmd")))[1]
         _acc_reason = try_shipped()
 
         def _del_acc(data):
@@ -1068,7 +1126,7 @@ def selftest() -> int:
         registry.registry_update(_del_acc)
         _acc_missing_reason = try_shipped()
         check("empty acceptance_cmd refused at mutate, loads fine",
-              _acc_loaded == "" and '""' in _acc_get_buf.getvalue()
+              _acc_loaded == "" and '""' in _acc_get_text
               and _acc_reason is not None and "set acceptance_cmd" in _acc_reason and "re-run" in _acc_reason
               and _acc_missing_reason is not None and "set acceptance_cmd" in _acc_missing_reason
               and registry.load_registry()["gatefix"]["stage"] != "shipped",
@@ -1081,8 +1139,7 @@ def selftest() -> int:
               and (paths.OUT / "gatefix.verify.log").exists(),
               f"suffixed={[p.name for p in _suffixed_logs]}")
     finally:
-        paths.STATE = real_state
-        paths.refuse_leaf = real_refuse
+        _uncap(gate_real)
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (paths.OUT / "gatefix.verify.log").unlink(missing_ok=True)
@@ -1092,8 +1149,7 @@ def selftest() -> int:
     # 21b. P2-6 lock fallback: writer raises; reader (load_registry, no lock)
     #      proceeds. Stub contention: registry.lock as a directory.
     lock_tmp = paths.TMP / "selftest-lock-tmp"
-    _real_tmp_lock = paths.TMP
-    _real_state_lock = paths.STATE
+    _lock_real = _cap((paths, "TMP"), (paths, "STATE"))
     try:
         shutil.rmtree(lock_tmp, ignore_errors=True)
         lock_tmp.mkdir(parents=True)
@@ -1113,8 +1169,7 @@ def selftest() -> int:
               and "lockfix2" not in registry.load_registry(),
               f"writer={_writer_err!r} reader={_reader}")
     finally:
-        paths.TMP = _real_tmp_lock
-        paths.STATE = _real_state_lock
+        _uncap(_lock_real)
         shutil.rmtree(lock_tmp, ignore_errors=True)
 
     def _slug_err(fn):
@@ -1133,12 +1188,7 @@ def selftest() -> int:
           f"get={_get_slug_err!r} set={_set_slug_err!r} (OrqError -> main exit 1)")
 
     # 21c. P2-6 status: single snapshot + non-dict/missing-key records render.
-    _status_real = {
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "agent_rows": paths.agent_rows,
-        "load_registry": registry.load_registry,
-    }
+    _status_real = _cap((paths, "self_pane"), (paths, "self_ws"), (paths, "agent_rows"), (registry, "load_registry"))
     try:
         _status_calls: list = []
         _fake_rows = [
@@ -1163,10 +1213,7 @@ def selftest() -> int:
             "missagents": {"stage": "legacy-x"},
             "emptyrec": {},
         }
-        _status_buf = io.StringIO()
-        with contextlib.redirect_stdout(_status_buf):
-            _status_rc = status_doctor.cmd_status(argparse.Namespace())
-        _status_out = _status_buf.getvalue()
+        _status_rc, _status_out = _capout(lambda: status_doctor.cmd_status(argparse.Namespace()))
         check("mixed records render",
               _status_rc == 0 and len(_status_calls) == 1
               and "worker-aaa1" in _status_out and "working" in _status_out
@@ -1174,10 +1221,7 @@ def selftest() -> int:
               and "skipped 2 non-dict" in _status_out,
               f"rc={_status_rc} calls={_status_calls} out={_status_out!r}")
     finally:
-        paths.self_pane = _status_real["self_pane"]
-        paths.self_ws = _status_real["self_ws"]
-        paths.agent_rows = _status_real["agent_rows"]
-        registry.load_registry = _status_real["load_registry"]
+        _uncap(_status_real)
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
     #     checks take the caller name as an argument, so no pane lookup is
@@ -1210,16 +1254,9 @@ def selftest() -> int:
               (spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") or "")
               for leaf in paths.LEAF_ROLES))
 
-    spawn_real_globals = {
-        "caller_name": paths.caller_name,
-        "caller_role": paths.caller_role,
-        "self_pane": paths.self_pane,
-        "agent_rows": paths.agent_rows,
-        "run": paths.run,
-        "herdr_json": paths.herdr_json,
-        "require_pane": paths.require_pane,
-        "role_model": spawn.role_model,
-    }
+    spawn_real_globals = _cap((paths, "caller_name"), (paths, "caller_role"), (paths, "self_pane"),
+                              (paths, "agent_rows"), (paths, "run"), (paths, "herdr_json"),
+                              (paths, "require_pane"), (spawn, "role_model"))
     try:
         paths.self_pane = lambda: "w9:pOwn"
         paths.agent_rows = lambda *a, **k: [
@@ -1230,9 +1267,7 @@ def selftest() -> int:
 
         creates: list = []
 
-        def fake_run(cmd, timeout=60, cwd=None):
-            creates.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout='{"sessionID": "stub"}', stderr="")
+        fake_run = _fake_run(creates, stdout='{"sessionID": "stub"}')
 
         def fake_herdr(*a, **k):
             creates.append(a)
@@ -1259,11 +1294,9 @@ def selftest() -> int:
             raise paths.OrqError("require_pane called")
 
         paths.require_pane = counting_require_pane
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None))
+        rc, out_text = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
-              rc == 0 and require_calls == [] and "session:" in out.getvalue(),
+              rc == 0 and require_calls == [] and "session:" in out_text,
               f"rc={rc} require_calls={len(require_calls)}")
 
         role_model_calls: list = []
@@ -1273,21 +1306,16 @@ def selftest() -> int:
             return "stub/role-model"
 
         spawn.role_model = stub_role_model
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
-                                         no_scope=None, model="test/model-x"))
-        override_out = out.getvalue()
+        _ovr_rc, override_out = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
+                                         no_scope=None, model="test/model-x")))
         override_calls = list(role_model_calls)
         role_model_calls.clear()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None))
+        _fb_rc, out_text2 = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn --model override wins over role file; absent falls back to role_model",
               "--model test/model-x" in override_out and override_calls == []
-              and "--model stub/role-model" in out.getvalue() and role_model_calls == ["worker"],
+              and "--model stub/role-model" in out_text2 and role_model_calls == ["worker"],
               f"override={override_out!r} override_calls={override_calls} "
-              f"fallback={out.getvalue()!r} calls={role_model_calls}")
+              f"fallback={out_text2!r} calls={role_model_calls}")
         empty_refused = None
         try:
             spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
@@ -1298,31 +1326,20 @@ def selftest() -> int:
               empty_refused is not None and "--model" in empty_refused,
               f"refused={empty_refused!r}")
     finally:
-        paths.caller_name = spawn_real_globals["caller_name"]
-        paths.caller_role = spawn_real_globals["caller_role"]
-        paths.self_pane = spawn_real_globals["self_pane"]
-        paths.agent_rows = spawn_real_globals["agent_rows"]
-        paths.run = spawn_real_globals["run"]
-        paths.herdr_json = spawn_real_globals["herdr_json"]
-        paths.require_pane = spawn_real_globals["require_pane"]
-        spawn.role_model = spawn_real_globals["role_model"]
+        _uncap(spawn_real_globals)
 
     # 23. P0-6: idle_candidates scoping (unit) + cmd_prune recheck / failed-close
     #     / manual-scope / sweep-Namespace, all on stubbed globals restored in
     #     finally. TMP/LEGACY are rebound to an empty selftest dir so the prune
     #     pane-list rewrite can never touch a live watch file.
-    def prune_row(name, ws, pane_id, sid, status="idle"):
-        return {"name": name, "workspace_id": ws, "pane_id": pane_id,
-                "agent_status": status, "agent_session": {"value": sid}, "cwd": None}
-
     _old_ms = (time.time() - 10 * 3600) * 1000
     cand_sessions = {"sid-alpha": {"updated": _old_ms}, "sid-beta": {"updated": _old_ms},
                      "sid-delta": {"updated": time.time() * 1000},
                      "sid-gamma": {"updated": _old_ms}}
-    cand_rows = [prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
-                 prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta"),
-                 prune_row("worker-delta", "ws-a", "w9:pD1", "sid-delta"),
-                 prune_row("worker-gamma", "ws-a", "w9:pG1", "sid-gamma", "working")]
+    cand_rows = [_row("worker-alpha", "w9:pA1", "sid-alpha", ws="ws-a"),
+                 _row("worker-beta", "w9:pB1", "sid-beta", ws="ws-b"),
+                 _row("worker-delta", "w9:pD1", "sid-delta", ws="ws-a"),
+                 _row("worker-gamma", "w9:pG1", "sid-gamma", "working", ws="ws-a")]
     scoped_orphans, scoped_untouched = prune.idle_candidates(cand_rows, "ws-a", cand_sessions, 2.0)
     global_orphans, _global_untouched = prune.idle_candidates(cand_rows, "", cand_sessions, 2.0)
     check("idle_candidates (new): ws scoped returns only that workspace's idle; '' global",
@@ -1330,22 +1347,11 @@ def selftest() -> int:
           and set(global_orphans) == {"alpha", "beta"},
           f"scoped={sorted(scoped_orphans)} untouched={scoped_untouched} global={sorted(global_orphans)}")
 
-    prune_real = {
-        "refuse_leaf": paths.refuse_leaf,
-        "live_session_ids": prune.live_session_ids,
-        "session_roots": prune.session_roots,
-        "list_sessions": prune.list_sessions,
-        "herdr_json": paths.herdr_json,
-        "load_registry": registry.load_registry,
-        "registry_update": registry.registry_update,
-        "agent_rows": paths.agent_rows,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "run": paths.run,
-        "delete_session": paths.delete_session,
-        "TMP": paths.TMP,
-        "LEGACY": paths.LEGACY,
-    }
+    prune_real = _cap((paths, "refuse_leaf"), (prune, "live_session_ids"), (prune, "session_roots"),
+                      (prune, "list_sessions"), (paths, "herdr_json"), (registry, "load_registry"),
+                      (registry, "registry_update"), (paths, "agent_rows"), (paths, "self_pane"),
+                      (paths, "self_ws"), (paths, "run"), (paths, "delete_session"),
+                      (paths, "TMP"), (paths, "LEGACY"))
     prune_tmp = paths.TMP / "selftest-prune-tmp"
     prune_state: dict = {}
 
@@ -1354,10 +1360,7 @@ def selftest() -> int:
         rows = prune_state["snapshot"] if prune_state["calls"] <= 2 else prune_state["recheck"]
         return [dict(r) for r in rows if not ws or r.get("workspace_id") == ws]
 
-    def prune_run(cmd, timeout=60, cwd=None):
-        prune_state["close"].append(list(cmd))
-        return subprocess.CompletedProcess(cmd, prune_state["close_rc"].get(cmd[-1], 0),
-                                           stdout="", stderr="")
+    prune_run = _fake_run(lambda: prune_state["close"], rc=lambda cmd: prune_state["close_rc"].get(cmd[-1], 0))
 
     def prune_delete(session):
         prune_state["delete"].append(session.get("id"))
@@ -1372,32 +1375,22 @@ def selftest() -> int:
         prune_state.update(snapshot=snapshot, recheck=recheck, close_rc=close_rc or {},
                            close=[], delete=[], calls=0, ws=ws_value)
         prune_tmp.mkdir(parents=True, exist_ok=True)
-        paths.refuse_leaf = lambda *_a, **_k: None
-        prune.live_session_ids = lambda: set()
-        prune.session_roots = lambda: []
-        prune.list_sessions = lambda *_a, **_k: []
-        paths.herdr_json = prune_snapshot_agents
-        registry.load_registry = lambda: {}
-        registry.registry_update = lambda _mut: []
-        paths.agent_rows = prune_rows
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: prune_state["ws"]
-        paths.run = prune_run
-        paths.delete_session = prune_delete
-        paths.TMP = prune_tmp
-        paths.LEGACY = prune_tmp
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None), (prune, "live_session_ids", lambda: set()),
+              (prune, "session_roots", lambda: []), (prune, "list_sessions", lambda *_a, **_k: []),
+              (paths, "herdr_json", prune_snapshot_agents), (registry, "load_registry", lambda: {}),
+              (registry, "registry_update", lambda _mut: []), (paths, "agent_rows", prune_rows),
+              (paths, "self_pane", lambda: "w9:pSelf"), (paths, "self_ws", lambda: prune_state["ws"]),
+              (paths, "run", prune_run), (paths, "delete_session", prune_delete),
+              (paths, "TMP", prune_tmp), (paths, "LEGACY", prune_tmp)])
 
     try:
         prune_setup(
-            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa"),
-             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb")],
-            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa", "working"),
-             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb", "blocked")])
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_a = prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
-                                                idle_hours=2.0, all_workspaces=True))
-        text_a = out.getvalue()
+            [_row("worker-flipa", "w9:pA", "sid-flipa", ws="ws-a"),
+             _row("worker-flipb", "w9:pB", "sid-flipb", ws="ws-a")],
+            [_row("worker-flipa", "w9:pA", "sid-flipa", "working", ws="ws-a"),
+             _row("worker-flipb", "w9:pB", "sid-flipb", "blocked", ws="ws-a")])
+        rc_a, text_a = _capout(lambda: prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                                idle_hours=2.0, all_workspaces=True)))
         check("prune recheck (new): re-fetched working/blocked -> no pane close, logged, no session swept",
               rc_a == 0 and prune_state["close"] == [] and prune_state["delete"] == []
               and "skip close worker-flipa: now working" in text_a
@@ -1405,15 +1398,13 @@ def selftest() -> int:
               f"close={prune_state['close']} delete={prune_state['delete']}")
 
         prune_setup(
-            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
-             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
-            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
-             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            [_row("worker-failc", "w9:pC", "sid-failc", ws="ws-a"),
+             _row("worker-okc", "w9:pD", "sid-okc", ws="ws-a")],
+            [_row("worker-failc", "w9:pC", "sid-failc", ws="ws-a"),
+             _row("worker-okc", "w9:pD", "sid-okc", ws="ws-a")],
             close_rc={"w9:pC": 1, "w9:pD": 0})
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_b = prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
-                                                idle_hours=2.0, all_workspaces=True))
+        rc_b, _text_b = _capout(lambda: prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                                idle_hours=2.0, all_workspaces=True)))
         closed_panes = [cmd[-1] for cmd in prune_state["close"]]
         check("prune failed close (new): rc!=0 session not collected/deleted; rc==0 control is",
               rc_b == 0 and closed_panes == ["w9:pC", "w9:pD"]
@@ -1426,46 +1417,42 @@ def selftest() -> int:
         _b4_reg_skip = {"flipa": {"stage": "working"}, "flipb": {"stage": "working"}}
         _b4_calls_skip: list = []
         prune_setup(
-            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa"),
-             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb")],
-            [prune_row("worker-flipa", "ws-a", "w9:pA", "sid-flipa", "working"),
-             prune_row("worker-flipb", "ws-a", "w9:pB", "sid-flipb", "blocked")])
+            [_row("worker-flipa", "w9:pA", "sid-flipa", ws="ws-a"),
+             _row("worker-flipb", "w9:pB", "sid-flipb", ws="ws-a")],
+            [_row("worker-flipa", "w9:pA", "sid-flipa", "working", ws="ws-a"),
+             _row("worker-flipb", "w9:pB", "sid-flipb", "blocked", ws="ws-a")])
 
         def _b4_update_skip(mut):
             _b4_calls_skip.append(mut)
             return mut(_b4_reg_skip)
 
         registry.registry_update = _b4_update_skip
-        with contextlib.redirect_stdout(io.StringIO()):
-            prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
-                                         idle_hours=2.0, all_workspaces=True))
+        _capout(lambda: prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                         idle_hours=2.0, all_workspaces=True)))
         _b4_skip_ok = not _b4_calls_skip and all(
             rec["stage"] == "working" for rec in _b4_reg_skip.values())
         _b4_reg = {"failc": {"stage": "working"}, "okc": {"stage": "working"}}
         prune_setup(
-            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
-             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
-            [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
-             prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
+            [_row("worker-failc", "w9:pC", "sid-failc", ws="ws-a"),
+             _row("worker-okc", "w9:pD", "sid-okc", ws="ws-a")],
+            [_row("worker-failc", "w9:pC", "sid-failc", ws="ws-a"),
+             _row("worker-okc", "w9:pD", "sid-okc", ws="ws-a")],
             close_rc={"w9:pC": 1, "w9:pD": 0})
         registry.registry_update = lambda mut: mut(_b4_reg)
-        with contextlib.redirect_stdout(io.StringIO()):
-            prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
-                                         idle_hours=2.0, all_workspaces=True))
+        _capout(lambda: prune.cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
+                                         idle_hours=2.0, all_workspaces=True)))
         check("prune retire_plan gated (B-4): all-skipped no append; failed no append; one rc0 appends",
               _b4_skip_ok and _b4_reg["okc"]["stage"] == "retired"
               and _b4_reg["failc"]["stage"] == "working",
               f"skip_ok={_b4_skip_ok} calls_skip={len(_b4_calls_skip)} reg={_b4_reg}")
 
-        prune_setup([prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
-                     prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta")], [], ws_value="ws-a")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_c = prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
-                                                idle_hours=2.0, all_workspaces=False))
+        prune_setup([_row("worker-alpha", "w9:pA1", "sid-alpha", ws="ws-a"),
+                     _row("worker-beta", "w9:pB1", "sid-beta", ws="ws-b")], [], ws_value="ws-a")
+        rc_c, text_c = _capout(lambda: prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                                idle_hours=2.0, all_workspaces=False)))
         check("manual prune default (new): self_ws() scopes candidates to caller's workspace",
-              rc_c == 0 and "worker-alpha" in out.getvalue() and "worker-beta" not in out.getvalue(),
-              out.getvalue().splitlines()[2] if len(out.getvalue().splitlines()) > 2 else "")
+              rc_c == 0 and "worker-alpha" in text_c and "worker-beta" not in text_c,
+              text_c.splitlines()[2] if len(text_c.splitlines()) > 2 else "")
 
         prune_setup([], [], ws_value="")
         err = io.StringIO()
@@ -1497,33 +1484,13 @@ def selftest() -> int:
               and captured[1].workspace == "ws-a" and captured[1].all_workspaces is False,
               f"{[(c.workspace, c.all_workspaces) for c in captured]}")
     finally:
-        paths.refuse_leaf = prune_real["refuse_leaf"]
-        prune.live_session_ids = prune_real["live_session_ids"]
-        prune.session_roots = prune_real["session_roots"]
-        prune.list_sessions = prune_real["list_sessions"]
-        paths.herdr_json = prune_real["herdr_json"]
-        registry.load_registry = prune_real["load_registry"]
-        registry.registry_update = prune_real["registry_update"]
-        paths.agent_rows = prune_real["agent_rows"]
-        paths.self_pane = prune_real["self_pane"]
-        paths.self_ws = prune_real["self_ws"]
-        paths.run = prune_real["run"]
-        paths.delete_session = prune_real["delete_session"]
-        paths.TMP = prune_real["TMP"]
-        paths.LEGACY = prune_real["LEGACY"]
+        _uncap(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
 
     # 24. P1-7: dispatch snapshot/transition + scoped poll + isinstance guard.
-    dispatch_real = {
-        "caller_role": paths.caller_role,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "agent_rows": paths.agent_rows,
-        "load_registry": registry.load_registry,
-        "run": paths.run,
-        "BRIEFS": paths.BRIEFS,
-    }
-    real_sleep = time.sleep
+    dispatch_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
+                         (paths, "agent_rows"), (registry, "load_registry"), (paths, "run"),
+                         (paths, "BRIEFS"), (time, "sleep"))
     dbriefs = paths.TMP / "selftest-dispatch-briefs"
     dstate: dict = {}
 
@@ -1539,11 +1506,8 @@ def selftest() -> int:
         ]
         return [dict(r) for r in rows if not ws or r.get("workspace_id") == ws]
 
-    def d_run(cmd, timeout=60, cwd=None):
-        dstate["prompts"].append(list(cmd))
-        if dstate.get("flip"):
-            dstate["status"] = "working"
-        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+    d_run = _fake_run(lambda: dstate["prompts"], stdout="{}",
+                      effect=lambda cmd: dstate.__setitem__("status", "working") if dstate.get("flip") else None)
 
     def d_setup(status, flip=False, bad=False):
         dstate.clear()
@@ -1552,73 +1516,49 @@ def selftest() -> int:
     try:
         dbriefs.mkdir(parents=True, exist_ok=True)
         (dbriefs / "worker-ordofix.md").write_text("brief\n")
-        paths.caller_role = lambda: None
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: "ws-a"
-        paths.agent_rows = d_rows
-        registry.load_registry = lambda: {"ordofix": {"stage": "working"}}
-        paths.run = d_run
-        paths.BRIEFS = dbriefs
-        time.sleep = lambda *_a, **_k: None
+        _set([(paths, "caller_role", lambda: None), (paths, "self_pane", lambda: "w9:pSelf"),
+              (paths, "self_ws", lambda: "ws-a"), (paths, "agent_rows", d_rows),
+              (registry, "load_registry", lambda: {"ordofix": {"stage": "working"}}),
+              (paths, "run", d_run), (paths, "BRIEFS", dbriefs), (time, "sleep", lambda *_a, **_k: None)])
         dns = argparse.Namespace(role="worker", slug="ordofix")
 
         d_setup("working")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc4 = brief_dispatch.cmd_dispatch(dns)
+        rc4, out_text = _capout(lambda: brief_dispatch.cmd_dispatch(dns))
         check("dispatch already-working never returns 0; exit3 semantics match SKILL.md "
               "(already-working -> exit 4, no prompt, scoped poll)",
-              rc4 == 4 and dstate["prompts"] == [] and "already working" in out.getvalue()
+              rc4 == 4 and dstate["prompts"] == [] and "already working" in out_text
               and dstate["ws_calls"] and all(c == "ws-a" for c in dstate["ws_calls"]),
               f"rc={rc4} prompts={len(dstate['prompts'])} ws={dstate['ws_calls']}")
 
         d_setup("idle", flip=True)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc0 = brief_dispatch.cmd_dispatch(dns)
+        rc0, _out0 = _capout(lambda: brief_dispatch.cmd_dispatch(dns))
         check("dispatch transition idle->working returns 0 once, polls scoped to self_ws",
               rc0 == 0 and len(dstate["prompts"]) == 1
               and dstate["ws_calls"] and all(c == "ws-a" for c in dstate["ws_calls"]),
               f"rc={rc0} prompts={len(dstate['prompts'])} ws={dstate['ws_calls']}")
 
         d_setup("idle", flip=False)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc3 = brief_dispatch.cmd_dispatch(dns)
+        rc3, out_text3 = _capout(lambda: brief_dispatch.cmd_dispatch(dns))
         check("dispatch prompt-delivered-not-yet-working returns 3, do not resubmit",
               rc3 == 3 and len(dstate["prompts"]) == 1
-              and "delivered, not yet working" in out.getvalue()
+              and "delivered, not yet working" in out_text3
               and all(c == "ws-a" for c in dstate["ws_calls"]),
               f"rc={rc3} prompts={len(dstate['prompts'])} ws_calls={len(dstate['ws_calls'])}")
 
         d_setup("idle", bad=True)
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc_bad = cli.main(["dispatch", "worker", "ordofix"])
+        rc_bad, _o_bad, err_text = _capboth(lambda: cli.main(["dispatch", "worker", "ordofix"]))
         check("dispatch non-dict agent row -> clean OrqError exit 1 via main, no AttributeError",
-              rc_bad == 1 and "non-object row" in err.getvalue()
-              and "AttributeError" not in err.getvalue() and dstate["prompts"] == [],
-              f"rc={rc_bad} err={err.getvalue().strip()}")
+              rc_bad == 1 and "non-object row" in err_text
+              and "AttributeError" not in err_text and dstate["prompts"] == [],
+              f"rc={rc_bad} err={err_text.strip()}")
     finally:
-        paths.caller_role = dispatch_real["caller_role"]
-        paths.self_pane = dispatch_real["self_pane"]
-        paths.self_ws = dispatch_real["self_ws"]
-        paths.agent_rows = dispatch_real["agent_rows"]
-        registry.load_registry = dispatch_real["load_registry"]
-        paths.run = dispatch_real["run"]
-        paths.BRIEFS = dispatch_real["BRIEFS"]
-        time.sleep = real_sleep
+        _uncap(dispatch_real)
         shutil.rmtree(dbriefs, ignore_errors=True)
 
     # 25. P1-8: brief slug/empty exits pre-write, meter caller-only, tmp+replace
     #     overwrite with report-only rotation.
-    brief_real = {
-        "caller_role": paths.caller_role,
-        "BRIEFS": paths.BRIEFS,
-        "OUT": paths.OUT,
-        "meter": brief_dispatch.meter,
-    }
-    real_stdin = sys.stdin
+    brief_real = _cap((paths, "caller_role"), (paths, "BRIEFS"), (paths, "OUT"),
+                      (brief_dispatch, "meter"), (sys, "stdin"))
     bbriefs = paths.TMP / "selftest-briefs-p18"
     bout = paths.TMP / "selftest-out-p18"
     bname = "worker-ordofix"
@@ -1637,27 +1577,20 @@ def selftest() -> int:
         sys.stdin = io.StringIO(body_text)
 
     try:
-        paths.caller_role = lambda: None
-        paths.BRIEFS = bbriefs
-        paths.OUT = bout
-        brief_dispatch.meter = lambda body, role: metered.append(body)
+        _set([(paths, "caller_role", lambda: None), (paths, "BRIEFS", bbriefs), (paths, "OUT", bout),
+              (brief_dispatch, "meter", lambda body, role: metered.append(body))])
 
         b_setup("  \n\t\n")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_empty = cli.main(["brief", "worker", "ordofix"])
+        rc_empty, out_text = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         check("empty brief exit2 pre-write; rewrite rotates report only (empty case: no write, no rotate)",
               rc_empty == 2 and bbrief.read_text() == "OLD BRIEF\n"
               and breport.read_text() == "OLD REPORT\n" and not bprev.exists()
               and metered == [] and list(bbriefs.glob("*.tmp")) == [],
-              f"rc={rc_empty} metered={metered} out={out.getvalue().strip()!r}")
+              f"rc={rc_empty} metered={metered} out={out_text.strip()!r}")
 
         caller_body = "CallerBodyMarker fact orq.py:123 `quoted` measured\n"
         b_setup(caller_body)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_ok = cli.main(["brief", "worker", "ordofix"])
-        stdout_text = out.getvalue()
+        rc_ok, stdout_text = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         brief_text = bbrief.read_text() if bbrief.exists() else ""
         check("rewrite rotates report only; brief overwritten via tmp+replace, meter sees caller only",
               rc_ok == 0 and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
@@ -1677,49 +1610,28 @@ def selftest() -> int:
         bbrief.write_text("OLD BRIEF\n")
         breport.write_text("OLD REPORT\n")
         metered.clear()
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc_slug = cli.main(["brief", "worker", "BAD!!"])
+        rc_slug, _o_slug, err_text = _capboth(lambda: cli.main(["brief", "worker", "BAD!!"]))
         check("brief invalid slug exit2 before any write",
-              rc_slug == 2 and "invalid slug" in err.getvalue() and metered == []
+              rc_slug == 2 and "invalid slug" in err_text and metered == []
               and bbrief.read_text() == "OLD BRIEF\n" and breport.read_text() == "OLD REPORT\n"
               and sorted(p.name for p in bbriefs.iterdir()) == before_files,
-              f"rc={rc_slug} err={err.getvalue().strip()}")
+              f"rc={rc_slug} err={err_text.strip()}")
     finally:
-        paths.caller_role = brief_real["caller_role"]
-        paths.BRIEFS = brief_real["BRIEFS"]
-        paths.OUT = brief_real["OUT"]
-        brief_dispatch.meter = brief_real["meter"]
-        sys.stdin = real_stdin
+        _uncap(brief_real)
         shutil.rmtree(bbriefs, ignore_errors=True)
         shutil.rmtree(bout, ignore_errors=True)
 
     # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
     #     OrqError exit 1 via main, no "spawned" print; success control.
-    spawn9_real = {
-        "caller_role": paths.caller_role,
-        "caller_name": paths.caller_name,
-        "agent_rows": paths.agent_rows,
-        "role_model": spawn.role_model,
-        "require_pane": paths.require_pane,
-        "run": paths.run,
-        "herdr_json": paths.herdr_json,
-        "delete_session": paths.delete_session,
-        "registry_update": registry.registry_update,
-        "ensure_watcher": spawn.ensure_watcher,
-        "TMP": paths.TMP,
-        "LEGACY": paths.LEGACY,
-    }
+    spawn9_real = _cap((paths, "caller_role"), (paths, "caller_name"), (paths, "agent_rows"),
+                       (spawn, "role_model"), (paths, "require_pane"), (paths, "run"),
+                       (paths, "herdr_json"), (paths, "delete_session"), (registry, "registry_update"),
+                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"))
     s_tmp = paths.TMP / "selftest-spawn-p19-tmp"
     sstate: dict = {}
 
-    def s_run(cmd, timeout=60, cwd=None):
-        sstate["run"].append(list(cmd))
-        if cmd and cmd[0] == "opencode":
-            return subprocess.CompletedProcess(cmd, 0, stdout='{"sessionID": "stub-sid"}', stderr="")
-        if cmd[:3] == ["herdr", "agent", "start"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout='{"result": {"agent": {"name": "x"}}}', stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+    s_run = _fake_run(lambda: sstate["run"],
+                      stdout=lambda cmd: '{"sessionID": "stub-sid"}' if cmd and cmd[0] == "opencode" else '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] else "{}")
 
     def s_herdr(*a, **_k):
         sstate["herdr"].append(a)
@@ -1745,61 +1657,42 @@ def selftest() -> int:
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
-        paths.caller_role = lambda: None
-        paths.caller_name = lambda: None
-        paths.agent_rows = lambda *a, **k: []
-        spawn.role_model = lambda role: "stub-model"
-        paths.require_pane = lambda: "w9:pOwn"
-        paths.run = s_run
-        paths.herdr_json = s_herdr
-        paths.delete_session = lambda session: sstate["deleted"].append(session) or True
-        spawn.ensure_watcher = lambda pane: sstate["watched"].append(pane) or "watcher stub"
-        paths.TMP = s_tmp
-        paths.LEGACY = s_tmp
+        _set([(paths, "caller_role", lambda: None), (paths, "caller_name", lambda: None),
+              (paths, "agent_rows", lambda *a, **k: []), (spawn, "role_model", lambda role: "stub-model"),
+              (paths, "require_pane", lambda: "w9:pOwn"), (paths, "run", s_run),
+              (paths, "herdr_json", s_herdr),
+              (paths, "delete_session", lambda session: sstate["deleted"].append(session) or True),
+              (spawn, "ensure_watcher", lambda pane: sstate["watched"].append(pane) or "watcher stub"),
+              (paths, "TMP", s_tmp), (paths, "LEGACY", s_tmp)])
 
         s_setup(ok=False)
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc_fail = cli.main(["spawn", "worker", "ordofix"])
+        rc_fail, out_text, err_text = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
         closed = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "close"]]
         allow_left = paths.read_allow("w9:pOwn")
         check("registry-write failure -> cleanup + exit1, no spawned-on-failure print",
-              rc_fail == 1 and "spawned" not in out.getvalue()
-              and "spawned" not in err.getvalue()
-              and "registry unwritable: stubbed" in err.getvalue()
+              rc_fail == 1 and "spawned" not in out_text
+              and "spawned" not in err_text
+              and "registry unwritable: stubbed" in err_text
               and closed == [["herdr", "pane", "close", "w9:pNew"]]
               and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
               and allow_left == [] and sstate["watched"] == []
               and sstate["registry_calls"] == 1,
-              f"rc={rc_fail} out={out.getvalue()!r} err={err.getvalue().strip()!r} "
+              f"rc={rc_fail} out={out_text!r} err={err_text.strip()!r} "
               f"closed={closed} deleted={sstate['deleted']} allow={allow_left}")
 
         s_setup(ok=True)
         paths.list_file("w9:pSibling").write_text("w9:pStay\n")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_spawn_ok = cli.main(["spawn", "worker", "ordofix"])
+        rc_spawn_ok, out_text = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
         reg = (sstate["registry_data"] or {}).get("ordofix", {})
         check("spawn success control: registry-ok prints spawned, watcher ensured, pane allowed",
-              rc_spawn_ok == 0 and "spawned worker-ordofix pane=w9:pNew" in out.getvalue()
+              rc_spawn_ok == 0 and "spawned worker-ordofix pane=w9:pNew" in out_text
               and sstate["watched"] == ["w9:pOwn"] and paths.read_allow("w9:pOwn") == ["w9:pNew"]
               and paths.read_allow("w9:pSibling") == ["w9:pStay"]
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
-              f"rc={rc_spawn_ok} out={out.getvalue().strip()!r} reg={reg}")
+              f"rc={rc_spawn_ok} out={out_text.strip()!r} reg={reg}")
     finally:
-        paths.caller_role = spawn9_real["caller_role"]
-        paths.caller_name = spawn9_real["caller_name"]
-        paths.agent_rows = spawn9_real["agent_rows"]
-        spawn.role_model = spawn9_real["role_model"]
-        paths.require_pane = spawn9_real["require_pane"]
-        paths.run = spawn9_real["run"]
-        paths.herdr_json = spawn9_real["herdr_json"]
-        paths.delete_session = spawn9_real["delete_session"]
-        registry.registry_update = spawn9_real["registry_update"]
-        spawn.ensure_watcher = spawn9_real["ensure_watcher"]
-        paths.TMP = spawn9_real["TMP"]
-        paths.LEGACY = spawn9_real["LEGACY"]
+        _uncap(spawn9_real)
         shutil.rmtree(s_tmp, ignore_errors=True)
 
     # 27. P1-10: reviewpack untracked contents (real temp git repo fixture):
@@ -1813,14 +1706,7 @@ def selftest() -> int:
         shutil.rmtree(pack_repo, ignore_errors=True)
         shutil.rmtree(pack_out, ignore_errors=True)
         pack_repo.mkdir(parents=True)
-        for _args in (["init", "-q"], ["config", "user.email", "selftest@example.invalid"],
-                      ["config", "user.name", "selftest"]):
-            paths.run(["git", "-C", str(pack_repo), *_args], timeout=30)
-        (pack_repo / "f.txt").write_text("before\n")
-        (pack_repo / "target").mkdir()
-        (pack_repo / "target" / "tracked.txt").write_text("tracked before\n")
-        paths.run(["git", "-C", str(pack_repo), "add", "f.txt", "target/tracked.txt"], timeout=30)
-        paths.run(["git", "-C", str(pack_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], timeout=30)
+        _git_repo(pack_repo, {"f.txt": "before\n", "target/tracked.txt": "tracked before\n"})
         (pack_repo / "f.txt").write_text("before\nafter\n")
         (pack_repo / "target" / "tracked.txt").write_text("tracked after\n")
         (pack_repo / "new.txt").write_text("hello new file\n")
@@ -1828,9 +1714,7 @@ def selftest() -> int:
         (pack_repo / "big.txt").write_text("y" * (50 * 1024 + 100))
         (pack_repo / "target" / "excluded.txt").write_text("excluded-secret\n")
         paths.REVIEWS = pack_out
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_pack = prune.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD"))
+        rc_pack, _pack_out = _capout(lambda: prune.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD")))
         pack_text = (pack_out / "ordofix.md").read_text()
         check("reviewpack (new): untracked text present, binary skipped, >50KiB truncated marker",
               rc_pack == 0 and "hello new file" in pack_text
@@ -1861,30 +1745,15 @@ def selftest() -> int:
     #     (0 only when all close), failed-close session kept via still_live,
     #     busy/blocked refusal intact first; fresh refuses blocked too.
     #     All closes are stubbed `run` calls: zero real pane operations.
-    retire_real = {
-        "refuse_leaf": paths.refuse_leaf,
-        "agent_rows": paths.agent_rows,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "list_file": paths.list_file,
-        "run": paths.run,
-        "live_session_ids": prune.live_session_ids,
-        "delete_session": paths.delete_session,
-        "registry_update": registry.registry_update,
-        "role_model": spawn.role_model,
-    }
+    retire_real = _cap((paths, "refuse_leaf"), (paths, "agent_rows"), (paths, "self_pane"),
+                       (paths, "self_ws"), (paths, "list_file"), (paths, "run"),
+                       (prune, "live_session_ids"), (paths, "delete_session"),
+                       (registry, "registry_update"), (spawn, "role_model"))
     retire_tmp = paths.TMP / "selftest-retire-tmp"
     allow_path = retire_tmp / "allow.txt"
     rstate: dict = {}
 
-    def retire_row(name, pane_id, sid, status="idle"):
-        return {"name": name, "pane_id": pane_id, "agent_status": status,
-                "agent_session": {"value": sid}, "cwd": None}
-
-    def retire_run(cmd, timeout=60, cwd=None):
-        rstate["close"].append(list(cmd))
-        return subprocess.CompletedProcess(cmd, rstate["close_rc"].get(cmd[-1], 0),
-                                           stdout="", stderr="stub close boom")
+    retire_run = _fake_run(lambda: rstate["close"], rc=lambda cmd: rstate["close_rc"].get(cmd[-1], 0), stderr="stub close boom")
 
     def retire_setup(rows, close_rc=None, live=()):
         rstate.clear()
@@ -1896,26 +1765,20 @@ def selftest() -> int:
         return mutate({})
 
     try:
-        paths.refuse_leaf = lambda *_a, **_k: None
-        paths.agent_rows = lambda ws=None: [dict(r) for r in rstate["rows"]]
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: "ws-a"
-        paths.list_file = lambda pane: allow_path
-        paths.run = retire_run
-        prune.live_session_ids = lambda: set(rstate["live"])
-        paths.delete_session = lambda s: rstate["delete"].append(s.get("id")) or True
-        registry.registry_update = retire_registry
-        spawn.role_model = lambda role: "stub-model"
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None),
+              (paths, "agent_rows", lambda ws=None: [dict(r) for r in rstate["rows"]]),
+              (paths, "self_pane", lambda: "w9:pSelf"), (paths, "self_ws", lambda: "ws-a"),
+              (paths, "list_file", lambda pane: allow_path), (paths, "run", retire_run),
+              (prune, "live_session_ids", lambda: set(rstate["live"])),
+              (paths, "delete_session", lambda s: rstate["delete"].append(s.get("id")) or True),
+              (registry, "registry_update", retire_registry), (spawn, "role_model", lambda role: "stub-model")])
         retire_args = argparse.Namespace(target="ordofix", force=False, keep_sessions=False)
-        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
-                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+        retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_retire = prune.cmd_retire(retire_args)
-        retire_text = out.getvalue()
+        rc_retire, retire_text = _capout(lambda: prune.cmd_retire(retire_args))
         fresh_err = None
-        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad", "blocked")])
+        retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad", "blocked")])
         rstate["close"] = []
         try:
             prune.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
@@ -1930,11 +1793,10 @@ def selftest() -> int:
               f"rc={rc_retire} fresh={fresh_err!r} text={retire_text!r}")
         # Re-run the failed-close scenario to inspect session deletion: the
         # still-live failed pane's session is skipped, the closed one deleted.
-        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
-                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+        retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc_retire2 = prune.cmd_retire(retire_args)
+        rc_retire2, _t2 = _capout(lambda: prune.cmd_retire(retire_args))
         check("retire failed close (new): all targets attempted, still-live session kept, closed session deleted",
               rc_retire2 == 1 and [c[-1] for c in rstate["close"]] == ["w9:pBad", "w9:pOk"]
               and rstate["delete"] == ["sid-ok"],
@@ -1942,85 +1804,52 @@ def selftest() -> int:
         # B-3: failed pane stays in allow, record not marked retired.
         _b3_reg = {"ordofix": {"stage": "working"}}
         registry.registry_update = lambda mutate: mutate(_b3_reg)
-        retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
-                      retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+        retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_b3 = prune.cmd_retire(retire_args)
+        rc_b3, _b3_text = _capout(lambda: prune.cmd_retire(retire_args))
         registry.registry_update = retire_registry
         _b3_allow = allow_path.read_text().splitlines()
         check("retire failed-close keeps allow+unretired (stubbed closes) (B-3)",
               rc_b3 == 1 and "w9:pBad" in _b3_allow and "w9:pOk" not in _b3_allow
               and _b3_reg["ordofix"]["stage"] == "working"
-              and "failed to close:" in out.getvalue() and "-> retired" not in out.getvalue(),
-              f"rc={rc_b3} allow={_b3_allow} reg={_b3_reg} out={out.getvalue()!r}")
-        retire_setup([retire_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_retire_ok = prune.cmd_retire(retire_args)
+              and "failed to close:" in _b3_text and "-> retired" not in _b3_text,
+              f"rc={rc_b3} allow={_b3_allow} reg={_b3_reg} out={_b3_text!r}")
+        retire_setup([_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
+        rc_retire_ok, out_text = _capout(lambda: prune.cmd_retire(retire_args))
         check("retire all-close-ok control (new): exit 0, no failed listing",
-              rc_retire_ok == 0 and "failed to close:" not in out.getvalue()
+              rc_retire_ok == 0 and "failed to close:" not in out_text
               and rstate["delete"] == ["sid-ok"],
-              f"rc={rc_retire_ok} out={out.getvalue()!r}")
-        retire_setup([retire_row("worker-ordofix", "w9:pBlocked", "sid-x", "blocked")])
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_retire_busy = prune.cmd_retire(retire_args)
+              f"rc={rc_retire_ok} out={out_text!r}")
+        retire_setup([_row("worker-ordofix", "w9:pBlocked", "sid-x", "blocked")])
+        rc_retire_busy, out_text = _capout(lambda: prune.cmd_retire(retire_args))
         check("retire busy/blocked refusal intact first (new): exit 1, zero closes attempted",
               rc_retire_busy == 1 and rstate["close"] == []
-              and "still working or blocked" in out.getvalue(),
+              and "still working or blocked" in out_text,
               f"rc={rc_retire_busy} close={rstate['close']}")
     finally:
-        paths.refuse_leaf = retire_real["refuse_leaf"]
-        paths.agent_rows = retire_real["agent_rows"]
-        paths.self_pane = retire_real["self_pane"]
-        paths.self_ws = retire_real["self_ws"]
-        paths.list_file = retire_real["list_file"]
-        paths.run = retire_real["run"]
-        prune.live_session_ids = retire_real["live_session_ids"]
-        paths.delete_session = retire_real["delete_session"]
-        registry.registry_update = retire_real["registry_update"]
-        spawn.role_model = retire_real["role_model"]
+        _uncap(retire_real)
         shutil.rmtree(retire_tmp, ignore_errors=True)
 
     # 29. P1-12: doctor role-aware watcher check (leaf WARN / foreman+None
     #     FAIL on the same missing-pid fixture; fail counts differ by one)
     #     and per-profile OSError -> FAIL line, doctor completes (stubbed
     #     caller_role/read_pid/agent_rows/AGENTS, restored in finally).
-    doctor_real = {
-        "caller_role": paths.caller_role,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "read_pid": paths.read_pid,
-        "watcher_dead": paths.watcher_dead,
-        "pid_alive": paths.pid_alive,
-        "agent_rows": paths.agent_rows,
-        "load_registry": registry.load_registry,
-        "read_allow": paths.read_allow,
-        "AGENTS": paths.AGENTS,
-    }
+    doctor_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
+                       (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
+                       (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
+                       (paths, "AGENTS"))
     dstate2: dict = {}
 
     def doctor_run_among(role_value):
-        out = io.StringIO()
         paths.caller_role = lambda: role_value
-        with contextlib.redirect_stdout(out):
-            rc = status_doctor.cmd_doctor(None)
-        text = out.getvalue()
+        rc, text = _capout(lambda: status_doctor.cmd_doctor(None))
         match = re.search(r"\n(\d+)/(\d+) ok, (\d+) warning", text)
         ok_n, total_n = (int(match.group(1)), int(match.group(2))) if match else (-1, -1)
         return rc, text, total_n - ok_n
 
     try:
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: ""
-        paths.read_pid = lambda pane: None
-        paths.watcher_dead = lambda pane: None
-        paths.pid_alive = lambda pid: False
-        paths.agent_rows = lambda *a, **k: []
-        registry.load_registry = lambda: {}
-        paths.read_allow = lambda pane: []
+        _doctor_stubs(None)
         _rc_leaf, leaf_text, leaf_fails = doctor_run_among("worker")
         _rc_fore, fore_text, fore_fails = doctor_run_among("foreman")
         _rc_none, none_text, none_fails = doctor_run_among(None)
@@ -2038,10 +1867,7 @@ def selftest() -> int:
                 (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub-model\n")
         paths.AGENTS = agents_tmp
         paths.caller_role = lambda: "foreman"
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc_doc = status_doctor.cmd_doctor(None)
-        doc_text = out.getvalue()
+        rc_doc, doc_text = _capout(lambda: status_doctor.cmd_doctor(None))
         check("doctor profile OSError (new): FAIL line for unreadable profile, no traceback, models check still runs",
               "FAIL worker.md profile read" in doc_text
               and "all role models identical" in doc_text
@@ -2049,16 +1875,7 @@ def selftest() -> int:
               and isinstance(rc_doc, int),
               f"rc={rc_doc}")
     finally:
-        paths.caller_role = doctor_real["caller_role"]
-        paths.self_pane = doctor_real["self_pane"]
-        paths.self_ws = doctor_real["self_ws"]
-        paths.read_pid = doctor_real["read_pid"]
-        paths.watcher_dead = doctor_real["watcher_dead"]
-        paths.pid_alive = doctor_real["pid_alive"]
-        paths.agent_rows = doctor_real["agent_rows"]
-        registry.load_registry = doctor_real["load_registry"]
-        paths.read_allow = doctor_real["read_allow"]
-        paths.AGENTS = doctor_real["AGENTS"]
+        _uncap(doctor_real)
         shutil.rmtree(paths.TMP / "selftest-doctor-agents", ignore_errors=True)
 
     # P1-13: per-settle meter.jsonl. One row per flush (pending cleared first);
@@ -2119,9 +1936,7 @@ def selftest() -> int:
         case_family = {child: child_status}
         case_panes = {"w9:pStall": {"name": name, "status": "done", "named": True},
                       "w9:pStallC": {"name": child, "status": child_status, "named": True}}
-        w, box = fake_watcher(label, case_seqs, case_panes)
-        w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
-        w.meter_path.unlink(missing_ok=True)
+        w, box = fake_watcher(label, case_seqs, case_panes, meter=True)
         w.quiet_ms = 0.2
         w.panes = {pid: dict(entry) for pid, entry in case_panes.items()}
         w.live_family = lambda slug: [{"name": n, "status": s} for n, s in case_family.items()
@@ -2184,15 +1999,10 @@ def selftest() -> int:
     # and unlink; survives SIGTERM -> exactly one SIGKILL, then death and
     # unlink; never dies -> no unlink and no second start; foreign pid ->
     # no signal at all, stale pid file unlinked, fresh start ensured.
-    restart_real = {
-        "refuse_leaf": paths.refuse_leaf,
-        "read_pid": paths.read_pid,
-        "pid_alive": paths.pid_alive,
-        "ensure_watcher": spawn.ensure_watcher,
-        "_pid_is_our_watcher": paths._pid_is_our_watcher,
-    }
-    restart_real_kill = os.kill
-    restart_real_sleep = time.sleep
+    restart_real = _cap((paths, "refuse_leaf"), (paths, "read_pid"), (paths, "pid_alive"),
+                        (spawn, "ensure_watcher"), (paths, "_pid_is_our_watcher"),
+                        (os, "kill"), (time, "sleep"))
+    _pid_real = paths._pid_is_our_watcher
     restart_pane = "w9:pRestart"
     restart_pid_path = paths.pid_file(restart_pane)
 
@@ -2206,20 +2016,16 @@ def selftest() -> int:
             elif sig == signal.SIGTERM and mode == "dies":
                 rstate["alive"] = False
 
-        paths.refuse_leaf = lambda *_a, **_k: None
-        paths.read_pid = lambda pane: 424242
-        paths.pid_alive = lambda pid: rstate["alive"]
-        paths._pid_is_our_watcher = lambda pid, pane: mode != "foreign"
-        spawn.ensure_watcher = lambda pane: rstate["ensure"].append(pane) or "watcher started (pid 999)"
-        os.kill = fake_kill
-        time.sleep = lambda *_a, **_k: None
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None), (paths, "read_pid", lambda pane: 424242),
+              (paths, "pid_alive", lambda pid: rstate["alive"]),
+              (paths, "_pid_is_our_watcher", lambda pid, pane: mode != "foreign"),
+              (spawn, "ensure_watcher", lambda pane: rstate["ensure"].append(pane) or "watcher started (pid 999)"),
+              (os, "kill", fake_kill), (time, "sleep", lambda *_a, **_k: None)])
         restart_pid_path.parent.mkdir(parents=True, exist_ok=True)
         restart_pid_path.write_text("424242")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = watcher_mod.cmd_watch(argparse.Namespace(
-                selftest=False, stop=False, restart=True, pane=restart_pane))
-        return rc, out.getvalue(), rstate, restart_pid_path.exists()
+        rc, out_text = _capout(lambda: watcher_mod.cmd_watch(argparse.Namespace(
+                selftest=False, stop=False, restart=True, pane=restart_pane)))
+        return rc, out_text, rstate, restart_pid_path.exists()
 
     try:
         rc_a, _out_a, st_a, exists_a = run_restart("dies")
@@ -2241,16 +2047,10 @@ def selftest() -> int:
               and st_f["ensure"] == [restart_pane],
               f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} ensure={st_f['ensure']}")
         check("_pid_is_our_watcher (real /proc): own selftest pid is not a watcher for a fake pane",
-              restart_real["_pid_is_our_watcher"](os.getpid(), restart_pane) is False,
+              _pid_real(os.getpid(), restart_pane) is False,
               "self pid has no watch token for restart_pane")
     finally:
-        paths.refuse_leaf = restart_real["refuse_leaf"]
-        paths.read_pid = restart_real["read_pid"]
-        paths.pid_alive = restart_real["pid_alive"]
-        spawn.ensure_watcher = restart_real["ensure_watcher"]
-        paths._pid_is_our_watcher = restart_real["_pid_is_our_watcher"]
-        os.kill = restart_real_kill
-        time.sleep = restart_real_sleep
+        _uncap(restart_real)
         restart_pid_path.unlink(missing_ok=True)
 
     # 31b. B-7 identity: watch --stop, via fake pid_alive/kill seams plus an
@@ -2258,14 +2058,8 @@ def selftest() -> int:
     # read, no real watcher signalled) on the real pid file under the drill
     # TMP: foreign pid -> no signal, stale pid file unlinked; verified
     # watcher -> existing SIGTERM stop signalling, pid file unlinked.
-    stop_real = {
-        "refuse_leaf": paths.refuse_leaf,
-        "read_pid": paths.read_pid,
-        "pid_alive": paths.pid_alive,
-        "_pid_is_our_watcher": paths._pid_is_our_watcher,
-    }
-    stop_real_kill = os.kill
-    stop_real_sleep = time.sleep
+    stop_real = _cap((paths, "refuse_leaf"), (paths, "read_pid"), (paths, "pid_alive"),
+                     (paths, "_pid_is_our_watcher"), (os, "kill"), (time, "sleep"))
     stop_pane = "w9:pStop"
     stop_pid_path = paths.pid_file(stop_pane)
     stop_pid = 424243
@@ -2278,19 +2072,15 @@ def selftest() -> int:
             if sig == signal.SIGTERM:
                 sstate["alive"] = False
 
-        paths.refuse_leaf = lambda *_a, **_k: None
-        paths.read_pid = lambda pane: stop_pid
-        paths.pid_alive = lambda pid: sstate["alive"]
-        paths._pid_is_our_watcher = lambda pid, pane: mode != "foreign"
-        os.kill = fake_kill
-        time.sleep = lambda *_a, **_k: None
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None), (paths, "read_pid", lambda pane: stop_pid),
+              (paths, "pid_alive", lambda pid: sstate["alive"]),
+              (paths, "_pid_is_our_watcher", lambda pid, pane: mode != "foreign"),
+              (os, "kill", fake_kill), (time, "sleep", lambda *_a, **_k: None)])
         stop_pid_path.parent.mkdir(parents=True, exist_ok=True)
         stop_pid_path.write_text(str(stop_pid))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = watcher_mod.cmd_watch(argparse.Namespace(
-                selftest=False, stop=True, restart=False, pane=stop_pane))
-        return rc, out.getvalue(), sstate, stop_pid_path.exists()
+        rc, out_text = _capout(lambda: watcher_mod.cmd_watch(argparse.Namespace(
+                selftest=False, stop=True, restart=False, pane=stop_pane)))
+        return rc, out_text, sstate, stop_pid_path.exists()
 
     try:
         rc_f, out_f, st_f, exists_f = run_stop("foreign")
@@ -2303,12 +2093,7 @@ def selftest() -> int:
               f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} out={out_f.strip()!r}; "
               f"verified rc={rc_v} sig={st_v['signals']} exists={exists_v} out={out_v.strip()!r}")
     finally:
-        paths.refuse_leaf = stop_real["refuse_leaf"]
-        paths.read_pid = stop_real["read_pid"]
-        paths.pid_alive = stop_real["pid_alive"]
-        paths._pid_is_our_watcher = stop_real["_pid_is_our_watcher"]
-        os.kill = stop_real_kill
-        time.sleep = stop_real_sleep
+        _uncap(stop_real)
         stop_pid_path.unlink(missing_ok=True)
 
     # 32. P1-GONE: exactly one GONE wake (status gone, via enqueue/flush/
@@ -2317,9 +2102,7 @@ def selftest() -> int:
     # second disappearance wakes again, and subset/empty snapshots
     # never fire. Refresh stubs mimic _refresh's absent bookkeeping.
     (paths.OUT / "worker-gone.md").unlink(missing_ok=True)
-    gw, gw_sent = fake_watcher("gone1", {"worker-gone": 9, "worker-stay": 4}, {})
-    gw.meter_path = paths.TMP / "meter.selftest-gone1.jsonl"
-    gw.meter_path.unlink(missing_ok=True)
+    gw, gw_sent = fake_watcher("gone1", {"worker-gone": 9, "worker-stay": 4}, {}, meter=True)
     gone_target, gone_filler = "w9:pGone", "w9:pStay"
     gone_entry = {"name": "worker-gone", "status": "idle", "named": True}
     stay_entry = {"name": "worker-stay", "status": "idle", "named": True}
@@ -2370,9 +2153,7 @@ def selftest() -> int:
     gw.state_path.unlink(missing_ok=True)
     gw.meter_path.unlink(missing_ok=True)
 
-    subw, sub_sent = fake_watcher("gone-sub", {"worker-sub": 1, "worker-stay2": 2}, {})
-    subw.meter_path = paths.TMP / "meter.selftest-gone-sub.jsonl"
-    subw.meter_path.unlink(missing_ok=True)
+    subw, sub_sent = fake_watcher("gone-sub", {"worker-sub": 1, "worker-stay2": 2}, {}, meter=True)
     sub_target, sub_filler = "w9:pSub", "w9:pStay2"
     sub_entry = {"name": "worker-sub", "status": "idle", "named": True}
     sub_stay = {"name": "worker-stay2", "status": "idle", "named": True}
@@ -2407,12 +2188,10 @@ def selftest() -> int:
     #     p75 clamp seeded from a fake meter tail (policy numbers: default
     #     cap 120s, env HERDR_WATCH_HOLD_MAX_MS).
     def hold_case(label, coalesce, hold_max, panes):
-        w, box = fake_watcher(label, {}, panes)
+        w, box = fake_watcher(label, {}, panes, meter=True)
         w.coalesce = coalesce
         w.hold_max = hold_max
         w.panes = {pid: dict(entry) for pid, entry in panes.items()}
-        w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
-        w.meter_path.unlink(missing_ok=True)
         w.hold_samples = []
         return w, box
 
@@ -2653,16 +2432,9 @@ def selftest() -> int:
     # 35. P2-6 ensure_watcher: survival sleep(0.6) outside the flock (stub
     #     lock/sleep order recording; sleep probes lock-free with LOCK_NB),
     #     and the /proc cmdline survival check (_pid_is_our_watcher) present.
-    ensure_real_globals = {
-        "TMP": paths.TMP,
-        "read_pid": paths.read_pid,
-        "pid_alive": paths.pid_alive,
-        "_pid_is_our_watcher": paths._pid_is_our_watcher,
-        "watcher_log_file": paths.watcher_log_file,
-        "dead_file": paths.dead_file,
-        "pid_file": paths.pid_file,
-        "self_ws": paths.self_ws,
-    }
+    ensure_real_globals = _cap((paths, "TMP"), (paths, "read_pid"), (paths, "pid_alive"),
+                               (paths, "_pid_is_our_watcher"), (paths, "watcher_log_file"),
+                               (paths, "dead_file"), (paths, "pid_file"), (paths, "self_ws"))
     ensure_real_flock = fcntl.flock
     ensure_real_popen = subprocess.Popen
     ensure_real_sleep = time.sleep
@@ -2698,29 +2470,18 @@ def selftest() -> int:
 
     ensure_result = ensure_pid_text = ""
     try:
-        paths.TMP = ensure_tmp
-        paths.read_pid = lambda pane: None
-        paths.pid_alive = lambda pid: False
-        paths._pid_is_our_watcher = lambda pid, pane: False
-        paths.watcher_log_file = lambda pane: ensure_tmp / "watcher.log"
-        paths.dead_file = lambda pane: ensure_tmp / "watcher.dead"
-        paths.pid_file = lambda pane: ensure_tmp / "watcher.pid"
-        paths.self_ws = lambda: "ws-test"
-        fcntl.flock = _ensure_flock
-        subprocess.Popen = _ensure_popen  # type: ignore[misc]
-        time.sleep = _ensure_sleep
+        _set([(paths, "TMP", ensure_tmp), (paths, "read_pid", lambda pane: None),
+              (paths, "pid_alive", lambda pid: False), (paths, "_pid_is_our_watcher", lambda pid, pane: False),
+              (paths, "watcher_log_file", lambda pane: ensure_tmp / "watcher.log"),
+              (paths, "dead_file", lambda pane: ensure_tmp / "watcher.dead"),
+              (paths, "pid_file", lambda pane: ensure_tmp / "watcher.pid"),
+              (paths, "self_ws", lambda: "ws-test"), (fcntl, "flock", _ensure_flock),
+              (subprocess, "Popen", _ensure_popen), (time, "sleep", _ensure_sleep)])
         ensure_result = spawn.ensure_watcher("w9:pEnsure")
         ensure_pid_text = (ensure_tmp / "watcher.pid").read_text() \
             if (ensure_tmp / "watcher.pid").exists() else ""
     finally:
-        paths.TMP = ensure_real_globals["TMP"]
-        paths.read_pid = ensure_real_globals["read_pid"]
-        paths.pid_alive = ensure_real_globals["pid_alive"]
-        paths._pid_is_our_watcher = ensure_real_globals["_pid_is_our_watcher"]
-        paths.watcher_log_file = ensure_real_globals["watcher_log_file"]
-        paths.dead_file = ensure_real_globals["dead_file"]
-        paths.pid_file = ensure_real_globals["pid_file"]
-        paths.self_ws = ensure_real_globals["self_ws"]
+        _uncap(ensure_real_globals)
         fcntl.flock = ensure_real_flock
         subprocess.Popen = ensure_real_popen  # type: ignore[misc]
         time.sleep = ensure_real_sleep
@@ -2759,34 +2520,14 @@ def selftest() -> int:
     _doctor_seg = _src36[_src36.index("def cmd_doctor"):_src36.index("def shutil_which")]
     tail_grep_ok = "LOG.read_text" not in _doctor_seg and "paths._tail_lines(paths.LOG" in _doctor_seg
 
-    tail_real = {
-        "caller_role": paths.caller_role,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "read_pid": paths.read_pid,
-        "watcher_dead": paths.watcher_dead,
-        "pid_alive": paths.pid_alive,
-        "agent_rows": paths.agent_rows,
-        "load_registry": registry.load_registry,
-        "read_allow": paths.read_allow,
-        "LOG": paths.LOG,
-    }
+    tail_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
+                     (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
+                     (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
+                     (paths, "LOG"))
     try:
-        paths.caller_role = lambda: "worker"
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: ""
-        paths.read_pid = lambda pane: None
-        paths.watcher_dead = lambda pane: None
-        paths.pid_alive = lambda pid: False
-        paths.agent_rows = lambda *a, **k: []
-        registry.load_registry = lambda: {}
-        paths.read_allow = lambda pane: []
+        _doctor_stubs("worker")
         paths.LOG = tail_fixture
-        def _doctor_tail_run():
-            _out = io.StringIO()
-            with contextlib.redirect_stdout(_out):
-                status_doctor.cmd_doctor(None)
-            return _out.getvalue()
+        _doctor_tail_run = lambda: _capout(lambda: status_doctor.cmd_doctor(None))[1]
         _tail_fixture(450)  # in last 200
         tail_doc_in = _doctor_tail_run()
         _tail_fixture(10)  # subscription only before the last 200
@@ -2794,16 +2535,7 @@ def selftest() -> int:
         paths.LOG = paths.TMP / "herdr-watch.selftest-tail-missing.log"
         tail_doc_missing = _doctor_tail_run()
     finally:
-        paths.caller_role = tail_real["caller_role"]
-        paths.self_pane = tail_real["self_pane"]
-        paths.self_ws = tail_real["self_ws"]
-        paths.read_pid = tail_real["read_pid"]
-        paths.watcher_dead = tail_real["watcher_dead"]
-        paths.pid_alive = tail_real["pid_alive"]
-        paths.agent_rows = tail_real["agent_rows"]
-        registry.load_registry = tail_real["load_registry"]
-        paths.read_allow = tail_real["read_allow"]
-        paths.LOG = tail_real["LOG"]
+        _uncap(tail_real)
         tail_fixture.unlink(missing_ok=True)
     _tail_label = "watcher log has a subscription for w9:pSelf"
     check("doctor-tail: bounded last-200 (in-last200 detected; absent/OSError warned; helper exact)",
@@ -2833,47 +2565,20 @@ def selftest() -> int:
     (shell_tmp / "worker.md").write_text(_worker_text[:_sh_start] + _sh_seg + _worker_text[_sh_end:])
     shell_mut_hashes, shell_mut_bad = status_doctor._shell_block_state(shell_tmp)
 
-    shell_real_globals = {
-        "caller_role": paths.caller_role,
-        "self_pane": paths.self_pane,
-        "self_ws": paths.self_ws,
-        "read_pid": paths.read_pid,
-        "watcher_dead": paths.watcher_dead,
-        "pid_alive": paths.pid_alive,
-        "agent_rows": paths.agent_rows,
-        "load_registry": registry.load_registry,
-        "read_allow": paths.read_allow,
-        "AGENTS": paths.AGENTS,
-    }
+    shell_real_globals = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
+                              (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
+                              (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
+                              (paths, "AGENTS"))
+    shell_agents_real = paths.AGENTS
     try:
-        paths.caller_role = lambda: "worker"
-        paths.self_pane = lambda: "w9:pSelf"
-        paths.self_ws = lambda: ""
-        paths.read_pid = lambda pane: None
-        paths.watcher_dead = lambda pane: None
-        paths.pid_alive = lambda pid: False
-        paths.agent_rows = lambda *a, **k: []
-        registry.load_registry = lambda: {}
-        paths.read_allow = lambda pane: []
+        _doctor_stubs("worker")
         def _doctor_shell_run(agents_root):
             paths.AGENTS = agents_root
-            _out = io.StringIO()
-            with contextlib.redirect_stdout(_out):
-                status_doctor.cmd_doctor(None)
-            return _out.getvalue()
-        shell_doc_real = _doctor_shell_run(shell_real_globals["AGENTS"])
+            return _capout(lambda: status_doctor.cmd_doctor(None))[1]
+        shell_doc_real = _doctor_shell_run(shell_agents_real)
         shell_doc_mut = _doctor_shell_run(shell_tmp)
     finally:
-        paths.caller_role = shell_real_globals["caller_role"]
-        paths.self_pane = shell_real_globals["self_pane"]
-        paths.self_ws = shell_real_globals["self_ws"]
-        paths.read_pid = shell_real_globals["read_pid"]
-        paths.watcher_dead = shell_real_globals["watcher_dead"]
-        paths.pid_alive = shell_real_globals["pid_alive"]
-        paths.agent_rows = shell_real_globals["agent_rows"]
-        registry.load_registry = shell_real_globals["load_registry"]
-        paths.read_allow = shell_real_globals["read_allow"]
-        paths.AGENTS = shell_real_globals["AGENTS"]
+        _uncap(shell_real_globals)
         shutil.rmtree(shell_tmp, ignore_errors=True)
     check("doctor shell-block hash: real six identical -> OK; mutated temp copy -> WARN names it",
           len(shell_real_hashes) == 6 and shell_real_bad == []
@@ -2906,22 +2611,16 @@ def selftest() -> int:
                     break
         return slugs
 
-    rows38 = [prune_row("worker-alpha", "ws-a", "w9:pA1", "sid-alpha"),
-              prune_row("worker-beta", "ws-b", "w9:pB1", "sid-beta"),
-              prune_row("worker-gamma", "ws-a", "w9:pG1", "sid-gamma", "working")]
+    rows38 = [_row("worker-alpha", "w9:pA1", "sid-alpha", ws="ws-a"),
+              _row("worker-beta", "w9:pB1", "sid-beta", ws="ws-b"),
+              _row("worker-gamma", "w9:pG1", "sid-gamma", "working", ws="ws-a")]
     try:
         prune_setup(rows38, rows38, ws_value="ws-a")
-        _out38 = io.StringIO()
-        with contextlib.redirect_stdout(_out38):
-            prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
-                                         idle_hours=2.0, all_workspaces=False))
-        manual_scoped38 = _orphans38(_out38.getvalue())
+        manual_scoped38 = _orphans38(_capout(lambda: prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                         idle_hours=2.0, all_workspaces=False)))[1])
         prune_setup(rows38, rows38, ws_value="ws-a")
-        _out38 = io.StringIO()
-        with contextlib.redirect_stdout(_out38):
-            prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
-                                         idle_hours=2.0, all_workspaces=True))
-        manual_global38 = _orphans38(_out38.getvalue())
+        manual_global38 = _orphans38(_capout(lambda: prune.cmd_prune(argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                                         idle_hours=2.0, all_workspaces=True)))[1])
 
         captured38: list = []
         real_prune38 = prune.cmd_prune
@@ -2937,34 +2636,15 @@ def selftest() -> int:
         finally:
             prune.cmd_prune = real_prune38
         prune_setup(rows38, rows38, ws_value="ws-a")
-        _out38 = io.StringIO()
-        with contextlib.redirect_stdout(_out38):
-            prune.cmd_prune(captured38[0])
-        sweep_scoped38 = _orphans38(_out38.getvalue())
+        sweep_scoped38 = _orphans38(_capout(lambda: prune.cmd_prune(captured38[0]))[1])
         prune_setup(rows38, rows38, ws_value="ws-a")
-        _out38 = io.StringIO()
-        with contextlib.redirect_stdout(_out38):
-            prune.cmd_prune(captured38[1])
-        sweep_global38 = _orphans38(_out38.getvalue())
+        sweep_global38 = _orphans38(_capout(lambda: prune.cmd_prune(captured38[1]))[1])
         dedupe_ok38 = (manual_scoped38 == sweep_scoped38 == {"alpha"}
                        and manual_global38 == sweep_global38 == {"alpha", "beta"}
                        and [(c.workspace, c.all_workspaces) for c in captured38]
                        == [("ws-a", False), ("", True)])
     finally:
-        paths.refuse_leaf = prune_real["refuse_leaf"]
-        prune.live_session_ids = prune_real["live_session_ids"]
-        prune.session_roots = prune_real["session_roots"]
-        prune.list_sessions = prune_real["list_sessions"]
-        paths.herdr_json = prune_real["herdr_json"]
-        registry.load_registry = prune_real["load_registry"]
-        registry.registry_update = prune_real["registry_update"]
-        paths.agent_rows = prune_real["agent_rows"]
-        paths.self_pane = prune_real["self_pane"]
-        paths.self_ws = prune_real["self_ws"]
-        paths.run = prune_real["run"]
-        paths.delete_session = prune_real["delete_session"]
-        paths.TMP = prune_real["TMP"]
-        paths.LEGACY = prune_real["LEGACY"]
+        _uncap(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
     check("prune dedupe evidence: manual capture == sweep_idle-Namespace capture orphans on same fake 2-ws rows",
           dedupe_ok38,
@@ -3054,31 +2734,16 @@ def selftest() -> int:
     # 39b. wakefix D2: announced only after a proved delivery. A working own
     # pane defers unannounced to the outbox; idle + seq proof announces once;
     # status transition also proves; error envelope / no proof do not.
-    wf_d = watcher_mod.Watcher("w9:wfD", "", allow=["w9:wfD1"])
-    wf_d.state_path = paths.TMP / "herdr-watch-state.selftest-wakefix-d.json"
-    wf_d.state_path.unlink(missing_ok=True)
-    wf_d.inbox_path = paths.TMP / "wake-inbox.selftest-wakefix-d.md"
-    wf_d.inbox_path.unlink(missing_ok=True)
-    wf_d.meter_path = paths.TMP / "meter.selftest-wakefix-d.jsonl"
-    wf_d.meter_path.unlink(missing_ok=True)
-    wf_d.proof_wait_s = 0.3
     wf_seq = {"foreman-wfd": 10}
-    wf_d.read_seq = lambda name: wf_seq.get(name)
-    wf_d.refresh = lambda: None
-    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "working", "named": True},
-                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+    wf_d, _wf_box = fake_watcher("wakefix-d", wf_seq, {}, pane_id="w9:wfD", allow=["w9:wfD1"],
+                                  proof_wait_s=0.3, meter=True, refresh="none")
+    wf_d.panes = {"w9:wfD": _pane("foreman-wfd", "working"), "w9:wfD1": _pane("worker-wfd")}
     wf_prompts: list = []
     wf_mode = {"kind": "ok"}
 
-    def wf_run(cmd, timeout=60, cwd=None):
-        wf_prompts.append(list(cmd))
-        if wf_mode["kind"] == "error":
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout='{"error": {"message": "agent_blocked"}}', stderr="")
-        if wf_mode["kind"] == "seq":
-            wf_seq["foreman-wfd"] = wf_seq.get("foreman-wfd", 10) + 1
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout='{"result": {"agent": {"pane_id": "w9:wfD"}}}', stderr="")
+    wf_run = _fake_run(wf_prompts,
+                       stdout=lambda cmd: '{"error": {"message": "agent_blocked"}}' if wf_mode["kind"] == "error" else '{"result": {"agent": {"pane_id": "w9:wfD"}}}',
+                       effect=lambda cmd: wf_seq.__setitem__("foreman-wfd", wf_seq.get("foreman-wfd", 10) + 1) if wf_mode["kind"] == "seq" else None)
 
     wf_real_run = paths.run
     paths.run = wf_run
@@ -3135,8 +2800,7 @@ def selftest() -> int:
     wf_d.announced.pop("worker-wfd", None)
     wf_d.outbox.clear()
     wf_mode["kind"] = "ok"
-    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "idle", "named": True},
-                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+    wf_d.panes = {"w9:wfD": _pane("foreman-wfd"), "w9:wfD1": _pane("worker-wfd")}
     wf_d.refresh = lambda: wf_d.panes["w9:wfD"].update(status="working")
     wf_before = len(wf_prompts)
     wf_d.enqueue("worker-wfd", "done")
@@ -3394,25 +3058,14 @@ def selftest() -> int:
           and _w41_allow is not _w41_allow_copy,
           f"result={_w41_result} allow_after={_w41_allow}")
 
-    w41 = watcher_mod.Watcher("w9:wf41", "", allow=["w9:wf41kid"])
-    w41.state_path = paths.TMP / "herdr-watch-state.selftest-orqmod41.json"
-    w41.state_path.unlink(missing_ok=True)
-    w41.inbox_path = paths.TMP / "wake-inbox.selftest-orqmod41.md"
-    w41.inbox_path.unlink(missing_ok=True)
-    w41.meter_path = paths.TMP / "meter.selftest-orqmod41.jsonl"
-    w41.meter_path.unlink(missing_ok=True)
-    w41.proof_wait_s = 0.3
     w41_seq = {"foreman-w41": 10}
-    w41.read_seq = lambda name: w41_seq.get(name)
-    w41.panes = {"w9:wf41": {"name": "foreman-w41", "status": "idle", "named": True},
-                 "w9:wf41kid": {"name": "worker-w41", "status": "idle", "named": True}}
+    w41, _w41_box = fake_watcher("orqmod41", w41_seq, {}, pane_id="w9:wf41", allow=["w9:wf41kid"],
+                                  proof_wait_s=0.3, meter=True, refresh="keep")
+    w41.panes = {"w9:wf41": _pane("foreman-w41"), "w9:wf41kid": _pane("worker-w41")}
     w41_prompts: list = []
 
-    def w41_run(cmd, timeout=60, cwd=None):
-        w41_prompts.append(list(cmd))
-        w41_seq["foreman-w41"] = w41_seq.get("foreman-w41", 10) + 1
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout='{"result": {"agent": {"pane_id": "w9:wf41"}}}', stderr="")
+    w41_run = _fake_run(w41_prompts, stdout='{"result": {"agent": {"pane_id": "w9:wf41"}}}',
+                        effect=lambda cmd: w41_seq.__setitem__("foreman-w41", w41_seq.get("foreman-w41", 10) + 1))
 
     def w41_broken_refresh():
         raise paths.OrqError("boom-refresh41")
@@ -3442,8 +3095,7 @@ def selftest() -> int:
         # Upstream pack52b shape: entry refresh succeeds but leaves own pane
         # absent (cached idle gone) -> defer-unknown, retained unannounced.
         w41.announced.pop("worker-w41", None)
-        w41.panes = {"w9:wf41": {"name": "foreman-w41", "status": "idle", "named": True},
-                     "w9:wf41kid": {"name": "worker-w41", "status": "idle", "named": True}}
+        w41.panes = {"w9:wf41": _pane("foreman-w41"), "w9:wf41kid": _pane("worker-w41")}
 
         def w41_absent_refresh():
             w41.panes.pop("w9:wf41", None)
@@ -3457,8 +3109,7 @@ def selftest() -> int:
               and len(w41.outbox) == 1 and "worker-w41" not in w41.announced,
               f"direct={w41_absent_direct} prompts={len(w41_prompts) - w41_before_absent} outbox={len(w41.outbox)} announced={w41.announced}")
         w41.outbox.clear()
-        w41.panes = {"w9:wf41": {"name": "foreman-w41", "status": "idle", "named": True},
-                     "w9:wf41kid": {"name": "worker-w41", "status": "idle", "named": True}}
+        w41.panes = {"w9:wf41": _pane("foreman-w41"), "w9:wf41kid": _pane("worker-w41")}
 
         def w41_runtime_refresh():
             raise RuntimeError("boom-runtime41")
