@@ -4,7 +4,7 @@ Extracted from orq.py (batch C2). All set_defaults/type callables are read
 via their defining module (spawn./brief_dispatch./prune./watcher./
 status_doctor./registry./verify.) at parser-build time, so patching a
 defining module (as the selftest does) takes effect on the next main()
-call. Entry guards (refuse_leaf) stay in spawn.py; this module only wires
+call. Entry guards (refuse_leaf/caller_*) live in paths.py; this module only wires
 argparse. `--selftest` is intercepted here before cmd_watch dispatch.
 """
 from __future__ import annotations
