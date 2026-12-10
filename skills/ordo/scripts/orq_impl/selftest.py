@@ -140,7 +140,8 @@ def selftest() -> int:
     pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
     paths.LOG = paths.TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
     def fake_watcher(label, seq_map=None, snap_panes=None, fresh=True, *, pane_id=None,
-                     allow=None, proof_wait_s=None, meter=False, refresh="snap", fresh_inbox=True):
+                     allow=None, proof_wait_s=None, meter=False, refresh="snap", fresh_inbox=True,
+                     deliver="stub", coalesce=0.3, hold_max=0.3):
         # Snapshot panes are explicitly allowed: empty allow admits nobody.
         snap_panes = snap_panes or {}
         w = watcher_mod.Watcher(pane if pane_id is None else pane_id, "",
@@ -152,15 +153,18 @@ def selftest() -> int:
         w.inbox_path = paths.TMP / f"wake-inbox.selftest{suffix}.md"
         if fresh_inbox:
             w.inbox_path.unlink(missing_ok=True)
-        w.coalesce = 0.3
-        w.hold_max = 0.3  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
+        if coalesce is not None:
+            w.coalesce = coalesce
+        if hold_max is not None:
+            w.hold_max = hold_max  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
         if proof_wait_s is not None:
             w.proof_wait_s = proof_wait_s
         if meter:
             w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
             w.meter_path.unlink(missing_ok=True)
         box: list[str] = []
-        w.deliver = lambda message: box.append(message)
+        if deliver != "keep":  # "keep": leave Watcher.__init__'s real _deliver bound
+            w.deliver = lambda message: box.append(message)
         if seq_map is not None:
             w.read_seq = lambda name: seq_map.get(name)
         if refresh == "snap":
@@ -583,7 +587,8 @@ def selftest() -> int:
     # 19. the loop survives tick failures: 2 injected failures do not kill it,
     # a success resets the consecutive-failure count, and 5 in a row write the
     # .dead marker and exit 3 instead of dying silently.
-    loopy, _loopy_box = fake_watcher("loop", None, {}, pane_id="w9:loop", allow=[], refresh="none")
+    loopy, _loopy_box = fake_watcher("loop", None, {}, pane_id="w9:loop", allow=[], refresh="none",
+                                     coalesce=None, hold_max=None)
     loopy.deliver = lambda message: True
     sleeps: list[float] = []
     loopy._sleep = lambda seconds: sleeps.append(seconds)
@@ -2434,10 +2439,9 @@ def selftest() -> int:
     #     and the /proc cmdline survival check (_pid_is_our_watcher) present.
     ensure_real_globals = _cap((paths, "TMP"), (paths, "read_pid"), (paths, "pid_alive"),
                                (paths, "_pid_is_our_watcher"), (paths, "watcher_log_file"),
-                               (paths, "dead_file"), (paths, "pid_file"), (paths, "self_ws"))
-    ensure_real_flock = fcntl.flock
-    ensure_real_popen = subprocess.Popen
-    ensure_real_sleep = time.sleep
+                               (paths, "dead_file"), (paths, "pid_file"), (paths, "self_ws"),
+                               (fcntl, "flock"), (subprocess, "Popen"), (time, "sleep"))
+    ensure_real_flock = next(v for _m, _n, v in ensure_real_globals if _n == "flock")
     ensure_tmp = paths.TMP / "selftest-ensure-tmp"
     shutil.rmtree(ensure_tmp, ignore_errors=True)
     ensure_tmp.mkdir(parents=True, exist_ok=True)
@@ -2482,9 +2486,6 @@ def selftest() -> int:
             if (ensure_tmp / "watcher.pid").exists() else ""
     finally:
         _uncap(ensure_real_globals)
-        fcntl.flock = ensure_real_flock
-        subprocess.Popen = ensure_real_popen  # type: ignore[misc]
-        time.sleep = ensure_real_sleep
         shutil.rmtree(ensure_tmp, ignore_errors=True)
     _ev_kinds = [kind for kind, _detail in ensure_events]
     _impl_dir = Path(__file__).resolve().parent
@@ -2623,18 +2624,17 @@ def selftest() -> int:
                                          idle_hours=2.0, all_workspaces=True)))[1])
 
         captured38: list = []
-        real_prune38 = prune.cmd_prune
 
         def _capturing38(ns):
             captured38.append(ns)
             return 0
 
-        prune.cmd_prune = _capturing38
+        _prune38_saved = _set([(prune, "cmd_prune", _capturing38)])
         try:
             prune.sweep_idle("ws-a")
             prune.sweep_idle("")
         finally:
-            prune.cmd_prune = real_prune38
+            _uncap(_prune38_saved)
         prune_setup(rows38, rows38, ws_value="ws-a")
         sweep_scoped38 = _orphans38(_capout(lambda: prune.cmd_prune(captured38[0]))[1])
         prune_setup(rows38, rows38, ws_value="ws-a")
@@ -2736,7 +2736,7 @@ def selftest() -> int:
     # status transition also proves; error envelope / no proof do not.
     wf_seq = {"foreman-wfd": 10}
     wf_d, _wf_box = fake_watcher("wakefix-d", wf_seq, {}, pane_id="w9:wfD", allow=["w9:wfD1"],
-                                  proof_wait_s=0.3, meter=True, refresh="none")
+                                  proof_wait_s=0.3, meter=True, refresh="none", deliver="keep")
     wf_d.panes = {"w9:wfD": _pane("foreman-wfd", "working"), "w9:wfD1": _pane("worker-wfd")}
     wf_prompts: list = []
     wf_mode = {"kind": "ok"}
@@ -2747,7 +2747,6 @@ def selftest() -> int:
 
     wf_real_run = paths.run
     paths.run = wf_run
-    wf_d.deliver = wf_d._deliver
     (paths.OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
     wf_d.enqueue("worker-wfd", "done")  # buffered: own pane working
     wf_d.flush()  # hold-expiry attempt while own pane still working
@@ -3060,7 +3059,7 @@ def selftest() -> int:
 
     w41_seq = {"foreman-w41": 10}
     w41, _w41_box = fake_watcher("orqmod41", w41_seq, {}, pane_id="w9:wf41", allow=["w9:wf41kid"],
-                                  proof_wait_s=0.3, meter=True, refresh="keep")
+                                  proof_wait_s=0.3, meter=True, refresh="keep", deliver="keep")
     w41.panes = {"w9:wf41": _pane("foreman-w41"), "w9:wf41kid": _pane("worker-w41")}
     w41_prompts: list = []
 
@@ -3072,7 +3071,6 @@ def selftest() -> int:
 
     w41_real_run = paths.run
     paths.run = w41_run
-    w41.deliver = w41._deliver
     (paths.OUT / "worker-w41.md").write_text("status: done\nDid the orqmod watcher delivery work.\n")
     try:
         w41.refresh = w41_broken_refresh
@@ -3169,10 +3167,18 @@ def selftest() -> int:
     #     the restart branch needs a live watcher pid/socket to invoke).
     _src43 = (Path(__file__).resolve().parent / "watcher.py").read_text()
     _watcher_seg = _src43[_src43.index("def cmd_watch"):]
+    _tail43_missing_path = paths.TMP / "r5-selftest-missing-tail.log"
+    _tail43_missing_path.unlink(missing_ok=True)
+    _tail43_missing = False
+    try:
+        paths._tail_lines(_tail43_missing_path, 4)
+    except OSError:
+        _tail43_missing = True
     check("R5 cmd_watch LOG tail: bounded _tail_lines(paths.LOG, 4), no LOG.read_text in cmd_watch segment",
-          "LOG.read_text" not in _watcher_seg and "paths._tail_lines(paths.LOG, 4)" in _watcher_seg,
+          "LOG.read_text" not in _watcher_seg and "paths._tail_lines(paths.LOG, 4)" in _watcher_seg
+          and _tail43_missing,
           f"has_tail={'paths._tail_lines(paths.LOG, 4)' in _watcher_seg} "
-          f"has_read_text={'LOG.read_text' in _watcher_seg}")
+          f"has_read_text={'LOG.read_text' in _watcher_seg} missing_raises_oserror={_tail43_missing}")
 
     # 44. R7 load_registry: non-dict top-level JSON refuses with OrqError
     #     naming STATE (never {}), and registry_update propagates before
