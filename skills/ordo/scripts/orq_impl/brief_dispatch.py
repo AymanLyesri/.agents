@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import paths, registry, spawn
+from . import paths, registry
 
 def report_convention(report: Path) -> str:
     return (
@@ -44,12 +44,12 @@ def cmd_brief(args) -> int:
         print(f"orq: {error}", file=sys.stderr)
         return 2
     name = f"{role}-{slug}"
-    caller = spawn.caller_role()
+    caller = paths.caller_role()
     if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
         print(f"refusing: unknown caller role {caller!r} does not brief agents.")
         return 1
     if caller in paths.LEAF_ROLES:
-        own = next((row.get("name") for row in spawn.agent_rows() if row.get("pane_id") == paths.self_pane()), "")
+        own = next((row.get("name") for row in paths.agent_rows() if row.get("pane_id") == paths.self_pane()), "")
         if name != own:
             print(f"refusing: {caller} is a leaf and does not brief another agent. "
                   f"Only {' and '.join(paths.SPAWNERS)} brief; report the need upward.")
@@ -108,17 +108,17 @@ def cmd_dispatch(args) -> int:
         return rows
 
     def target_row():
-        return next((row for row in checked(spawn.agent_rows(paths.self_ws() or None))
+        return next((row for row in checked(paths.agent_rows(paths.self_ws() or None))
                      if row.get("name") == name), None)
 
-    caller = spawn.caller_role()
+    caller = paths.caller_role()
     if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
         print(f"refusing: unknown caller role {caller!r} does not dispatch. "
               f"Only angel and foreman dispatch; report the need upward.")
         return 1
     if caller in paths.LEAF_ROLES:
         own = next((row.get("name")
-                    for row in checked(spawn.agent_rows(paths.self_ws() or None))
+                    for row in checked(paths.agent_rows(paths.self_ws() or None))
                     if row.get("pane_id") == paths.self_pane()), "")
         if name != own:
             print(f"refusing: {caller} is a leaf and does not drive another agent. "

@@ -1233,7 +1233,7 @@ def _restart_watcher(pane: str) -> bool:
 
 
 def cmd_watch(args) -> int:
-    spawn.refuse_leaf("run the watcher")
+    paths.refuse_leaf("run the watcher")
     if args.stop:
         pane = args.pane or paths.require_pane()
         pid = paths.read_pid(pane)

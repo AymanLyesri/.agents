@@ -149,6 +149,63 @@ def require_pane() -> str:
     return pane
 
 
+def agent_rows(ws: str | None = None) -> list[dict]:
+    agents = herdr_json("agent", "list").get("result", {}).get("agents", [])
+    rows = []
+    for agent in agents:
+        if not agent.get("name"):
+            continue
+        if ws and agent.get("workspace_id") != ws:
+            continue
+        rows.append(agent)
+    return rows
+
+
+def caller_name() -> str | None:
+    """This pane's full agent name (e.g. `foreman-<slug>`), or None when unnamed.
+
+    New alongside `caller_role()`: the role alone discards the slug, and the
+    spawn ownership gate needs the family the caller belongs to. Same pane
+    lookup idiom as `caller_role()`; None is not refused (see there).
+    """
+    pane = self_pane()
+    if not pane:
+        return None
+    for row in agent_rows():
+        if row.get("pane_id") == pane:
+            return row.get("name") or None
+    return None
+
+
+def caller_role() -> str | None:
+    """The role in this pane's agent name, or None when it carries none.
+
+    `orq spawn` names every agent `<role>-<slug>`, so the prefix before the
+    first dash is the role. The orchestrator's own pane has no agent name and
+    a hand-started one may be named anything: None is not refused, because a
+    guard that cannot see the caller is not a reason to block it.
+    """
+    name = caller_name()
+    if not name:
+        return None
+    return name.split("-", 1)[0] or None
+
+
+def refuse_leaf(action: str) -> None:
+    """The mutators are not for leaves: a leaf has no family to manage."""
+    caller = caller_role()
+    if caller in LEAF_ROLES:
+        raise OrqError(
+            f"refusing: {caller} is a leaf role and cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+    if caller is not None and caller not in ("angel", "foreman"):
+        raise OrqError(
+            f"refusing: unknown caller role {caller!r} cannot {action}. "
+            f"Only {' and '.join(SPAWNERS)} manage agents; report the need upward."
+        )
+
+
 def pane_slug(pane: str) -> str:
     return pane.replace(":", "-")
 
