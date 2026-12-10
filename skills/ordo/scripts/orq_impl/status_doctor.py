@@ -1,8 +1,7 @@
 """Status and doctor.
 
 Extracted from orq.py (batch B). Cross-module names are read via the
-defining module (paths./registry./spawn.) at call time. shutil_which is a
-dead helper moved verbatim as the segment end-marker (census R6, deferred).
+defining module (paths./registry./spawn.) at call time.
 """
 from __future__ import annotations
 
@@ -216,7 +215,3 @@ def cmd_doctor(_args) -> int:
     failures = [label for ok, label in checks if not ok]
     print(f"\n{len(checks) - len(failures)}/{len(checks)} ok, {len(warnings)} warning(s)")
     return 1 if failures else 0
-
-
-def shutil_which(name: str) -> str | None:
-    return shutil.which(name)

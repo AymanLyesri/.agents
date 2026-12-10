@@ -50,14 +50,7 @@ class DeliveryMixin:
             return None
         return report
 
-    @staticmethod
-    def _flatten(text: str) -> str:
-        return lean._flatten(text)
-
     # -- composition ---------------------------------------------------------
-
-    def _lean_block(self, name: str, status: str, report) -> str:
-        return lean._lean_block(name, status, report)
 
     def compose_wake(self, name: str, status: str) -> tuple[str, list[tuple[str, int]]]:
         return lean.compose_wake(name, status)
