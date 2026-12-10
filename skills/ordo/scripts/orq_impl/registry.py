@@ -28,6 +28,8 @@ def load_registry() -> dict:
         return {}
     except (OSError, json.JSONDecodeError) as error:
         raise paths.OrqError(f"registry unreadable: {paths.STATE}: {error}") from error
+    if not isinstance(data, dict):
+        raise paths.OrqError(f"registry unreadable: {paths.STATE}: top-level JSON is not an object ({type(data).__name__})")
     # `agents` is keyed by agent name; the legacy form was role -> name.
     # Migration is in-memory only; the next locked registry_update persists it.
     for record in data.values():
