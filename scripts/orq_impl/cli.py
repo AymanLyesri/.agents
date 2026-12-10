@@ -1,0 +1,123 @@
+"""CLI entry point: argparse wiring for every orq subcommand.
+
+Extracted from orq.py (batch C2). All set_defaults/type callables are read
+via their defining module (spawn./brief_dispatch./prune./watcher./
+status_doctor./registry./verify.) at parser-build time, so patching a
+defining module (as the selftest does) takes effect on the next main()
+call. Entry guards (refuse_leaf) stay in spawn.py; this module only wires
+argparse. `--selftest` is intercepted here before cmd_watch dispatch.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from . import brief_dispatch, paths, prune, registry, spawn, status_doctor, verify, watcher
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="orq", description="Herdr orchestration: spawn, brief, watch, retire.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    spawn_p = sub.add_parser("spawn", help="new family agent in its own tab")
+    spawn_p.add_argument("role", choices=paths.ROLES)
+    spawn_p.add_argument("slug")
+    spawn_p.add_argument("--model", metavar="PROVIDER/MODEL", default=None)
+    spawn_p.add_argument("--dry-run", action="store_true")
+    spawn_p.add_argument("--no-scope", metavar="REASON", default=None)
+    spawn_p.set_defaults(func=spawn.cmd_spawn)
+
+    brief = sub.add_parser("brief", help="write a brief file and print the dispatch line")
+    brief.add_argument("role", choices=paths.ROLES)
+    brief.add_argument("slug")
+    brief.set_defaults(func=brief_dispatch.cmd_brief)
+
+    dispatch = sub.add_parser("dispatch", help="prompt a live agent, and prove it started")
+    dispatch.add_argument("role", choices=paths.ROLES)
+    dispatch.add_argument("slug")
+    dispatch.set_defaults(func=brief_dispatch.cmd_dispatch)
+
+    fresh = sub.add_parser("fresh", help="new session in the same pane; refuses mid-slice")
+    fresh.add_argument("role", choices=[role for role in paths.ROLES if role != "foreman"])
+    fresh.add_argument("slug")
+    fresh.add_argument("--keep-old", action="store_true", help="leave the previous session on disk")
+    fresh.set_defaults(func=prune.cmd_fresh)
+
+    retire = sub.add_parser("retire", help="close a family's panes, delete its sessions")
+    retire.add_argument("target", help="slug, or one agent name")
+    retire.add_argument("--force", action="store_true")
+    retire.add_argument("--keep-sessions", action="store_true", help="leave the transcripts behind")
+    retire.set_defaults(func=prune.cmd_retire)
+
+    prune_p = sub.add_parser("prune", help="sweep dead agent sessions and stale pane ids")
+    prune_p.add_argument("--apply", action="store_true", help="delete, do not just report")
+    prune_p.add_argument("--close-orphans", action="store_true",
+                         help="with --apply, also close the idle panes listed")
+    prune_p.add_argument("--older-than", type=float, default=1.0, metavar="HOURS")
+    prune_p.add_argument("--idle-hours", type=float, default=paths.IDLE, metavar="HOURS",
+                         help="leave a family alone until it has been idle this long")
+    prune_p.add_argument("--all-workspaces", action="store_true",
+                         help="prune every workspace, not just this pane's (default)")
+    prune_p.set_defaults(func=prune.cmd_prune)
+
+    pack = sub.add_parser("reviewpack", help="the diff as one file for a reviewer")
+    pack.add_argument("slug")
+    pack.add_argument("rev", nargs="?", default="HEAD")
+    pack.add_argument("--repo", default=os.getcwd())
+    pack.set_defaults(func=prune.cmd_reviewpack)
+
+    watch = sub.add_parser("watch", help="the event watcher (daemon)")
+    watch.add_argument("--pane")
+    watch.add_argument("--workspace")
+    watch.add_argument("--restart", action="store_true")
+    watch.add_argument("--stop", action="store_true")
+    watch.add_argument("--selftest", action="store_true")
+    watch.add_argument("--print-wake", metavar="AGENT")
+    watch.add_argument("--print-wake-status", default=None)
+    watch.add_argument("wake_status", nargs="?", default=None, help="status for --print-wake")
+    watch.set_defaults(func=watcher.cmd_watch)
+
+    status = sub.add_parser("status", help="what is running, and where")
+    status.set_defaults(func=status_doctor.cmd_status)
+
+    doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
+    doctor.set_defaults(func=status_doctor.cmd_doctor)
+
+    registry_p = sub.add_parser("registry", help="read or update one registry record (locked)")
+    regsub = registry_p.add_subparsers(dest="registry_command", required=True)
+    reg_get = regsub.add_parser("get", help="print a record, or one key of it, as JSON")
+    reg_get.add_argument("slug")
+    reg_get.add_argument("key", nargs="?", default=None)
+    reg_get.set_defaults(func=registry.cmd_registry_get)
+    reg_set = regsub.add_parser("set", help="set one field of a record from a JSON value")
+    reg_set.add_argument("slug")
+    reg_set.add_argument("key")
+    reg_set.add_argument("value", metavar="json-value")
+    reg_set.add_argument("--force", action="store_true")
+    reg_set.set_defaults(func=registry.cmd_registry_set)
+    reg_init = regsub.add_parser("init", help="create a planning registry record")
+    reg_init.add_argument("slug")
+    reg_init.add_argument("--task", required=True)
+    reg_init.set_defaults(func=registry.cmd_registry_init)
+
+    verify_p = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
+    verify_p.add_argument("slug")
+    verify_p.add_argument("--timeout", type=verify._timeout_arg, default=None, metavar="SECONDS",
+                          help=f"bound the run in seconds (record acceptance_timeout or 600, max {registry.VERIFY_MAX_TIMEOUT_S})")
+    verify_p.add_argument("--reuse", action="store_true",
+                          help="reuse stored verify iff rechecked clean at current HEAD now; refused falls through to a run")
+    verify_p.set_defaults(func=verify.cmd_verify)
+
+    args = parser.parse_args(argv)
+    try:
+        if getattr(args, "command", None) == "watch" and getattr(args, "selftest", False):
+            try:
+                from .selftest import selftest
+            except ImportError:
+                selftest = sys.modules["__main__"].selftest  # interim (C2): selftest() not yet moved; removed in C3
+            return selftest()
+        return args.func(args)
+    except paths.OrqError as error:
+        print(f"orq: {error}", file=sys.stderr)
+        return 1

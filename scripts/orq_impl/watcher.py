@@ -36,12 +36,6 @@ import traceback
 
 from . import lean, paths, prune, registry, spawn
 
-# Interim selftest hook (batch C1): selftest() still lives in interim
-# orq.py this batch, which sets this to its selftest. The cli/selftest
-# batch MUST remove this hook and wire cli -> selftest directly.
-selftest_runner = None
-
-
 def subscribed_ids(panes, allow, self_pane):
     """Pure scoping: named panes in `allow`, excluding self, sorted.
 
@@ -1236,8 +1230,6 @@ def _restart_watcher(pane: str) -> bool:
 
 
 def cmd_watch(args) -> int:
-    if args.selftest:
-        return selftest_runner()
     spawn.refuse_leaf("run the watcher")
     if args.stop:
         pane = args.pane or paths.require_pane()
