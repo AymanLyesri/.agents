@@ -58,6 +58,14 @@ from orq_impl.paths import (
 _PATHS_NAMES = "SKILL AGENTS ENTRY TMP LEGACY LOG OUT BRIEFS REVIEWS STATE SOCKET_PATH ROLES SPAWNERS LEAF_ROLES SLUG_RE HOLD_MAX COALESCE QUIET QUIET_ROUNDS MAX_PENDING STATE_MAX_AGE_S LOG_ROTATE_BYTES BATCH_CAP OUTBOX_BACKOFF_BASE_S OUTBOX_BACKOFF_CAP_S OUTBOX_MAX_ATTEMPTS TICK PANE_MISSING_GRACE ABSENT_TICKS SWEEP IDLE HOLD OrqError _envnum _hold_max_s now log _tail_lines run herdr_json self_pane self_ws require_pane pane_slug control_file input_file list_file pid_file inbox_file state_file watcher_log_file dead_file meter_file read_allow child_re iso pid_alive read_pid _pid_is_our_watcher watcher_dead delete_session".split()
 
 
+from orq_impl import registry as _impl_registry
+from orq_impl.registry import (
+    STAGES, load_registry, save_registry, registry_lock, registry_update, 
+    validate_slug, git_head, git_dirty, cmd_registry_init, 
+    cmd_registry_get, cmd_registry_set, _timeout_ok, _shipped_refusal, 
+    VERIFY_MAX_TIMEOUT_S, 
+)
+
 # Interim (batch A): selftest() below still lives in this shim-to-be and patches
 # globals() by name. _patch_globals() is that same globals() view, except writes
 # also land in the defining orq_impl module (consumers there read patched names
@@ -65,6 +73,7 @@ _PATHS_NAMES = "SKILL AGENTS ENTRY TMP LEGACY LOG OUT BRIEFS REVIEWS STATE SOCKE
 # invisible to them). Reads and restores stay synced both ways until the
 # selftest moves to orq_impl/selftest.py in a later batch.
 _PATCH_MODULES = {name: _impl_paths for name in _PATHS_NAMES}
+_PATCH_MODULES.update({name: _impl_registry for name in ('STAGES, load_registry, save_registry, registry_lock, registry_update, validate_slug, git_head, git_dirty, cmd_registry_init, cmd_registry_get, cmd_registry_set, _timeout_ok, _shipped_refusal, VERIFY_MAX_TIMEOUT_S'.split())})
 
 
 def _patch_one(name, value):
@@ -92,134 +101,7 @@ def _patch_globals():
 
 # --- registry ---------------------------------------------------------------
 
-# Canonical stages, SKILL.md:86-87: planning -> working -> review ->
-# shipped | abandoned | retired. Warn-on-write only; reads never warn/refuse.
-STAGES = ("planning", "working", "review", "shipped", "abandoned", "retired")
-
-
-def load_registry() -> dict:
-    try:
-        data = json.loads(STATE.read_text())
-    except FileNotFoundError:
-        return {}
-    except (OSError, json.JSONDecodeError) as error:
-        raise OrqError(f"registry unreadable: {STATE}: {error}") from error
-    # `agents` is keyed by agent name; the legacy form was role -> name.
-    # Migration is in-memory only; the next locked registry_update persists it.
-    for record in data.values():
-        agents = record.get("agents") if isinstance(record, dict) else None
-        if not isinstance(agents, dict):
-            continue
-        for key, value in list(agents.items()):
-            if key in ROLES and isinstance(value, str):
-                agents[value] = agents.get(value) or {"role": key}
-                del agents[key]
-    return data
-
-
-def save_registry(data: dict) -> None:
-    tmp = STATE.with_name(f"{STATE.name}.{os.getpid()}.tmp")
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(STATE)
-
-
-@contextlib.contextmanager
-def registry_lock():
-    # Writer path only (registry_update): lock failure raises, never warn-yields
-    # and proceeds unlocked. Readers (load_registry/get/status) take no lock, so
-    # their tolerance ({}/OrqError from load_registry) is unchanged.
-    lock_path = TMP / "registry.lock"
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = lock_path.open("a")
-    except OSError as error:
-        raise OrqError(f"registry lock unavailable ({lock_path}: {error})") from error
-    with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        except OSError as error:
-            raise OrqError(f"registry lock unavailable ({lock_path}: {error})") from error
-        yield
-
-
-def registry_update(mutate):
-    """Run mutate(data) under the registry lock; save only if mutate returns. Returns mutate's result."""
-    with registry_lock():
-        data = load_registry()
-        before = {slug: (rec.get("stage") if isinstance(rec, dict) else None)
-                  for slug, rec in data.items()}
-        result = mutate(data)
-        try:
-            save_registry(data)
-        except OSError as error:
-            raise OrqError(f"registry unwritable: {STATE}: {error}") from error
-        for slug, rec in data.items():
-            stage = rec.get("stage") if isinstance(rec, dict) else None
-            if isinstance(rec, dict) and stage not in STAGES and stage != before.get(slug):
-                print(f"orq: warning: stage {stage!r} for {slug} is not a canonical stage "
-                      f"{STAGES}; written anyway (warn-on-write only)", file=sys.stderr)
-        return result
-
-
-def validate_slug(slug: str) -> None:
-    if not SLUG_RE.match(slug):
-        raise OrqError(f"refusing: invalid slug {slug!r}: must match ^[a-z0-9]{{4,16}}(v\\d+)?(-\\d+)?$")
-
-
-def git_head(worktree) -> str | None:
-    if not worktree:
-        return None
-    try:
-        proc = run(["git", "-C", str(worktree), "rev-parse", "HEAD"], timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    head = (proc.stdout or "").strip()
-    return head or None if proc.returncode == 0 else None
-
-
-def git_dirty(worktree) -> bool:
-    if not worktree:
-        return False
-    try:
-        proc = run(["git", "-C", str(worktree), "status", "--porcelain"], timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and bool((proc.stdout or "").strip())
-
-
-def cmd_registry_init(args) -> int:
-    refuse_leaf("create a registry record")
-    validate_slug(args.slug)
-
-    def mutate(data):
-        if args.slug in data:
-            raise OrqError(f"refusing: registry record already exists: {args.slug}")
-        data[args.slug] = {"task": args.task, "stage": "planning", "created": iso(), "agents": {}}
-
-    registry_update(mutate)
-    print(f"init {args.slug}")
-    return 0
-
-
-def cmd_registry_get(args) -> int:
-    validate_slug(args.slug)
-    data = load_registry()
-    if args.slug not in data:
-        raise OrqError(f"no such slug: {args.slug}")
-    record = data[args.slug]
-    if args.key is None:
-        value = record
-    elif not isinstance(record, dict) or args.key not in record:
-        raise OrqError(f"no such key: {args.slug}.{args.key}")
-    else:
-        value = record[args.key]
-    print(json.dumps(value, indent=2))
-    return 0
-
-
 VERIFY_DEFAULT_TIMEOUT_S = 600
-VERIFY_MAX_TIMEOUT_S = 3600
 VERIFY_KILL_GRACE_S = 2  # SIGTERM to the verify process group, then SIGKILL after this grace
 
 
@@ -252,10 +134,6 @@ def _reuse_refusal(record, wt) -> str | None:
     return None
 
 
-def _timeout_ok(value) -> bool:
-    return type(value) is int and 1 <= value <= VERIFY_MAX_TIMEOUT_S
-
-
 def _timeout_arg(text: str) -> int:
     try:
         value = int(text)
@@ -264,73 +142,6 @@ def _timeout_arg(text: str) -> int:
     if not _timeout_ok(value):
         raise argparse.ArgumentTypeError(f"timeout must be an integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {text!r}")
     return value
-
-
-def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
-    """None iff shipped is allowed; cur_head/cur_dirty must be rechecked at gate time."""
-    # acceptance_cmd is checked here, at shipped mutate -- never at load, so
-    # legacy records with an empty/missing acceptance_cmd still load/get fine.
-    cmd = record.get("acceptance_cmd")
-    if not isinstance(cmd, str) or not cmd:
-        return "acceptance_cmd missing/empty; set acceptance_cmd and re-run orq verify"
-    ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
-    if ver.get("exit") != 0:
-        return f"verify exit={ver.get('exit')!r}"
-    if "timed_out" not in ver:
-        return "verify timed_out missing; re-run orq verify"
-    if ver.get("timed_out"):
-        return f"verify timed out after {ver.get('timeout_s')!r}s"
-    if ver.get("cmd") != cmd:
-        return "verify cmd missing or != acceptance_cmd; re-run orq verify"
-    if ver.get("dirty") or cur_dirty:
-        return f"dirty tree (verify dirty={ver.get('dirty')!r} now={cur_dirty!r})"
-    if not ver.get("head") or not cur_head or ver.get("head") != cur_head:
-        return f"verify head={ver.get('head')!r} current={cur_head!r}"
-    if "head_pre" not in ver:
-        return "verify head_pre missing; re-run orq verify"
-    if ver.get("head_pre") != ver.get("head"):
-        return f"HEAD moved during verify (head_pre={ver.get('head_pre')!r} head={ver.get('head')!r})"
-    return None
-
-
-def cmd_registry_set(args) -> int:
-    validate_slug(args.slug)
-    refuse_leaf("set a registry field")
-    try:
-        value = json.loads(args.value)
-    except json.JSONDecodeError as error:
-        raise OrqError(f"invalid JSON value: {error}") from error
-    if args.key == "acceptance_timeout" and not _timeout_ok(value):
-        raise OrqError(
-            f"refusing: acceptance_timeout must be a JSON integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {value!r}")
-    force = getattr(args, "force", False)
-
-    def mutate(data):
-        if args.slug not in data:
-            raise OrqError(f"no such slug: {args.slug}")
-        record = data[args.slug]
-        if not isinstance(record, dict):
-            raise OrqError(f"registry record is not an object: {args.slug}")
-        # Transition only: a record already shipped is never re-gated.
-        if args.key == "stage" and value == "shipped" and not force and record.get("stage") != "shipped":
-            # Gate-time recheck under the registry flock; never trust stored pre-run
-            # dirty/head alone. The flock does not lock the worktree, so a TOCTOU
-            # window to the save remains (noted, not eliminated).
-            cur = git_head(record.get("worktree"))
-            dirty_now = git_dirty(record.get("worktree"))
-            reason = _shipped_refusal(record, cur, dirty_now)
-            if reason:
-                raise OrqError(
-                    f"refusing: {args.slug} stage shipped requires a passing verify at current HEAD "
-                    f"({reason}); run orq verify {args.slug} or pass --force"
-                )
-        record[args.key] = value
-        if force:
-            record["last_force"] = {"key": args.key, "value": value, "ts": iso()}
-
-    registry_update(mutate)
-    print(f"set {args.slug}.{args.key}")
-    return 0
 
 
 def cmd_verify(args) -> int:
