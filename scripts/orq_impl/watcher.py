@@ -397,7 +397,7 @@ def cmd_watch(args) -> int:
             print(f"watcher for {pane} still alive after SIGTERM+SIGKILL; "
                   "pid file kept, not restarted")
         try:
-            print("\n".join(paths.LOG.read_text().splitlines()[-4:]))
+            print("\n".join(paths._tail_lines(paths.LOG, 4)))
         except OSError:
             print("(no log yet)")
         return 0

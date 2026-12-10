@@ -11,6 +11,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -37,7 +38,15 @@ LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
 SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
 
 def _envnum(name: str, default: float) -> float:
-    return float(os.environ.get(name, default))
+    raw = os.environ.get(name, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value):
+        print(f"orq: warning: invalid {name}={raw!r}; using default {float(default)}", file=sys.stderr)
+        return float(default)
+    return value
 
 
 def _hold_max_s() -> float:
@@ -54,8 +63,8 @@ def _hold_max_s() -> float:
 
 
 HOLD_MAX = _hold_max_s()
-COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
-QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
+COALESCE = _envnum("HERDR_WATCH_COALESCE_MS", 3000) / 1000
+QUIET = _envnum("HERDR_WATCH_QUIET_MS", 1200000) / 1000
 QUIET_ROUNDS = 4
 MAX_PENDING = 6
 STATE_MAX_AGE_S = 6 * 3600  # policy: v2 persisted keys older than this are ignored on load
@@ -69,7 +78,7 @@ TICK = _envnum("ORQ_TICK_S", 10.0)
 # (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
 # workspace exited on it). Only a long run of healthy snapshots with no sign
 # of the own pane means the pane really was retired under us.
-PANE_MISSING_GRACE = float(os.environ.get("HERDR_WATCH_PANE_MISSING_S", 600))
+PANE_MISSING_GRACE = _envnum("HERDR_WATCH_PANE_MISSING_S", 600)
 ABSENT_TICKS = 60  # healthy ticks a missing pane is retained in the baseline
 SWEEP = _envnum("ORQ_SWEEP_S", 1800.0)  # how often the watcher looks for families nobody is using
 IDLE = 2.0      # hours untouched before such a family is retired

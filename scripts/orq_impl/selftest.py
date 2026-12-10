@@ -3130,5 +3130,98 @@ def selftest() -> int:
         w41.meter_path.unlink(missing_ok=True)
         (paths.OUT / "worker-w41.md").unlink(missing_ok=True)
 
+    # 42. R4 _envnum: invalid env (abc on all six knobs, nan on TICK) falls
+    #     back to defaults with a stderr warning naming each knob; import
+    #     must not crash. Subprocess because constants are import-time.
+    _r4_knobs = ("ORQ_TICK_S", "ORQ_SWEEP_S", "HERDR_WATCH_COALESCE_MS",
+                 "HERDR_WATCH_QUIET_MS", "HERDR_WATCH_PANE_MISSING_S", "HERDR_WATCH_HOLD_MAX_MS")
+    _r4_scripts = Path(__file__).resolve().parent.parent
+    _r4_tmp = paths.TMP / "r4-envnum-drill"
+    _r4_tmp.mkdir(parents=True, exist_ok=True)
+    _r4_code = ("from orq_impl import paths; "
+                "print(repr((paths.TICK, paths.SWEEP, paths.COALESCE, paths.QUIET, "
+                "paths.PANE_MISSING_GRACE, paths.HOLD_MAX)))")
+    _r4_env = dict(os.environ, ORQ_TMP=str(_r4_tmp))
+    for _r4_name in _r4_knobs:
+        _r4_env[_r4_name] = "abc"
+    _r4_proc = subprocess.run([sys.executable, "-c", _r4_code], cwd=str(_r4_scripts),
+                              env=_r4_env, capture_output=True, text=True)
+    _r4_env_nan = dict(_r4_env)
+    for _r4_name in _r4_knobs:
+        _r4_env_nan.pop(_r4_name, None)
+    _r4_env_nan["ORQ_TICK_S"] = "nan"
+    _r4_proc_nan = subprocess.run([sys.executable, "-c", "from orq_impl import paths; print(repr(paths.TICK))"],
+                                  cwd=str(_r4_scripts), env=_r4_env_nan, capture_output=True, text=True)
+    check("R4 _envnum: invalid abc/nan env falls back to defaults with stderr warnings (subprocess import)",
+          _r4_proc.returncode == 0
+          and _r4_proc.stdout.strip() == "(10.0, 1800.0, 3.0, 1200.0, 600.0, 120.0)"
+          and all(_r4_name in _r4_proc.stderr for _r4_name in _r4_knobs)
+          and _r4_proc_nan.returncode == 0
+          and _r4_proc_nan.stdout.strip() == "10.0"
+          and "ORQ_TICK_S" in _r4_proc_nan.stderr,
+          f"rc={_r4_proc.returncode} out={_r4_proc.stdout.strip()!r} "
+          f"knobs_named={all(_n in _r4_proc.stderr for _n in _r4_knobs)} "
+          f"nan_rc={_r4_proc_nan.returncode} nan_out={_r4_proc_nan.stdout.strip()!r} "
+          f"nan_warn={'ORQ_TICK_S' in _r4_proc_nan.stderr}")
+
+    # 43. R5 cmd_watch LOG tail: bounded _tail_lines, no whole-file
+    #     LOG.read_text in the cmd_watch segment (source guard, sec36 idiom;
+    #     the restart branch needs a live watcher pid/socket to invoke).
+    _src43 = (Path(__file__).resolve().parent / "watcher.py").read_text()
+    _watcher_seg = _src43[_src43.index("def cmd_watch"):]
+    check("R5 cmd_watch LOG tail: bounded _tail_lines(paths.LOG, 4), no LOG.read_text in cmd_watch segment",
+          "LOG.read_text" not in _watcher_seg and "paths._tail_lines(paths.LOG, 4)" in _watcher_seg,
+          f"has_tail={'paths._tail_lines(paths.LOG, 4)' in _watcher_seg} "
+          f"has_read_text={'LOG.read_text' in _watcher_seg}")
+
+    # 44. R7 load_registry: non-dict top-level JSON refuses with OrqError
+    #     naming STATE (never {}), and registry_update propagates before
+    #     mutate/save so the file bytes survive exactly.
+    _r7_state = paths.TMP / "r7-selftest-tasks.json"
+    _r7_saved = _cap((paths, "STATE"))
+    _r7_results = []
+    try:
+        paths.STATE = _r7_state
+        for _r7_payload in ('[{"a":1}]', '"hello"', '42', 'null'):
+            _r7_state.write_text(_r7_payload)
+            try:
+                registry.load_registry()
+                _r7_results.append((_r7_payload, "no-raise", ""))
+            except paths.OrqError as _r7_exc:
+                _r7_results.append((_r7_payload, "OrqError", str(_r7_exc)))
+            except Exception as _r7_exc:
+                _r7_results.append((_r7_payload, type(_r7_exc).__name__, str(_r7_exc)))
+    finally:
+        _uncap(_r7_saved)
+        _r7_state.unlink(missing_ok=True)
+    check("R7 load_registry: non-dict top-level raises OrqError naming STATE (list/str/int/null)",
+          len(_r7_results) == 4
+          and all(_kind == "OrqError" and str(_r7_state) in _msg for _p, _kind, _msg in _r7_results),
+          f"results={_r7_results!r}")
+    _r7_calls = []
+    def _r7_mutate(_data):
+        _r7_calls.append(_data)
+        return True
+    _r7_payload_b = '[{"a":1}]'
+    _r7_saved_b = _cap((paths, "STATE"))
+    _r7_update_exc = ""
+    _r7_after = None
+    try:
+        paths.STATE = _r7_state
+        _r7_state.write_text(_r7_payload_b)
+        try:
+            registry.registry_update(_r7_mutate)
+        except paths.OrqError as _r7_exc_b:
+            _r7_update_exc = str(_r7_exc_b)
+        except Exception as _r7_exc_b:
+            _r7_update_exc = f"{type(_r7_exc_b).__name__}: {_r7_exc_b}"
+        _r7_after = _r7_state.read_text()
+    finally:
+        _uncap(_r7_saved_b)
+        _r7_state.unlink(missing_ok=True)
+    check("R7 registry_update on non-dict: OrqError before mutate, file bytes unchanged (no erase)",
+          not _r7_calls and _r7_after == _r7_payload_b and str(_r7_state) in _r7_update_exc,
+          f"mutate_calls={len(_r7_calls)} after={_r7_after!r} exc={_r7_update_exc!r}")
+
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
