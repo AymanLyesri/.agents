@@ -112,10 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if getattr(args, "command", None) == "watch" and getattr(args, "selftest", False):
-            try:
-                from .selftest import selftest
-            except ImportError:
-                selftest = sys.modules["__main__"].selftest  # interim (C2): selftest() not yet moved; removed in C3
+            from .selftest import selftest
             return selftest()
         return args.func(args)
     except paths.OrqError as error:
