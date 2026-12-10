@@ -3357,6 +3357,16 @@ def selftest() -> int:
           and _lean_e_announced == [("worker-orqmod-lean-e", 424242)],
           f"len={len(_lean_e_msg)} announced={_lean_e_announced}")
 
+    (paths.OUT / "worker-orqmod-lean-long-token.md").write_text(
+        "Long-token verdict line.\nstatus: done\n")
+    _lean_lt_msg, _ = watcher.compose_wake("worker-orqmod-lean-long-token", "z" * 100)
+    _lean_lt_line = next(
+        (line for line in _lean_lt_msg.split("\n") if line.startswith("status: ")), "")
+    check("orqmod lean: verdict-first >80-char event token truncated to 80 in status",
+          _lean_lt_line == "status: " + "z" * 80,
+          f"len={len(_lean_lt_line) - len('status: ')}")
+    (paths.OUT / "worker-orqmod-lean-long-token.md").unlink(missing_ok=True)
+
     # 41. orqmod watcher hardening: subscribed_ids pure scoping + delivery
     # defer-refresh-exception (entry refresh raises -> False, zero prompts,
     # flush retains unannounced; refresh recovers -> drain delivers).
@@ -3446,6 +3456,22 @@ def selftest() -> int:
               w41_absent_direct is False and len(w41_prompts) == w41_before_absent
               and len(w41.outbox) == 1 and "worker-w41" not in w41.announced,
               f"direct={w41_absent_direct} prompts={len(w41_prompts) - w41_before_absent} outbox={len(w41.outbox)} announced={w41.announced}")
+        w41.outbox.clear()
+        w41.panes = {"w9:wf41": {"name": "foreman-w41", "status": "idle", "named": True},
+                     "w9:wf41kid": {"name": "worker-w41", "status": "idle", "named": True}}
+
+        def w41_runtime_refresh():
+            raise RuntimeError("boom-runtime41")
+
+        w41.refresh = w41_runtime_refresh
+        w41.announced.pop("worker-w41", None)
+        w41_before_rt = len(w41_prompts)
+        w41_runtime_direct = w41._deliver("wake runtime refreshfail direct")
+        w41.enqueue("worker-w41", "done")
+        check("orqmod watcher: entry refresh raising RuntimeError -> _deliver False, zero prompts, flush retains unannounced",
+              w41_runtime_direct is False and len(w41_prompts) == w41_before_rt
+              and len(w41.outbox) == 1 and "worker-w41" not in w41.announced,
+              f"direct={w41_runtime_direct} prompts={len(w41_prompts) - w41_before_rt} outbox={len(w41.outbox)} announced={w41.announced}")
     finally:
         paths.run = w41_real_run
         w41.state_path.unlink(missing_ok=True)

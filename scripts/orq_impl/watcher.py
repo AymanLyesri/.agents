@@ -14,6 +14,9 @@ drain_outbox retains-with-backoff, both unannounced, on False):
   before-snapshots (queued/retained unannounced, no prompt, no announce).
   A refresh exception inside turn_observed likewise returns False: no
   proof from the stale cache this poll.
+- drain-drop-after-max-attempts: an outbox head that reaches
+  OUTBOX_MAX_ATTEMPTS failed deliveries is popped and logged as skipped,
+  its settles left unannounced, and the next entry behind it proceeds.
 - prompt-envelope-error -> retry unannounced: error envelope or prompt
   failure -> False after the 2-attempt policy (queued/retained).
 - proof-timeout -> retry unannounced: clean prompt but no turn observed
@@ -422,7 +425,7 @@ class Watcher:
         # gate + before-snapshots below must be taken after this refresh.
         try:
             self.refresh()
-        except (paths.OrqError, KeyError, TypeError) as error:
+        except Exception as error:
             paths.log(f"delivery deferred: refresh failed: {error}", self.pane)
             return False
         own = self.panes.get(self.pane) or {}
@@ -448,7 +451,7 @@ class Watcher:
                 return True
             try:
                 self.refresh()
-            except (paths.OrqError, KeyError, TypeError):
+            except Exception:
                 return False
             status = (self.panes.get(self.pane) or {}).get("status")
             # Status proof needs a known before-status: observed "working"
@@ -486,7 +489,7 @@ class Watcher:
                     return False
                 detail = envelope_error.get("message") if isinstance(envelope_error, dict) else envelope_error
                 error = str(detail or (proc.stderr or proc.stdout).strip())[:300]
-            except (paths.OrqError, subprocess.SubprocessError) as caught:
+            except (paths.OrqError, subprocess.SubprocessError, OSError) as caught:
                 error = str(caught)[:300]
             if attempt == 1:
                 time.sleep(1)
