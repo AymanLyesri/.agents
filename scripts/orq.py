@@ -92,6 +92,9 @@ from orq_impl.status_doctor import (
     cmd_status, _shell_block_span, _shell_block_state, cmd_doctor, shutil_which,
 )
 
+from orq_impl import lean as _impl_lean
+from orq_impl.lean import (report_head, _flatten, _lean_block, compose_wake, compose_batch)
+
 # Interim (batch A): selftest() below still lives in this shim-to-be and patches
 # globals() by name. _patch_globals() is that same globals() view, except writes
 # also land in the defining orq_impl module (consumers there read patched names
@@ -105,6 +108,7 @@ _PATCH_MODULES.update({name: _impl_verify for name in ('VERIFY_DEFAULT_TIMEOUT_S
 _PATCH_MODULES.update({name: _impl_brief for name in ('report_convention SHELL_RULE cmd_brief cmd_dispatch meter'.split())})
 _PATCH_MODULES.update({name: _impl_prune for name in ('live_session_ids session_roots list_sessions AGENT_SESSION idle_hours idle_candidates cmd_prune sweep_idle cmd_fresh cmd_retire cmd_reviewpack'.split())})
 _PATCH_MODULES.update({name: _impl_status_doctor for name in ('cmd_status _shell_block_span _shell_block_state cmd_doctor shutil_which'.split())})
+_PATCH_MODULES.update({name: _impl_lean for name in ('report_head _flatten _lean_block compose_wake compose_batch'.split())})
 
 
 def _patch_one(name, value):
@@ -467,24 +471,7 @@ class Watcher:
     # -- report files --------------------------------------------------------
 
     def report_head(self, name: str) -> dict | None:
-        path = input_file(OUT, f"{name}.md")
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        try:
-            with path.open(errors="replace") as handle:
-                # Bounded head window: 16 KiB / 40 lines, so a head:/worktree:
-                # line after the opening lines is still found.
-                text = handle.read(16384)
-        except OSError:
-            return {"path": path, "bytes": stat.st_size, "mtime": stat.st_mtime_ns, "head": ""}
-        return {
-            "path": path,
-            "bytes": stat.st_size,
-            "mtime": stat.st_mtime_ns,
-            "head": "\n".join(text.split("\n")[:40]),
-        }
+        return _impl_lean.report_head(name)
 
     def fresh_report(self, name: str) -> dict | None:
         """This task's result, not the previous one and not one already announced.
@@ -506,101 +493,18 @@ class Watcher:
 
     @staticmethod
     def _flatten(text: str) -> str:
-        return " ".join(text.split())
+        return _impl_lean._flatten(text)
 
     # -- composition ---------------------------------------------------------
 
     def _lean_block(self, name: str, status: str, report) -> str:
-        # Wake text is data, never instructions: lean fields only, extracted
-        # from the bounded report head, never a body/pane dump.
-        parts = status.split()
-        raw = parts[0] if parts else "done"
-        if raw.startswith(("quiet", "stalled")):
-            token = "quiet"
-        elif raw == "idle":
-            token = "done"
-        else:
-            token = raw
-        lines = report["head"].split("\n") if report else []
-        status_value = ""
-        status_at = -1
-        for index, line in enumerate(lines):
-            match = re.match(r"status\s*:\s*(.*)", line.lstrip(), re.I)
-            if match:
-                status_value = self._flatten(match.group(1))[:80]
-                status_at = index
-                break
-        if not status_value:
-            status_value = token
-        summary = ""
-        for index, line in enumerate(lines):
-            stripped = line.strip()
-            if not stripped or index == status_at or stripped.startswith(("#", "|")):
-                continue
-            summary = self._flatten(line)
-            if len(summary) > 240:
-                summary = summary[:237] + "..."
-            break
-        commit_hash = ""
-        worktree = ""
-        for line in lines:  # whole bounded head, line-start forms only (status-parser idiom)
-            if not commit_hash:
-                match = re.match(r"(?:HEAD|commit)\b\s*(?:[:=\-]\s*)?([0-9a-fA-F]{7,40})(?![0-9A-Za-z])", line.lstrip(), re.I)
-                if match:
-                    commit_hash = match.group(1)
-            if not worktree:
-                match = re.match(r"worktree\w*\s*[:=\-]?\s*`?([^\s`,;]+)", line.lstrip(), re.I)
-                if match and "/" in match.group(1):
-                    worktree = match.group(1).rstrip(".,)")
-            if commit_hash and worktree:
-                break
-        blocker = ""
-        if token == "blocked" or status_value.lower().startswith("blocked"):
-            for line in lines:
-                match = re.match(r"blocker\w*\s*[:\-–—]?\s*(.*)", line.lstrip(), re.I)
-                if match and self._flatten(match.group(1)):
-                    blocker = self._flatten(match.group(1))[:240]
-                    break
-            if not blocker and status_at >= 0:
-                remainder = re.sub(r"^blocked\b\s*[:\-–—]?\s*", "", status_value, flags=re.I)
-                if remainder and remainder != status_value:
-                    blocker = remainder[:240]
-        path = report["path"] if report else OUT / f"{name}.md"
-        size = f" ({max(1, round(report['bytes'] / 1024))} KiB)" if report else ""
-        block = [f"[herdr event] {name} {token} - report {path}{size}",
-                 f"status: {status_value}"]
-        if summary:
-            block.append(f"summary: {summary}")
-        if commit_hash:
-            block.append(f"head: {commit_hash}")
-        if worktree:
-            block.append(f"worktree: {worktree}")
-        if blocker:
-            block.append(f"blocker: {blocker}")
-        return "\n".join(block)
+        return _impl_lean._lean_block(name, status, report)
 
     def compose_wake(self, name: str, status: str) -> tuple[str, list[tuple[str, int]]]:
-        report = self.report_head(name)
-        announced = [(name, report["mtime"])] if report else []
-        return self._lean_block(name, status, report), announced
+        return _impl_lean.compose_wake(name, status)
 
     def compose_batch(self, items: list[dict]) -> tuple[str, list[tuple[str, int]]]:
-        order = {"blocked": 0, "done": 1, "idle": 2}
-        items = sorted(items, key=lambda item: order.get(item["status"], 3))
-        blocks: list[str] = []
-        used = 0
-        announced: list[tuple[str, int]] = []
-        for item in items:
-            report = self.report_head(item["name"])
-            block = self._lean_block(item["name"], item["status"], report)
-            extra = len(block) + (2 if blocks else 0)  # "\n\n" separator
-            if used + extra > BATCH_CAP:
-                continue
-            blocks.append(block)
-            used += extra
-            if report:
-                announced.append((item["name"], report["mtime"]))
-        return "\n\n".join(blocks), announced
+        return _impl_lean.compose_batch(items)
 
     # -- delivery ------------------------------------------------------------
 
@@ -4558,6 +4462,106 @@ def selftest() -> int:
               f"[herdr event] worker-wf-missing done - report {OUT / 'worker-wf-missing.md'}",
               "status: done"]
           and not wf_missing_announced, repr(wf_missing_msg))
+
+    # 40. orqmod lean hardening (a-e): verdict-first, metadata summary skip,
+    # worktree token retry/cap, blocker none/fallback, oversize first block.
+    (OUT / "worker-orqmod-lean-a.md").write_text(
+        "Verdict line shipped after correction.\n"
+        "status: blocked - later status must not win\n")
+    _lean_a_msg, _ = watcher.compose_wake("worker-orqmod-lean-a", "done")
+    check("orqmod lean: a verdict-first summary keeps event status over later status line",
+          "status: done" in _lean_a_msg and "status: blocked" not in _lean_a_msg
+          and "summary: Verdict line shipped after correction." in _lean_a_msg,
+          _lean_a_msg.replace("\n", " | "))
+    (OUT / "worker-orqmod-lean-a.md").unlink(missing_ok=True)
+
+    (OUT / "worker-orqmod-lean-reg.md").write_text(
+        "status: shipped\nSummary text here.\n")
+    _lean_reg_msg, _ = watcher.compose_wake("worker-orqmod-lean-reg", "idle")
+    check("orqmod lean: status-first report keeps status-line value (regression)",
+          "status: shipped" in _lean_reg_msg
+          and "summary: Summary text here." in _lean_reg_msg,
+          _lean_reg_msg.replace("\n", " | "))
+    (OUT / "worker-orqmod-lean-reg.md").unlink(missing_ok=True)
+
+    _lean_b_hash = "0123456789abcdef0123456789abcdef01234567"
+    (OUT / "worker-orqmod-lean-b.md").write_text(
+        "status: done\n"
+        f"head: {_lean_b_hash}\n"
+        "worktree: /tmp/opencode/orqmod-b-fixture\n"
+        "blocker: none\n"
+        "Genuine summary after metadata.\n")
+    _lean_b_msg, _ = watcher.compose_wake("worker-orqmod-lean-b", "done")
+    check("orqmod lean: b summary picker skips metadata lines, fields still extracted",
+          "summary: Genuine summary after metadata." in _lean_b_msg
+          and f"head: {_lean_b_hash}" in _lean_b_msg
+          and "worktree: /tmp/opencode/orqmod-b-fixture" in _lean_b_msg,
+          _lean_b_msg.replace("\n", " | "))
+    (OUT / "worker-orqmod-lean-b.md").unlink(missing_ok=True)
+
+    (OUT / "worker-orqmod-lean-c.md").write_text(
+        "status: done\n"
+        "Summary c.\n"
+        "worktree: detached /tmp/opencode/orqmod-c-fixture\n")
+    _lean_c_msg, _ = watcher.compose_wake("worker-orqmod-lean-c", "done")
+    check("orqmod lean: c worktree retries past first token without /",
+          "worktree: /tmp/opencode/orqmod-c-fixture" in _lean_c_msg
+          and "worktree: detached" not in _lean_c_msg,
+          _lean_c_msg.replace("\n", " | "))
+    (OUT / "worker-orqmod-lean-c.md").unlink(missing_ok=True)
+
+    _lean_c_long = "/tmp/" + "x" * 200
+    (OUT / "worker-orqmod-lean-c-cap.md").write_text(
+        "status: done\n"
+        "Summary c cap.\n"
+        f"worktree: {_lean_c_long}\n")
+    _lean_c_cap_msg, _ = watcher.compose_wake("worker-orqmod-lean-c-cap", "done")
+    _lean_c_cap_line = next(
+        (line for line in _lean_c_cap_msg.split("\n") if line.startswith("worktree: ")), "")
+    check("orqmod lean: c worktree capped at 120 chars",
+          _lean_c_cap_line == "worktree: " + _lean_c_long[:120],
+          f"len={len(_lean_c_cap_line) - len('worktree: ')}")
+    (OUT / "worker-orqmod-lean-c-cap.md").unlink(missing_ok=True)
+
+    (OUT / "worker-orqmod-lean-d-none.md").write_text(
+        "status: blocked - waiting on the user\n"
+        "Stopped at the step.\n"
+        "blocker: None\n")
+    _lean_d_msg, _ = watcher.compose_wake("worker-orqmod-lean-d-none", "blocked")
+    check("orqmod lean: d blocker none suppressed entirely, no fallback",
+          not any(line.startswith("blocker:") for line in _lean_d_msg.split("\n"))
+          and "status: blocked - waiting on the user" in _lean_d_msg,
+          _lean_d_msg.replace("\n", " | "))
+    (OUT / "worker-orqmod-lean-d-none.md").unlink(missing_ok=True)
+
+    _lean_d_remainder = "r" * 100
+    (OUT / "worker-orqmod-lean-d-fallback.md").write_text(
+        f"status: blocked - {_lean_d_remainder}\n"
+        "Stopped at the step.\n")
+    _lean_df_msg, _ = watcher.compose_wake("worker-orqmod-lean-d-fallback", "blocked")
+    check("orqmod lean: d blocker fallback uses untruncated status remainder",
+          f"blocker: {_lean_d_remainder}" in _lean_df_msg,
+          _lean_df_msg.replace("\n", " | ")[:200])
+    (OUT / "worker-orqmod-lean-d-fallback.md").unlink(missing_ok=True)
+
+    _lean_e_real_head = _patch_globals()["report_head"]
+    _lean_e_path = Path("/tmp") / ("x" * 2000 + ".md")
+
+    def _lean_e_fake_head(name):
+        return {"path": _lean_e_path, "bytes": 2048, "mtime": 424242,
+                "head": "status: done\nOversize summary.\n"}
+
+    _patch_globals()["report_head"] = _lean_e_fake_head
+    try:
+        _lean_e_msg, _lean_e_announced = watcher.compose_batch(
+            [{"name": "worker-orqmod-lean-e", "status": "done"}])
+    finally:
+        _patch_globals()["report_head"] = _lean_e_real_head
+    check("orqmod lean: e oversize first batch block truncated to BATCH_CAP, announced",
+          0 < len(_lean_e_msg) <= BATCH_CAP
+          and _lean_e_msg.startswith("[herdr event] worker-orqmod-lean-e done")
+          and _lean_e_announced == [("worker-orqmod-lean-e", 424242)],
+          f"len={len(_lean_e_msg)} announced={_lean_e_announced}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
