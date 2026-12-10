@@ -60,6 +60,12 @@ class DeliveryMixin:
 
     # -- delivery ------------------------------------------------------------
 
+    def _read_seq_or_none(self, own_name: str | None) -> int | None:
+        try:
+            return self.read_seq(own_name) if own_name else None
+        except (paths.OrqError, KeyError, TypeError):
+            return None
+
     def _deliver(self, message: str) -> bool:
         # Deferral is delivery, not holding: a working own pane cannot take
         # this as a new turn yet, so return False and let flush/outbox retry
@@ -80,16 +86,10 @@ class DeliveryMixin:
             return False
         before_status = own.get("status")
         own_name = own.get("name") or None
-        try:
-            before_seq = self.read_seq(own_name) if own_name else None
-        except (paths.OrqError, KeyError, TypeError):
-            before_seq = None
+        before_seq = self._read_seq_or_none(own_name)
 
         def turn_observed() -> bool:
-            try:
-                seq = self.read_seq(own_name) if own_name else None
-            except (paths.OrqError, KeyError, TypeError):
-                seq = None
+            seq = self._read_seq_or_none(own_name)
             if before_seq is not None and seq is not None and seq > before_seq:
                 return True
             try:
@@ -171,8 +171,7 @@ class DeliveryMixin:
                 self.inbox_path.unlink(missing_ok=True)
                 return
             tmp = self.inbox_path.with_name(self.inbox_path.name + ".tmp")
-            tmp.write_text("\n".join(lines) + "\n")
-            tmp.replace(self.inbox_path)
+            paths.atomic_write(tmp, self.inbox_path, "\n".join(lines) + "\n")
         except (OSError, TypeError, ValueError) as error:
             paths.log(f"outbox persist failed: {error}", self.pane)
 

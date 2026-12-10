@@ -75,8 +75,7 @@ def cmd_brief(args) -> int:
     if report.exists():
         report.replace(report.with_suffix(".prev.md"))
     tmp = brief.with_name(f"{brief.name}.{os.getpid()}.tmp")
-    tmp.write_text(body)
-    tmp.replace(brief)
+    paths.atomic_write(tmp, brief, body)
 
     print(f"brief:  {brief} ({len(body)} B)")
     print(f"report: {report}")

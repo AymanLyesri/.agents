@@ -104,6 +104,17 @@ def idle_candidates(rows: list[dict], ws: str, sessions: dict[str, dict], idle_h
     return orphans, untouched
 
 
+def _watch_list_files() -> list[Path]:
+    return sorted({*paths.TMP.glob("herdr-watch-panes.*"), *paths.LEGACY.glob("herdr-watch-panes.*")})
+
+
+def _live_pane_set(fallback: set) -> set:
+    try:
+        return {agent["pane_id"] for agent in paths.snapshot_agents()}
+    except (paths.OrqError, KeyError, TypeError):
+        return fallback
+
+
 def cmd_prune(args) -> int:
     """Close the gap between what is alive and what is still on disk.
 
@@ -145,15 +156,9 @@ def cmd_prune(args) -> int:
     ]
     dead_sessions.sort(key=lambda item: item.get("created") or 0)
 
-    try:
-        live_panes = {
-            agent["pane_id"]
-            for agent in paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
-        }
-    except (paths.OrqError, KeyError, TypeError):
-        live_panes = set()
+    live_panes = _live_pane_set(set())
     stale_entries = 0
-    for path in sorted({*paths.TMP.glob("herdr-watch-panes.*"), *paths.LEGACY.glob("herdr-watch-panes.*")}):
+    for path in _watch_list_files():
         try:
             lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
         except OSError:
@@ -170,8 +175,7 @@ def cmd_prune(args) -> int:
     orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours)
     lingering = [
         slug for slug, record in reg.items()
-        if record.get("stage") in ("planning", "working", "review")
-        and not any(name in live_agents for name in (record.get("agents") or {}))
+        if paths.lingering(record, live_agents)
     ]
     ghosts: list[str] = []
     now_ms = time.time() * 1000
@@ -282,15 +286,9 @@ def cmd_prune(args) -> int:
     )
 
     # Re-snapshot so the pane lists lose the panes just closed.
-    try:
-        now_live = {
-            agent["pane_id"]
-            for agent in paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
-        }
-    except (paths.OrqError, KeyError, TypeError):
-        now_live = live_panes
+    now_live = _live_pane_set(live_panes)
     pruned = 0
-    for path in sorted({*paths.TMP.glob("herdr-watch-panes.*"), *paths.LEGACY.glob("herdr-watch-panes.*")}):
+    for path in _watch_list_files():
         try:
             lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
         except OSError:
