@@ -24,8 +24,15 @@ def cmd_fresh(args) -> int:
     model = spawn.role_model(role)
     old_sid = (row.get("agent_session") or {}).get("value")
     sid = spawn.create_session(role, model, name)
-    paths.herdr_json("agent", "start", name, "--kind", "opencode", "--pane", row["pane_id"],
-               "--timeout", "60000", "--", "--session", sid)
+    try:
+        paths.herdr_json("agent", "start", name, "--kind", "opencode", "--pane", row["pane_id"],
+                   "--timeout", "60000", "--", "--session", sid)
+    except Exception:
+        try:
+            paths.delete_session({"id": sid, "directory": row.get("cwd")})
+        except Exception:
+            pass
+        raise
     print(f"reset {name} -> new session, pane {row['pane_id']}")
 
     # A reset that leaves the old transcript behind leaks a session per slice,

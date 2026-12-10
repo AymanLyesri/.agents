@@ -7,13 +7,18 @@ module imports registry one-way.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from . import paths, registry
@@ -92,21 +97,108 @@ def ensure_watcher(pane: str) -> str:
 
 
 def create_session(role: str, model: str, name: str, cwd=None) -> str:
-    proc = paths.run(
-        ["opencode", "run", "--agent", role, "--model", model, "--title", name, "--format", "json",
-         "Acknowledge and wait."],
-        timeout=300,
-        cwd=cwd,
-    )
-    sid = ""
-    for line in proc.stdout.splitlines():
+    """Mint an empty session via a transient `opencode serve`.
+
+    Per-mint process + port (plus a generated server password passed by env,
+    proven honored by serve) keeps concurrent mints airtight: no shared
+    daemon, pidfile or portfile, and the serve is always terminated in
+    ``finally``. The session persists after serve shutdown; callers attach
+    it with `--session`, so the first real turn is the dispatch prompt.
+    """
+    base, _, variant = model.partition("#")
+    provider, sep, model_id = base.partition("/")
+    if not sep or not provider or not model_id:
+        raise paths.OrqError(f"session create failed: bad model {model!r} (want provider/model[#variant])")
+    model_ref: dict = {"id": model_id, "providerID": provider}
+    if variant:
+        model_ref["variant"] = variant
+    password = secrets.token_urlsafe(24)
+    auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
+
+    def clean(text) -> str:
+        return str(text or "").replace(password, "***")[:200]
+
+    last_err = "serve never became ready"
+    for attempt in range(3):
         try:
-            sid = json.loads(line).get("sessionID") or sid
-        except json.JSONDecodeError:
-            continue
-    if not sid:
-        raise paths.OrqError(f"session create failed: {(proc.stderr or proc.stdout).strip()[:200]}")
-    return sid
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            finally:
+                sock.close()
+            env = dict(os.environ, OPENCODE_SERVER_PASSWORD=password)
+            proc = subprocess.Popen(
+                ["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as error:
+            raise paths.OrqError(f"session create failed: {clean(error)}") from error
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            ready = False
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    req = urllib.request.Request(base_url + "/api/session", headers={"Authorization": auth})
+                    with urllib.request.urlopen(req, timeout=2) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except urllib.error.HTTPError as error:
+                    try:
+                        error.read()
+                    except Exception:
+                        pass
+                    last_err = f"HTTP {error.code} polling /api/session"
+                except Exception as error:  # connection refused while serve starts
+                    last_err = clean(error)
+                time.sleep(0.3)
+            if not ready:
+                if attempt < 2:
+                    continue
+                raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
+            body = json.dumps({"title": name, "agent": role, "model": model_ref}).encode()
+            req = urllib.request.Request(
+                base_url + "/api/session", data=body, method="POST",
+                headers={"Authorization": auth, "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as error:
+                detail = ""
+                try:
+                    detail = error.read()
+                except Exception:
+                    pass
+                raise paths.OrqError(
+                    f"session create failed: HTTP {error.code} {clean(detail or error.reason)}") from error
+            except Exception as error:
+                raise paths.OrqError(f"session create failed: {clean(error)}") from error
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                raise paths.OrqError(f"session create failed: bad response {clean(raw)}")
+            data = parsed.get("data") if isinstance(parsed, dict) else None
+            sid = (data or {}).get("id") or (parsed.get("id") if isinstance(parsed, dict) else None)
+            if not sid:
+                raise paths.OrqError(f"session create failed: no id in response {clean(raw)}")
+            return sid
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            except Exception:
+                pass
+    raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
 
 
 def cmd_spawn(args) -> int:
@@ -156,7 +248,7 @@ def cmd_spawn(args) -> int:
 
     if args.dry_run:
         print(f"workdir: {workdir}")
-        print(f"session: opencode run --agent {role} --model {model} --title {name} --format json")
+        print(f"session: transient serve POST /api/session --agent {role} --model {model} --title {name} (empty session, no prompt)")
         print("pane:    herdr pane split --current --direction down --new-tab")
         print(f"agent:   herdr agent start {name} --kind opencode")
         return 0

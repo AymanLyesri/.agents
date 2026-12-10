@@ -869,4 +869,4 @@ Angel-spawned leaf:
 ## Incident log
 
 - Provider-capacity deaths: a free-tier session can die mid-turn — pane goes idle, turn unfinished; a capacity death surfaces as GONE or STALLED; no classifier distinguishes it. Respawn the same session via your agent manager (with its session id) and re-dispatch the brief; do not write a fresh brief.
-- Build-profile respawn trap: a hand-run direct spawn without a session id from an `opencode run --agent <role> --model <model>` spawn starts a default Build session with no model or brief. Create sessions through `orq spawn` (opencode run --agent --model, then attach --session).
+- Build-profile respawn trap: a hand-run direct spawn without a session id from an `opencode run --agent <role> --model <model>` spawn starts a default Build session with no model or brief. Create sessions through `orq spawn` (transient `opencode serve` mints an empty session via `POST /api/session` with agent/model/title, then attach `--session`).
