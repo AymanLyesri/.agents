@@ -422,8 +422,9 @@ compressed. Agent definitions are read when a
 session starts: a long-lived service keeps the old ones until restart or
 `/reload`.
 
-One program does the mechanical work: `orq` (`scripts/orq.py`, Python 3 stdlib,
-symlinked into `~/.local/bin`). It exists for conditions a command can see, never
+One program does the mechanical work: `orq` (thin entry shim `scripts/orq.py`
+over the `scripts/orq_impl/` package, Python 3 stdlib, symlinked into
+`~/.local/bin`). It exists for conditions a command can see, never
 for judgement:
 
 ```bash
@@ -438,9 +439,9 @@ orq fresh <role> <slug>       # new session in the same pane; old session delete
 orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked contents capped at 50 KiB (binary skipped), hunks
 orq retire <slug|agent>       # close panes, delete sessions, mark the record
 orq prune [--apply]           # dead sessions, orphan panes, stale watch lists
-                              # (the watcher runs this every 30 minutes (SWEEP, orq.py:83), see above)
+                              # (the watcher runs this every 30 minutes (SWEEP, paths.py:74), see above)
 orq watch --restart           # arm this pane's watcher
-orq watch --selftest          # the rules, proved without a socket or a model
+orq watch --selftest          # the rules in orq_impl/selftest.py, proved without a socket or a model
 orq status                    # what is running, and where
 orq doctor                    # check the wiring; role-aware watcher check (FAIL angel/foreman, WARN leaf)
 ```
@@ -577,7 +578,7 @@ honest.
   the child's report (status/summary/head/worktree/blocker as found, plus
   report path and size), with no polling and no model in the loop;
   event-driven by socket, with a 10 s snapshot reconcile. It is
-  `orq watch` (`scripts/orq.py`), started with `orq watch --restart`, log
+  `orq watch` (`scripts/orq.py` over `orq_impl/watcher.py`), started with `orq watch --restart`, log
   `/tmp/opencode/herdr-watch.log` (each wake logs its byte size - check that
   number before blaming the child). **One watcher per orchestrator pane**:
   scoped when started with a workspace, otherwise any workspace.
@@ -619,9 +620,10 @@ honest.
   in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
   `orq watch --restart` reloads the outbox, so a settle queued before a
-  restart is delivered after it. `orq watch --selftest` proves the batching,
-  hold, quiet-net, reconciliation, once-per-report and retry rules,
-  single-level and two-level, without a model turn.
+  restart is delivered after it. `orq watch --selftest` (checks in
+  `orq_impl/selftest.py`) proves the batching, hold, quiet-net,
+  reconciliation, once-per-report and retry rules, single-level and
+  two-level, without a model turn.
 - **Conversation only.** If the user is willing to nudge you, say so plainly
   once, and never pretend the turn ended in a wait that will resume on its own.
 
@@ -844,7 +846,7 @@ Angel-spawned leaf:
 | "He gave me enough, I'll start while he answers" | Scope not confirmed means nothing is dispatched. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
 | "Four foremen at once, why not" | The cap is three. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
-| "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it; note a leaf may brief and dispatch itself (orq.py:817-822,885-892), itself only. |
+| "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it; note a leaf may brief and dispatch itself (spawn.py:206-211,273-280), itself only. |
 | "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
