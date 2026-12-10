@@ -82,7 +82,7 @@ def _lean_block(name: str, status: str, report) -> str:
         break
     # (a) verdict-first: a summary preceding any status: line keeps token.
     if not status_value or (status_at >= 0 and 0 <= summary_at < status_at):
-        status_value = token
+        status_value = token[:80]
     commit_hash = ""
     worktree = ""
     for line in lines:  # whole bounded head, line-start forms only (status-parser idiom)
