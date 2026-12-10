@@ -2736,7 +2736,8 @@ def selftest() -> int:
     # status transition also proves; error envelope / no proof do not.
     wf_seq = {"foreman-wfd": 10}
     wf_d, _wf_box = fake_watcher("wakefix-d", wf_seq, {}, pane_id="w9:wfD", allow=["w9:wfD1"],
-                                  proof_wait_s=0.3, meter=True, refresh="none", deliver="keep")
+                                  proof_wait_s=0.3, meter=True, refresh="none", deliver="keep",
+                                  coalesce=None, hold_max=None)
     wf_d.panes = {"w9:wfD": _pane("foreman-wfd", "working"), "w9:wfD1": _pane("worker-wfd")}
     wf_prompts: list = []
     wf_mode = {"kind": "ok"}
@@ -3059,7 +3060,8 @@ def selftest() -> int:
 
     w41_seq = {"foreman-w41": 10}
     w41, _w41_box = fake_watcher("orqmod41", w41_seq, {}, pane_id="w9:wf41", allow=["w9:wf41kid"],
-                                  proof_wait_s=0.3, meter=True, refresh="keep", deliver="keep")
+                                  proof_wait_s=0.3, meter=True, refresh="keep", deliver="keep",
+                                  coalesce=None, hold_max=None)
     w41.panes = {"w9:wf41": _pane("foreman-w41"), "w9:wf41kid": _pane("worker-w41")}
     w41_prompts: list = []
 
