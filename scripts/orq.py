@@ -2066,13 +2066,13 @@ class Watcher:
             break
         commit_hash = ""
         worktree = ""
-        for line in lines:  # whole bounded head, not only the opening lines
+        for line in lines:  # whole bounded head, line-start forms only (status-parser idiom)
             if not commit_hash:
-                match = re.search(r"\b(?:HEAD|commit)\b\s*(?:[:=\-]\s*)?([0-9a-fA-F]{7,40})(?![0-9A-Za-z])", line, re.I)
+                match = re.match(r"(?:HEAD|commit)\b\s*(?:[:=\-]\s*)?([0-9a-fA-F]{7,40})(?![0-9A-Za-z])", line.lstrip(), re.I)
                 if match:
                     commit_hash = match.group(1)
             if not worktree:
-                match = re.search(r"worktree\w*\s*[:=\-]?\s*`?([^\s`,;]+)", line, re.I)
+                match = re.match(r"worktree\w*\s*[:=\-]?\s*`?([^\s`,;]+)", line.lstrip(), re.I)
                 if match and "/" in match.group(1):
                     worktree = match.group(1).rstrip(".,)")
             if commit_hash and worktree:
@@ -2131,20 +2131,29 @@ class Watcher:
         # Deferral is delivery, not holding: a working own pane cannot take
         # this as a new turn yet, so return False and let flush/outbox retry
         # it when the pane next idles. Blocked settles still flush at once.
+        # Fresh snapshot first: cached panes may be stale/absent, and the
+        # gate + before-snapshots below must be taken after this refresh.
+        try:
+            self.refresh()
+        except (OrqError, KeyError, TypeError):
+            pass
         own = self.panes.get(self.pane) or {}
+        if not own.get("status"):
+            log(f"delivery deferred: own pane {self.pane} status unknown", self.pane)
+            return False
         if own.get("status") == "working":
             log(f"delivery deferred: own pane {self.pane} working", self.pane)
             return False
         before_status = own.get("status")
-        own_name = own.get("name") or self.pane
+        own_name = own.get("name") or None
         try:
-            before_seq = self.read_seq(own_name)
+            before_seq = self.read_seq(own_name) if own_name else None
         except (OrqError, KeyError, TypeError):
             before_seq = None
 
         def turn_observed() -> bool:
             try:
-                seq = self.read_seq(own_name)
+                seq = self.read_seq(own_name) if own_name else None
             except (OrqError, KeyError, TypeError):
                 seq = None
             if before_seq is not None and seq is not None and seq > before_seq:
@@ -2154,9 +2163,13 @@ class Watcher:
             except (OrqError, KeyError, TypeError):
                 pass
             status = (self.panes.get(self.pane) or {}).get("status")
-            if not status:
+            # Status proof needs a known before-status: observed "working"
+            # with before unknown is a pre-existing turn, not proof. Only
+            # the seq branch above may prove in that case (defence in depth;
+            # the entry guard already defers unknown-before deliveries).
+            if not status or not before_status:
                 return False
-            return status == "working" if not before_status else status != before_status
+            return status != before_status
 
         error = ""
         for attempt in (1, 2):
@@ -2170,7 +2183,7 @@ class Watcher:
                     answer = {}
                 envelope_error = answer.get("error")
                 if proc.returncode == 0 and not envelope_error:
-                    deadline = time.monotonic() + getattr(self, "proof_wait_s", 6.0)
+                    deadline = time.monotonic() + self.proof_wait_s
                     while True:
                         if turn_observed():
                             log(f"prompted {self.pane} ({len(message)}B)", self.pane)
@@ -5978,6 +5991,54 @@ def selftest() -> int:
         wf_b.panes["w9:sib1"] = {"name": "worker-sib", "status": "working", "named": True}
         check("wakefix D1: watched_ids re-checks allow (stale sibling not subscribed)",
               wf_b.watched_ids() == [], f"watched={wf_b.watched_ids()}")
+        # D1 tick-level: tick reloads allow from the list file, reconcile ->
+        # _refresh drops disallowed retained panes from self.panes itself
+        # (merged excludes them), so settle/GONE consumers never see them.
+        wf_subs: list = []
+
+        def wf_stub_subscribe(wref):
+            def _go():
+                wf_subs.append((wref.pane, wref.watched_ids()))
+                wref.subscribed = wref.watched_ids()
+            return _go
+
+        list_file("w9:wfA").parent.mkdir(parents=True, exist_ok=True)
+        list_file("w9:wfA").write_text("w9:wfA1\n")
+        list_file("w9:wfB").write_text("")
+        wf_a.subscribe = wf_stub_subscribe(wf_a)
+        wf_b.subscribe = wf_stub_subscribe(wf_b)
+        wf_b.subscribed = ["w9:sib1"]
+        wf_a.tick()
+        wf_b.tick()
+        check("wakefix D1: tick two-watcher panes clean (sibling dropped, listed child kept)",
+              sorted(wf_a.panes) == ["w9:wfA", "w9:wfA1"]
+              and wf_a.watched_ids() == ["w9:wfA1"] and wf_a.subscribed == ["w9:wfA1"]
+              and sorted(wf_b.panes) == ["w9:wfB"] and wf_b.watched_ids() == []
+              and wf_b.subscribed == [] and ("w9:wfB", []) in wf_subs,
+              f"a_panes={sorted(wf_a.panes)} a_sub={wf_a.subscribed} "
+              f"b_panes={sorted(wf_b.panes)} b_sub={wf_b.subscribed} subs={wf_subs}")
+        # D2 integration: watcher constructed from its list file alone (no
+        # hand-set allow); empty file admits self only. Then the spawn
+        # append (cmd_spawn :859-860 shape) is picked up by the live
+        # watcher's next tick reload with no hand-set allow.
+        list_file("w9:wfB").write_text("")
+        wf_live = Watcher("w9:wfB", "w9")
+        wf_live.state_path = TMP / "herdr-watch-state.selftest-wakefix-live.json"
+        wf_live.refresh()
+        check("wakefix D2: watcher from empty list file admits self only (no hand-set allow)",
+              wf_live.allow == [] and sorted(wf_live.panes) == ["w9:wfB"]
+              and wf_live.watched_ids() == [],
+              f"allow={wf_live.allow} panes={sorted(wf_live.panes)} watched={wf_live.watched_ids()}")
+        wf_live.subscribe = wf_stub_subscribe(wf_live)
+        with list_file("w9:wfB").open("a") as wf_handle:
+            wf_handle.write("w9:wfB1\n")
+        wf_live.tick()
+        check("wakefix D2: spawn append -> live watcher tick admits child (no hand-set allow)",
+              wf_live.allow == ["w9:wfB1"] and "w9:wfB1" in wf_live.panes
+              and wf_live.watched_ids() == ["w9:wfB1"] and wf_live.subscribed == ["w9:wfB1"],
+              f"allow={wf_live.allow} panes={sorted(wf_live.panes)} sub={wf_live.subscribed}")
+        list_file("w9:wfA").unlink(missing_ok=True)
+        list_file("w9:wfB").unlink(missing_ok=True)
     finally:
         globals()["herdr_json"] = wf_real_herdr
 
@@ -6006,7 +6067,7 @@ def selftest() -> int:
             return subprocess.CompletedProcess(
                 cmd, 0, stdout='{"error": {"message": "agent_blocked"}}', stderr="")
         if wf_mode["kind"] == "seq":
-            wf_seq["foreman-wfd"] = 11
+            wf_seq["foreman-wfd"] = wf_seq.get("foreman-wfd", 10) + 1
         return subprocess.CompletedProcess(
             cmd, 0, stdout='{"result": {"agent": {"pane_id": "w9:wfD"}}}', stderr="")
 
@@ -6029,12 +6090,21 @@ def selftest() -> int:
           and wf_d.announced.get("worker-wfd") == wf_d.report_head("worker-wfd")["mtime"],
           f"prompts={len(wf_prompts)} announced={wf_d.announced}")
     wf_mode["kind"] = "ok"
-    wf_d.refresh = lambda: wf_d.panes["w9:wfD"].update(status="working")
+    wf_calls = {"n": 0}
+
+    def wf_status_refresh():
+        wf_calls["n"] += 1  # call 1 = _deliver entry refresh (keep idle); polls flip
+        if wf_calls["n"] > 1:
+            wf_d.panes["w9:wfD"]["status"] = "working"
+
+    wf_d.refresh = wf_status_refresh
+    wf_d.panes["w9:wfD"]["status"] = "idle"
     wf_before = len(wf_prompts)
     wf_status_ok = wf_d._deliver("wake status proof")
     check("wakefix D2: clean prompt with status-transition proof delivers",
           wf_status_ok is True and len(wf_prompts) == wf_before + 1,
           f"ok={wf_status_ok} prompts={len(wf_prompts) - wf_before}")
+    wf_d.refresh = lambda: None
     wf_d.panes["w9:wfD"]["status"] = "idle"
     wf_mode["kind"] = "error"
     wf_before = len(wf_prompts)
@@ -6050,6 +6120,86 @@ def selftest() -> int:
     check("wakefix D2: clean prompt without turn proof is not delivered, one prompt",
           wf_unproven_ok is False and len(wf_prompts) == wf_before + 1,
           f"ok={wf_unproven_ok} prompts={len(wf_prompts) - wf_before}")
+    # B2: cached snapshot says idle, but the _deliver entry refresh flips
+    # own to working -> no prompt, False, flush queues it unannounced.
+    (OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.outbox.clear()
+    wf_mode["kind"] = "ok"
+    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "idle", "named": True},
+                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+    wf_d.refresh = lambda: wf_d.panes["w9:wfD"].update(status="working")
+    wf_before = len(wf_prompts)
+    wf_d.enqueue("worker-wfd", "done")
+    check("wakefix B2: stale-idle snapshot, entry refresh working -> no prompt, queued unannounced",
+          len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
+          and "worker-wfd" not in wf_d.announced,
+          f"prompts={len(wf_prompts) - wf_before} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
+    # B1: own pane absent/unknown at _deliver; refresh stub flips it to
+    # working (the clean-envelope stub is installed but must not be called)
+    # -> False, zero prompts, zero announced, outbox entry retained.
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.outbox.clear()
+    wf_mode["kind"] = "ok"
+    wf_d.panes.pop("w9:wfD", None)
+
+    def wf_absent_refresh():
+        wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "working", "named": True}
+
+    wf_d.refresh = wf_absent_refresh
+    wf_before = len(wf_prompts)
+    wf_d.enqueue("worker-wfd", "done")
+    check("wakefix B1: absent own pane, refresh flips working -> False, no prompt, retained unannounced",
+          len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
+          and "worker-wfd" not in wf_d.announced,
+          f"prompts={len(wf_prompts) - wf_before} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
+    # D6: direct _deliver while working (clean envelope installed) -> False, 0 prompts.
+    wf_d.refresh = lambda: None
+    wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "working", "named": True}
+    wf_mode["kind"] = "ok"
+    wf_before = len(wf_prompts)
+    wf_direct_ok = wf_d._deliver("wake direct busy")
+    check("wakefix D6: direct _deliver while working -> False, zero prompts",
+          wf_direct_ok is False and len(wf_prompts) == wf_before,
+          f"ok={wf_direct_ok} prompts={len(wf_prompts) - wf_before}")
+    # D3: blocked settle flushes at once (enqueue bypass), but _deliver=False
+    # on own-working must queue unannounced (flush outbox path), then a later
+    # idle drain announces exactly once.
+    (OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.outbox.clear()
+    wf_d.refresh = lambda: None
+    wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "working", "named": True}
+    wf_mode["kind"] = "ok"
+    wf_before = len(wf_prompts)
+    wf_d.enqueue("worker-wfd", "blocked")
+    wf_blocked_queued = (len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
+                         and "worker-wfd" not in wf_d.announced)
+    wf_d.panes["w9:wfD"]["status"] = "idle"
+    wf_mode["kind"] = "seq"
+    if wf_d.outbox:
+        wf_d.outbox[0]["next"] = 0.0
+    wf_before = len(wf_prompts)
+    wf_d.drain_outbox()
+    check("wakefix D3: blocked settle while own working queued unannounced, idle drain announces once",
+          wf_blocked_queued and len(wf_prompts) == wf_before + 1 and not wf_d.outbox
+          and wf_d.announced.get("worker-wfd") == wf_d.report_head("worker-wfd")["mtime"],
+          f"queued={wf_blocked_queued} prompts={len(wf_prompts) - wf_before} announced={wf_d.announced}")
+    # D4: drain_outbox breaks after the first False (existing loop), so one
+    # pass pays at most one proof poll; the second due entry is untouched.
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.refresh = lambda: None
+    wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "idle", "named": True}
+    wf_mode["kind"] = "ok"
+    wf_d.outbox = [{"message": "wake drain first", "announced": [], "attempts": 0, "next": 0.0},
+                   {"message": "wake drain second", "announced": [], "attempts": 0, "next": 0.0}]
+    wf_before = len(wf_prompts)
+    wf_d.drain_outbox()
+    check("wakefix D4: drain stops after first unproven False (one proof poll per pass)",
+          len(wf_prompts) == wf_before + 1 and len(wf_d.outbox) == 2
+          and wf_d.outbox[0]["attempts"] == 1 and wf_d.outbox[1]["attempts"] == 0,
+          f"prompts={len(wf_prompts) - wf_before} outbox={[(e['attempts']) for e in wf_d.outbox]}")
+    wf_d.outbox.clear()
     globals()["run"] = wf_real_run
     (OUT / "worker-wfd.md").unlink(missing_ok=True)
     wf_d.state_path.unlink(missing_ok=True)
@@ -6073,6 +6223,23 @@ def selftest() -> int:
           wf_verdict_msg.replace("\n", " | "))
     (OUT / "worker-wf-verdict.md").unlink(missing_ok=True)
     (OUT / "worker-wf-missing.md").unlink(missing_ok=True)
+    # D5: genuine status line 1 wins (first-match parser); a quoted
+    # status:/commit/worktree mid-line at line 20 must not become fields,
+    # and no genuine HEAD line exists to be found.
+    wf_q_hash = "cafebabe1234567"
+    wf_q_lines = (["status: done", "Genuine summary line."]
+                  + [f"detail line {index}" for index in range(3, 20)]
+                  + [f"quoted review: commit {wf_q_hash} worktree: /tmp/quoted-fixture status: blocked"])
+    (OUT / "worker-wf-quoted.md").write_text("\n".join(wf_q_lines) + "\n")
+    wf_q_msg, _wf_q_announced = wf_d.compose_wake("worker-wf-quoted", "done")
+    check("wakefix D5: quoted status/commit in body ignored, no quoted head/worktree/detail",
+          "status: done" in wf_q_msg and "status: blocked" not in wf_q_msg
+          and "summary: Genuine summary line." in wf_q_msg
+          and wf_q_hash not in wf_q_msg and "/tmp/quoted-fixture" not in wf_q_msg
+          and "head:" not in wf_q_msg and "worktree:" not in wf_q_msg
+          and "detail line 3" not in wf_q_msg,
+          wf_q_msg.replace("\n", " | "))
+    (OUT / "worker-wf-quoted.md").unlink(missing_ok=True)
     wf_missing_msg, wf_missing_announced = wf_d.compose_wake("worker-wf-missing", "done")
     check("wakefix D3: missing report still safe (status only, nothing announced)",
           wf_missing_msg.split("\n") == [
