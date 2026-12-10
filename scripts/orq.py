@@ -2135,8 +2135,9 @@ class Watcher:
         # gate + before-snapshots below must be taken after this refresh.
         try:
             self.refresh()
-        except (OrqError, KeyError, TypeError):
-            pass
+        except (OrqError, KeyError, TypeError) as error:
+            log(f"delivery deferred: entry refresh failed: {error}", self.pane)
+            return False
         own = self.panes.get(self.pane) or {}
         if not own.get("status"):
             log(f"delivery deferred: own pane {self.pane} status unknown", self.pane)
@@ -6153,6 +6154,43 @@ def selftest() -> int:
           len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
           and "worker-wfd" not in wf_d.announced,
           f"prompts={len(wf_prompts) - wf_before} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
+    # D pack:52a: entry refresh raises while cache says idle -> fail closed
+    # (never fall through to cached panes): 0 prompts, retained unannounced.
+    (OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.outbox.clear()
+    wf_mode["kind"] = "ok"
+    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "idle", "named": True},
+                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+
+    def wf_raise_refresh():
+        raise OrqError("pane list unavailable")
+
+    wf_d.refresh = wf_raise_refresh
+    wf_before = len(wf_prompts)
+    wf_d.enqueue("worker-wfd", "done")
+    check("wakefix D pack52: entry refresh raises -> no prompt, retained unannounced",
+          len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
+          and "worker-wfd" not in wf_d.announced,
+          f"prompts={len(wf_prompts) - wf_before} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
+    # D pack:52b: entry refresh leaves own pane absent (cached idle gone)
+    # -> unknown-after-refresh defer: 0 prompts, retained unannounced.
+    wf_d.announced.pop("worker-wfd", None)
+    wf_d.outbox.clear()
+    wf_mode["kind"] = "ok"
+    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "idle", "named": True},
+                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+
+    def wf_absent_after_refresh():
+        wf_d.panes.pop("w9:wfD", None)
+
+    wf_d.refresh = wf_absent_after_refresh
+    wf_before = len(wf_prompts)
+    wf_d.enqueue("worker-wfd", "done")
+    check("wakefix D pack52: entry refresh leaves own absent -> no prompt, retained unannounced",
+          len(wf_prompts) == wf_before and len(wf_d.outbox) == 1
+          and "worker-wfd" not in wf_d.announced,
+          f"prompts={len(wf_prompts) - wf_before} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
     # D6: direct _deliver while working (clean envelope installed) -> False, 0 prompts.
     wf_d.refresh = lambda: None
     wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "working", "named": True}
@@ -6215,9 +6253,9 @@ def selftest() -> int:
     (OUT / "worker-wf-verdict.md").write_text("\n".join(wf_lines) + "\n")
     wf_verdict_msg, _wf_verdict_announced = wf_d.compose_wake("worker-wf-verdict", "done")
     check("wakefix D3: verdict-first keeps event status + verdict summary, finds late head/worktree",
-          "status: blocked" not in wf_verdict_msg
-          and "status: done" in wf_verdict_msg
-          and "summary: verdict: blocked - apply 1 score correction before overall" in wf_verdict_msg
+          "status: blocked" not in wf_verdict_msg.split("\n")
+          and "status: done" in wf_verdict_msg.split("\n")
+          and "summary: verdict: blocked - apply 1 score correction before overall" in wf_verdict_msg.split("\n")
           and f"head: {wf_hash}" in wf_verdict_msg
           and "worktree: /tmp/opencode/wakefix-fixture" in wf_verdict_msg,
           wf_verdict_msg.replace("\n", " | "))
