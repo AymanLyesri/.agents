@@ -39,247 +39,55 @@ import sys
 import time
 import traceback
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-SKILL = Path(__file__).resolve().parent.parent
-AGENTS = SKILL / "agents"
-# The control plane lives on durable storage; only the watcher log stays in
-# /tmp. LEGACY is the fallback root for files written before the move, so the
-# watcher running now keeps working until it restarts.
-TMP = Path(os.environ.get("ORQ_TMP") or Path.home() / ".local/state/angel")
-LEGACY = Path("/tmp/opencode")
-LOG = LEGACY / "herdr-watch.log"
-OUT = TMP / "out"
-BRIEFS = TMP / "briefs"
-REVIEWS = TMP / "review"
-STATE = TMP / "tasks.json"
-SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
-ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
-# The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
-# A leaf that spawns is how a worker grows its own chain and a pane nobody
-# briefed appears. `orq spawn` refuses it; the agent name carries the role.
-SPAWNERS = ("angel", "foreman")
-LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
-SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
+from orq_impl import paths as _impl_paths
+from orq_impl.paths import (
+    SKILL, AGENTS, ENTRY, TMP, LEGACY, LOG, OUT, BRIEFS, REVIEWS, STATE, 
+    SOCKET_PATH, ROLES, SPAWNERS, LEAF_ROLES, SLUG_RE, HOLD_MAX, COALESCE, 
+    QUIET, QUIET_ROUNDS, MAX_PENDING, STATE_MAX_AGE_S, LOG_ROTATE_BYTES, 
+    BATCH_CAP, OUTBOX_BACKOFF_BASE_S, OUTBOX_BACKOFF_CAP_S, 
+    OUTBOX_MAX_ATTEMPTS, TICK, PANE_MISSING_GRACE, ABSENT_TICKS, SWEEP, 
+    IDLE, HOLD, OrqError, _envnum, _hold_max_s, now, log, _tail_lines, run, 
+    herdr_json, self_pane, self_ws, require_pane, pane_slug, control_file, 
+    input_file, list_file, pid_file, inbox_file, state_file, 
+    watcher_log_file, dead_file, meter_file, read_allow, child_re, iso, 
+    pid_alive, read_pid, _pid_is_our_watcher, watcher_dead, delete_session, 
+)
 
-def _envnum(name: str, default: float) -> float:
-    return float(os.environ.get(name, default))
+_PATHS_NAMES = "SKILL AGENTS ENTRY TMP LEGACY LOG OUT BRIEFS REVIEWS STATE SOCKET_PATH ROLES SPAWNERS LEAF_ROLES SLUG_RE HOLD_MAX COALESCE QUIET QUIET_ROUNDS MAX_PENDING STATE_MAX_AGE_S LOG_ROTATE_BYTES BATCH_CAP OUTBOX_BACKOFF_BASE_S OUTBOX_BACKOFF_CAP_S OUTBOX_MAX_ATTEMPTS TICK PANE_MISSING_GRACE ABSENT_TICKS SWEEP IDLE HOLD OrqError _envnum _hold_max_s now log _tail_lines run herdr_json self_pane self_ws require_pane pane_slug control_file input_file list_file pid_file inbox_file state_file watcher_log_file dead_file meter_file read_allow child_re iso pid_alive read_pid _pid_is_our_watcher watcher_dead delete_session".split()
 
 
-def _hold_max_s() -> float:
-    # policy: sibling-working settle hold cap, default 120s; env
-    # HERDR_WATCH_HOLD_MAX_MS int ms >=0 (0 = kill-switch: coalesce only);
-    # invalid/negative -> default, via the _envnum idiom.
-    try:
-        ms = _envnum("HERDR_WATCH_HOLD_MAX_MS", 120000)
-    except ValueError:
-        return 120.0
-    if not math.isfinite(ms) or ms < 0 or ms != int(ms):
-        return 120.0
-    return ms / 1000
+# Interim (batch A): selftest() below still lives in this shim-to-be and patches
+# globals() by name. _patch_globals() is that same globals() view, except writes
+# also land in the defining orq_impl module (consumers there read patched names
+# via the defining module, e.g. paths.run, so patching only this module would be
+# invisible to them). Reads and restores stay synced both ways until the
+# selftest moves to orq_impl/selftest.py in a later batch.
+_PATCH_MODULES = {name: _impl_paths for name in _PATHS_NAMES}
 
 
-HOLD_MAX = _hold_max_s()
-COALESCE = float(os.environ.get("HERDR_WATCH_COALESCE_MS", 3000)) / 1000
-QUIET = float(os.environ.get("HERDR_WATCH_QUIET_MS", 1_200_000)) / 1000
-QUIET_ROUNDS = 4
-MAX_PENDING = 6
-STATE_MAX_AGE_S = 6 * 3600  # policy: v2 persisted keys older than this are ignored on load
-LOG_ROTATE_BYTES = 10 * 1024 * 1024  # policy: rotate LOG past 10MB to a single .1 backup
-BATCH_CAP = 1800
-OUTBOX_BACKOFF_BASE_S = 5.0  # policy: first outbox retry delay, doubles per failed attempt
-OUTBOX_BACKOFF_CAP_S = 60.0  # policy: outbox retry delay cap
-OUTBOX_MAX_ATTEMPTS = 5  # policy: drop the outbox head after this many failed deliveries
-TICK = _envnum("ORQ_TICK_S", 10.0)
-# Own-pane absence in a snapshot is not death: snapshots arrive as subsets
-# (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the
-# workspace exited on it). Only a long run of healthy snapshots with no sign
-# of the own pane means the pane really was retired under us.
-PANE_MISSING_GRACE = float(os.environ.get("HERDR_WATCH_PANE_MISSING_S", 600))
-ABSENT_TICKS = 60  # healthy ticks a missing pane is retained in the baseline
-SWEEP = _envnum("ORQ_SWEEP_S", 1800.0)  # how often the watcher looks for families nobody is using
-IDLE = 2.0      # hours untouched before such a family is retired
-HOLD = "hold"
+def _patch_one(name, value):
+    globals()[name] = value
+    module = _PATCH_MODULES.get(name)
+    if module is not None:
+        setattr(module, name, value)
 
 
-class OrqError(RuntimeError):
-    pass
+class _SyncedGlobals:
+    def __getitem__(self, name):
+        return globals()[name]
+
+    def __setitem__(self, name, value):
+        _patch_one(name, value)
+
+    def update(self, values=(), **kwargs):
+        for key, value in dict(values, **kwargs).items():
+            _patch_one(key, value)
 
 
-# --- plumbing ---------------------------------------------------------------
-
-
-def now() -> float:
-    return time.monotonic()
-
-
-def log(line: str, pane: str | None = None) -> None:
-    try:
-        LOG.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if LOG.stat().st_size > LOG_ROTATE_BYTES:  # policy: >10MB, single .1
-                LOG.replace(Path(str(LOG) + ".1"))
-        except OSError:
-            pass  # rotation failure dropped silently; append below unaffected
-        with LOG.open("a") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.000Z [{pane or '-'}] {line}\n")
-    except OSError:
-        pass
-
-
-def _tail_lines(path: Path, count: int = 200) -> list[str]:
-    """Last `count` lines via seek-end block reads; never a full-file read
-    unless the file itself is within the final block(s). OSError propagates."""
-    if count <= 0:
-        return []
-    with path.open("rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        pos = handle.tell()
-        data = b""
-        while pos > 0 and data.count(b"\n") <= count:
-            step = min(65536, pos)
-            pos -= step
-            handle.seek(pos)
-            data = handle.read(step) + data
-    return data.decode(errors="replace").splitlines()[-count:]
-
-
-def run(cmd: list[str], timeout: float = 60, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None
-    )
-
-
-def herdr_json(*args: str, timeout: float = 60) -> dict:
-    proc = run(["herdr", *args], timeout=timeout)
-    if proc.returncode != 0:
-        raise OrqError(f"herdr {' '.join(args)}: {(proc.stderr or proc.stdout).strip()}")
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as error:
-        raise OrqError(f"herdr {' '.join(args)}: not JSON ({error})") from error
-
-
-def self_pane() -> str:
-    return os.environ.get("HERDR_PANE_ID", "")
-
-
-def self_ws() -> str:
-    return os.environ.get("HERDR_WORKSPACE_ID", "")
-
-
-def require_pane() -> str:
-    pane = self_pane()
-    if not pane:
-        raise OrqError("HERDR_PANE_ID unset: run this from the orchestrator's pane, not a detached shell")
-    return pane
-
-
-def pane_slug(pane: str) -> str:
-    return pane.replace(":", "-")
-
-
-def control_file(name: str) -> Path:
-    """A per-pane control file: the legacy one while it exists, else the new root.
-
-    The watcher running now holds the old paths in memory until it restarts, so
-    reads and writes stay on the legacy file it knows. Nothing migrates it away:
-    `watch --restart` only unlinks the pid file, as it always did.
-    """
-    legacy = LEGACY / name
-    return legacy if legacy.exists() else TMP / name
-
-
-def input_file(root: Path, name: str) -> Path:
-    """A file written under the new root, read from the legacy copy if absent."""
-    path = root / name
-    legacy = LEGACY / root.name / name
-    return legacy if not path.exists() and legacy.exists() else path
-
-
-def list_file(pane: str) -> Path:
-    return control_file(f"herdr-watch-panes.{pane_slug(pane)}")
-
-
-def pid_file(pane: str) -> Path:
-    return control_file(f"herdr-watch.{pane_slug(pane)}.pid")
-
-
-def inbox_file(pane: str) -> Path:
-    return control_file(f"wake-inbox.{pane_slug(pane)}.md")
-
-
-def state_file(pane: str) -> Path:
-    return control_file(f"herdr-watch-state.{pane_slug(pane)}.json")
-
-
-def watcher_log_file(pane: str) -> Path:
-    return control_file(f"herdr-watch.{pane_slug(pane)}.log")
-
-
-def dead_file(pane: str) -> Path:
-    return control_file(f"watch-{pane_slug(pane)}.dead")
-
-
-def meter_file() -> Path:
-    return control_file("meter.jsonl")
-
-
-def read_allow(pane: str) -> list[str]:
-    try:
-        lines = list_file(pane).read_text().splitlines()
-    except OSError:
-        return []
-    return [line.strip() for line in lines if line.strip()]
-
-
-def child_re(slug: str) -> re.Pattern:
-    return re.compile(rf"^(worker|planner|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
-
-
-def iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def read_pid(pane: str) -> int | None:
-    try:
-        return int(pid_file(pane).read_text().strip())
-    except (OSError, ValueError):
-        return None
-
-
-def _pid_is_our_watcher(pid: int, pane: str) -> bool:
-    """True only if /proc/<pid>/cmdline shows a watch invocation for pane.
-    Unreadable /proc (dead, permission) is treated as not-ours: B-5."""
-    try:
-        parts = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
-    argv = [part.decode(errors="replace") for part in parts if part]
-    return "watch" in argv and pane in argv
-
-
-def watcher_dead(pane: str) -> str | None:
-    # shortcut: display-only pid-alive check (a recycled pid reads as alive
-    # here); the signalling paths verify _pid_is_our_watcher before acting.
-    pid = read_pid(pane)
-    if pid and pid_alive(pid):
-        return None
-    try:
-        text = dead_file(pane).read_text().splitlines()[0]
-    except (OSError, IndexError):
-        return None
-    wall, _, error = text.partition(" ")
-    return f"watcher dead since {wall or 'unknown'}: {error or 'unknown error'}"
+def _patch_globals():
+    return _SyncedGlobals()
 
 
 # --- registry ---------------------------------------------------------------
@@ -1133,13 +941,6 @@ def list_sessions(root: Path) -> list[dict]:
 
 
 AGENT_SESSION = re.compile(r"^(foreman|planner|worker|reviewer|scout)-[a-z0-9]+(-\d+)?$")
-
-
-def delete_session(session: dict) -> bool:
-    directory = session.get("directory")
-    cwd = Path(directory) if directory and Path(directory).is_dir() else None
-    proc = run(["opencode", "session", "delete", session["id"]], timeout=120, cwd=cwd)
-    return proc.returncode == 0
 
 
 def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
@@ -3227,7 +3028,7 @@ def selftest() -> int:
     assert idle_hours([{}], {}) == float("inf")
 
     pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
-    globals()["LOG"] = TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
+    _patch_globals()["LOG"] = TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
     watcher = Watcher(pane, "", allow=[])
     watcher.state_path = TMP / "herdr-watch-state.selftest.json"
     watcher.state_path.unlink(missing_ok=True)
@@ -3562,16 +3363,16 @@ def selftest() -> int:
     # 15. a wake that cannot be delivered is kept, not dropped.
     watcher.inbox_path.unlink(missing_ok=True)
     watcher.deliver = watcher._deliver
-    real_run = globals()["run"]
+    real_run = _patch_globals()["run"]
 
     def broken_run(*_args, **_kwargs):
         return subprocess.CompletedProcess(args=["herdr"], returncode=1, stdout="", stderr="agent_blocked")
 
-    globals()["run"] = broken_run
+    _patch_globals()["run"] = broken_run
     watcher.pending = {"worker-a": {"name": "worker-a", "status": "done",
                                      "enq_wall": time.time(), "fire_wall": time.time(), "seq": None}}
     watcher.flush()
-    globals()["run"] = real_run
+    _patch_globals()["run"] = real_run
     kept = watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
     check("an undelivered wake lands in the inbox", kept, str(watcher.inbox_path))
     check("an undelivered wake stays queued for retry", len(watcher.outbox) == 1,
@@ -4021,11 +3822,11 @@ def selftest() -> int:
     #     never touches the live registry even without ORQ_TMP.
     gate_repo = TMP / "selftest-gate-repo"
     gate_state = TMP / "tasks.selftest-gate.json"
-    real_state = globals()["STATE"]
-    real_refuse = globals()["refuse_leaf"]
+    real_state = _patch_globals()["STATE"]
+    real_refuse = _patch_globals()["refuse_leaf"]
     try:
-        globals()["STATE"] = gate_state
-        globals()["refuse_leaf"] = lambda *_a, **_k: None
+        _patch_globals()["STATE"] = gate_state
+        _patch_globals()["refuse_leaf"] = lambda *_a, **_k: None
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         gate_repo.mkdir(parents=True)
@@ -4255,8 +4056,8 @@ def selftest() -> int:
               and (OUT / "gatefix.verify.log").exists(),
               f"suffixed={[p.name for p in _suffixed_logs]}")
     finally:
-        globals()["STATE"] = real_state
-        globals()["refuse_leaf"] = real_refuse
+        _patch_globals()["STATE"] = real_state
+        _patch_globals()["refuse_leaf"] = real_refuse
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (OUT / "gatefix.verify.log").unlink(missing_ok=True)
@@ -4266,14 +4067,14 @@ def selftest() -> int:
     # 21b. P2-6 lock fallback: writer raises; reader (load_registry, no lock)
     #      proceeds. Stub contention: registry.lock as a directory.
     lock_tmp = TMP / "selftest-lock-tmp"
-    _real_tmp_lock = globals()["TMP"]
-    _real_state_lock = globals()["STATE"]
+    _real_tmp_lock = _patch_globals()["TMP"]
+    _real_state_lock = _patch_globals()["STATE"]
     try:
         shutil.rmtree(lock_tmp, ignore_errors=True)
         lock_tmp.mkdir(parents=True)
         (lock_tmp / "registry.lock").mkdir()
-        globals()["TMP"] = lock_tmp
-        globals()["STATE"] = lock_tmp / "tasks.json"
+        _patch_globals()["TMP"] = lock_tmp
+        _patch_globals()["STATE"] = lock_tmp / "tasks.json"
         save_registry({"lockfix": {"task": "lock selftest", "stage": "planning", "agents": {}}})
         _reader = load_registry()
         _writer_err = None
@@ -4287,8 +4088,8 @@ def selftest() -> int:
               and "lockfix2" not in load_registry(),
               f"writer={_writer_err!r} reader={_reader}")
     finally:
-        globals()["TMP"] = _real_tmp_lock
-        globals()["STATE"] = _real_state_lock
+        _patch_globals()["TMP"] = _real_tmp_lock
+        _patch_globals()["STATE"] = _real_state_lock
         shutil.rmtree(lock_tmp, ignore_errors=True)
 
     def _slug_err(fn):
@@ -4307,7 +4108,7 @@ def selftest() -> int:
           f"get={_get_slug_err!r} set={_set_slug_err!r} (OrqError -> main exit 1)")
 
     # 21c. P2-6 status: single snapshot + non-dict/missing-key records render.
-    _status_real = {name: globals()[name] for name in ("self_pane", "self_ws", "agent_rows", "load_registry")}
+    _status_real = {name: _patch_globals()[name] for name in ("self_pane", "self_ws", "agent_rows", "load_registry")}
     try:
         _status_calls: list = []
         _fake_rows = [
@@ -4321,10 +4122,10 @@ def selftest() -> int:
             _status_calls.append(ws_arg)
             return list(_fake_rows)
 
-        globals()["self_pane"] = lambda: ""
-        globals()["self_ws"] = lambda: "w1"
-        globals()["agent_rows"] = _fake_agent_rows
-        globals()["load_registry"] = lambda: {
+        _patch_globals()["self_pane"] = lambda: ""
+        _patch_globals()["self_ws"] = lambda: "w1"
+        _patch_globals()["agent_rows"] = _fake_agent_rows
+        _patch_globals()["load_registry"] = lambda: {
             "aaa1": {"stage": "working", "agents": {"worker-aaa1": {"role": "worker"}}},
             "bbb2": {"stage": "planning", "agents": {"foreman-bbb2": {"role": "foreman"}}},
             "badstr": "not-a-dict",
@@ -4343,7 +4144,7 @@ def selftest() -> int:
               and "skipped 2 non-dict" in _status_out,
               f"rc={_status_rc} calls={_status_calls} out={_status_out!r}")
     finally:
-        globals().update(_status_real)
+        _patch_globals().update(_status_real)
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
     #     checks take the caller name as an argument, so no pane lookup is
@@ -4376,12 +4177,12 @@ def selftest() -> int:
               (spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") or "")
               for leaf in LEAF_ROLES))
 
-    spawn_real_globals = {name: globals()[name] for name in
+    spawn_real_globals = {name: _patch_globals()[name] for name in
                           ("caller_name", "caller_role", "self_pane", "agent_rows",
                            "run", "herdr_json", "require_pane", "role_model")}
     try:
-        globals()["self_pane"] = lambda: "w9:pOwn"
-        globals()["agent_rows"] = lambda *a, **k: [
+        _patch_globals()["self_pane"] = lambda: "w9:pOwn"
+        _patch_globals()["agent_rows"] = lambda *a, **k: [
             {"pane_id": "w9:pOwn", "name": "foreman-ordofix"},
             {"pane_id": "w9:pOther", "name": "worker-otherfam"}]
         check("caller_name returns full foreman-<slug>; caller_role contract unchanged",
@@ -4397,12 +4198,12 @@ def selftest() -> int:
             creates.append(a)
             return {"result": {}}
 
-        globals()["caller_name"] = lambda: "foreman-ordofix"
-        globals()["caller_role"] = lambda: "foreman"
-        globals()["agent_rows"] = lambda *a, **k: []
-        globals()["run"] = fake_run
-        globals()["herdr_json"] = fake_herdr
-        globals()["require_pane"] = lambda: "w9:pOwn"
+        _patch_globals()["caller_name"] = lambda: "foreman-ordofix"
+        _patch_globals()["caller_role"] = lambda: "foreman"
+        _patch_globals()["agent_rows"] = lambda *a, **k: []
+        _patch_globals()["run"] = fake_run
+        _patch_globals()["herdr_json"] = fake_herdr
+        _patch_globals()["require_pane"] = lambda: "w9:pOwn"
         refused = None
         try:
             cmd_spawn(argparse.Namespace(role="worker", slug="otherfam", dry_run=False, no_scope=None))
@@ -4417,7 +4218,7 @@ def selftest() -> int:
             require_calls.append(1)
             raise OrqError("require_pane called")
 
-        globals()["require_pane"] = counting_require_pane
+        _patch_globals()["require_pane"] = counting_require_pane
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None))
@@ -4431,7 +4232,7 @@ def selftest() -> int:
             role_model_calls.append(role)
             return "stub/role-model"
 
-        globals()["role_model"] = stub_role_model
+        _patch_globals()["role_model"] = stub_role_model
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True,
@@ -4457,7 +4258,7 @@ def selftest() -> int:
               empty_refused is not None and "--model" in empty_refused,
               f"refused={empty_refused!r}")
     finally:
-        globals().update(spawn_real_globals)
+        _patch_globals().update(spawn_real_globals)
 
     # 23. P0-6: idle_candidates scoping (unit) + cmd_prune recheck / failed-close
     #     / manual-scope / sweep-Namespace, all on stubbed globals restored in
@@ -4482,7 +4283,7 @@ def selftest() -> int:
           and set(global_orphans) == {"alpha", "beta"},
           f"scoped={sorted(scoped_orphans)} untouched={scoped_untouched} global={sorted(global_orphans)}")
 
-    prune_real = {name: globals()[name] for name in
+    prune_real = {name: _patch_globals()[name] for name in
                   ("refuse_leaf", "live_session_ids", "session_roots", "list_sessions",
                    "herdr_json", "load_registry", "registry_update", "agent_rows",
                    "self_pane", "self_ws", "run", "delete_session", "TMP", "LEGACY")}
@@ -4512,7 +4313,7 @@ def selftest() -> int:
         prune_state.update(snapshot=snapshot, recheck=recheck, close_rc=close_rc or {},
                            close=[], delete=[], calls=0, ws=ws_value)
         prune_tmp.mkdir(parents=True, exist_ok=True)
-        globals().update({
+        _patch_globals().update({
             "refuse_leaf": lambda *_a, **_k: None,
             "live_session_ids": lambda: set(),
             "session_roots": lambda: [],
@@ -4577,7 +4378,7 @@ def selftest() -> int:
             _b4_calls_skip.append(mut)
             return mut(_b4_reg_skip)
 
-        globals()["registry_update"] = _b4_update_skip
+        _patch_globals()["registry_update"] = _b4_update_skip
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
                                          idle_hours=2.0, all_workspaces=True))
@@ -4590,7 +4391,7 @@ def selftest() -> int:
             [prune_row("worker-failc", "ws-a", "w9:pC", "sid-failc"),
              prune_row("worker-okc", "ws-a", "w9:pD", "sid-okc")],
             close_rc={"w9:pC": 1, "w9:pD": 0})
-        globals()["registry_update"] = lambda mut: mut(_b4_reg)
+        _patch_globals()["registry_update"] = lambda mut: mut(_b4_reg)
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_prune(argparse.Namespace(apply=True, close_orphans=True, older_than=24.0,
                                          idle_hours=2.0, all_workspaces=True))
@@ -4622,28 +4423,28 @@ def selftest() -> int:
               f"refuse={rc_refuse} all={rc_all} agent_rows_calls={prune_state['calls']} err={err.getvalue().strip()}")
 
         captured: list = []
-        real_prune = globals()["cmd_prune"]
+        real_prune = _patch_globals()["cmd_prune"]
 
         def capturing_prune(ns):
             captured.append(ns)
             return 0
 
-        globals()["cmd_prune"] = capturing_prune
+        _patch_globals()["cmd_prune"] = capturing_prune
         try:
             sweep_idle()
             sweep_idle("ws-a")
         finally:
-            globals()["cmd_prune"] = real_prune
+            _patch_globals()["cmd_prune"] = real_prune
         check("sweep_idle Namespace (new, real sweep_idle + captured cmd_prune): sets workspace+all_workspaces, ''=global",
               len(captured) == 2 and captured[0].workspace == "" and captured[0].all_workspaces is True
               and captured[1].workspace == "ws-a" and captured[1].all_workspaces is False,
               f"{[(c.workspace, c.all_workspaces) for c in captured]}")
     finally:
-        globals().update(prune_real)
+        _patch_globals().update(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
 
     # 24. P1-7: dispatch snapshot/transition + scoped poll + isinstance guard.
-    dispatch_real = {name: globals()[name] for name in
+    dispatch_real = {name: _patch_globals()[name] for name in
                      ("caller_role", "self_pane", "self_ws", "agent_rows",
                       "load_registry", "run", "BRIEFS")}
     real_sleep = time.sleep
@@ -4675,7 +4476,7 @@ def selftest() -> int:
     try:
         dbriefs.mkdir(parents=True, exist_ok=True)
         (dbriefs / "worker-ordofix.md").write_text("brief\n")
-        globals().update({
+        _patch_globals().update({
             "caller_role": lambda: None,
             "self_pane": lambda: "w9:pSelf",
             "self_ws": lambda: "ws-a",
@@ -4725,13 +4526,13 @@ def selftest() -> int:
               and "AttributeError" not in err.getvalue() and dstate["prompts"] == [],
               f"rc={rc_bad} err={err.getvalue().strip()}")
     finally:
-        globals().update(dispatch_real)
+        _patch_globals().update(dispatch_real)
         time.sleep = real_sleep
         shutil.rmtree(dbriefs, ignore_errors=True)
 
     # 25. P1-8: brief slug/empty exits pre-write, meter caller-only, tmp+replace
     #     overwrite with report-only rotation.
-    brief_real = {name: globals()[name] for name in ("caller_role", "BRIEFS", "OUT", "meter")}
+    brief_real = {name: _patch_globals()[name] for name in ("caller_role", "BRIEFS", "OUT", "meter")}
     real_stdin = sys.stdin
     bbriefs = TMP / "selftest-briefs-p18"
     bout = TMP / "selftest-out-p18"
@@ -4751,7 +4552,7 @@ def selftest() -> int:
         sys.stdin = io.StringIO(body_text)
 
     try:
-        globals().update({
+        _patch_globals().update({
             "caller_role": lambda: None,
             "BRIEFS": bbriefs,
             "OUT": bout,
@@ -4802,14 +4603,14 @@ def selftest() -> int:
               and sorted(p.name for p in bbriefs.iterdir()) == before_files,
               f"rc={rc_slug} err={err.getvalue().strip()}")
     finally:
-        globals().update(brief_real)
+        _patch_globals().update(brief_real)
         sys.stdin = real_stdin
         shutil.rmtree(bbriefs, ignore_errors=True)
         shutil.rmtree(bout, ignore_errors=True)
 
     # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
     #     OrqError exit 1 via main, no "spawned" print; success control.
-    spawn9_real = {name: globals()[name] for name in
+    spawn9_real = {name: _patch_globals()[name] for name in
                    ("caller_role", "caller_name", "agent_rows", "role_model",
                     "require_pane", "run", "herdr_json", "delete_session",
                     "registry_update", "ensure_watcher", "TMP", "LEGACY")}
@@ -4845,10 +4646,10 @@ def selftest() -> int:
         s_tmp.mkdir(parents=True, exist_ok=True)
         sstate.clear()
         sstate.update(run=[], herdr=[], deleted=[], watched=[], registry_calls=0, registry_data=None)
-        globals()["registry_update"] = s_registry_ok if ok else s_registry_fail
+        _patch_globals()["registry_update"] = s_registry_ok if ok else s_registry_fail
 
     try:
-        globals().update({
+        _patch_globals().update({
             "caller_role": lambda: None,
             "caller_name": lambda: None,
             "agent_rows": lambda *a, **k: [],
@@ -4893,7 +4694,7 @@ def selftest() -> int:
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
               f"rc={rc_spawn_ok} out={out.getvalue().strip()!r} reg={reg}")
     finally:
-        globals().update(spawn9_real)
+        _patch_globals().update(spawn9_real)
         shutil.rmtree(s_tmp, ignore_errors=True)
 
     # 27. P1-10: reviewpack untracked contents (real temp git repo fixture):
@@ -4902,7 +4703,7 @@ def selftest() -> int:
     #     nor untracked, invalid slug refused before work.
     pack_repo = TMP / "selftest-reviewpack-repo"
     pack_out = TMP / "selftest-reviewpack-out"
-    real_reviews = globals()["REVIEWS"]
+    real_reviews = _patch_globals()["REVIEWS"]
     try:
         shutil.rmtree(pack_repo, ignore_errors=True)
         shutil.rmtree(pack_out, ignore_errors=True)
@@ -4921,7 +4722,7 @@ def selftest() -> int:
         (pack_repo / "bin.dat").write_bytes(b"\x00\x01binary-secret")
         (pack_repo / "big.txt").write_text("y" * (50 * 1024 + 100))
         (pack_repo / "target" / "excluded.txt").write_text("excluded-secret\n")
-        globals()["REVIEWS"] = pack_out
+        _patch_globals()["REVIEWS"] = pack_out
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc_pack = cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD"))
@@ -4947,7 +4748,7 @@ def selftest() -> int:
               pack_slug_err is not None and "invalid slug" in pack_slug_err,
               pack_slug_err or "")
     finally:
-        globals()["REVIEWS"] = real_reviews
+        _patch_globals()["REVIEWS"] = real_reviews
         shutil.rmtree(pack_repo, ignore_errors=True)
         shutil.rmtree(pack_out, ignore_errors=True)
 
@@ -4955,7 +4756,7 @@ def selftest() -> int:
     #     (0 only when all close), failed-close session kept via still_live,
     #     busy/blocked refusal intact first; fresh refuses blocked too.
     #     All closes are stubbed `run` calls: zero real pane operations.
-    retire_real = {name: globals()[name] for name in
+    retire_real = {name: _patch_globals()[name] for name in
                    ("refuse_leaf", "agent_rows", "self_pane", "self_ws", "list_file",
                     "run", "live_session_ids", "delete_session", "registry_update", "role_model")}
     retire_tmp = TMP / "selftest-retire-tmp"
@@ -4981,7 +4782,7 @@ def selftest() -> int:
         return mutate({})
 
     try:
-        globals().update({
+        _patch_globals().update({
             "refuse_leaf": lambda *_a, **_k: None,
             "agent_rows": lambda ws=None: [dict(r) for r in rstate["rows"]],
             "self_pane": lambda: "w9:pSelf",
@@ -5028,14 +4829,14 @@ def selftest() -> int:
               f"close={rstate['close']} delete={rstate['delete']}")
         # B-3: failed pane stays in allow, record not marked retired.
         _b3_reg = {"ordofix": {"stage": "working"}}
-        globals()["registry_update"] = lambda mutate: mutate(_b3_reg)
+        _patch_globals()["registry_update"] = lambda mutate: mutate(_b3_reg)
         retire_setup([retire_row("worker-ordofix", "w9:pBad", "sid-bad"),
                       retire_row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc_b3 = cmd_retire(retire_args)
-        globals()["registry_update"] = retire_registry
+        _patch_globals()["registry_update"] = retire_registry
         _b3_allow = allow_path.read_text().splitlines()
         check("retire failed-close keeps allow+unretired (stubbed closes) (B-3)",
               rc_b3 == 1 and "w9:pBad" in _b3_allow and "w9:pOk" not in _b3_allow
@@ -5059,21 +4860,21 @@ def selftest() -> int:
               and "still working or blocked" in out.getvalue(),
               f"rc={rc_retire_busy} close={rstate['close']}")
     finally:
-        globals().update(retire_real)
+        _patch_globals().update(retire_real)
         shutil.rmtree(retire_tmp, ignore_errors=True)
 
     # 29. P1-12: doctor role-aware watcher check (leaf WARN / foreman+None
     #     FAIL on the same missing-pid fixture; fail counts differ by one)
     #     and per-profile OSError -> FAIL line, doctor completes (stubbed
     #     caller_role/read_pid/agent_rows/AGENTS, restored in finally).
-    doctor_real = {name: globals()[name] for name in
+    doctor_real = {name: _patch_globals()[name] for name in
                    ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
                     "pid_alive", "agent_rows", "load_registry", "read_allow", "AGENTS")}
     dstate2: dict = {}
 
     def doctor_run_among(role_value):
         out = io.StringIO()
-        globals()["caller_role"] = lambda: role_value
+        _patch_globals()["caller_role"] = lambda: role_value
         with contextlib.redirect_stdout(out):
             rc = cmd_doctor(None)
         text = out.getvalue()
@@ -5082,7 +4883,7 @@ def selftest() -> int:
         return rc, text, total_n - ok_n
 
     try:
-        globals().update({
+        _patch_globals().update({
             "self_pane": lambda: "w9:pSelf",
             "self_ws": lambda: "",
             "read_pid": lambda pane: None,
@@ -5107,8 +4908,8 @@ def selftest() -> int:
         for _role in (*ROLES, "angel"):
             if _role != "worker":
                 (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub-model\n")
-        globals()["AGENTS"] = agents_tmp
-        globals()["caller_role"] = lambda: "foreman"
+        _patch_globals()["AGENTS"] = agents_tmp
+        _patch_globals()["caller_role"] = lambda: "foreman"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc_doc = cmd_doctor(None)
@@ -5120,7 +4921,7 @@ def selftest() -> int:
               and isinstance(rc_doc, int),
               f"rc={rc_doc}")
     finally:
-        globals().update(doctor_real)
+        _patch_globals().update(doctor_real)
         shutil.rmtree(TMP / "selftest-doctor-agents", ignore_errors=True)
 
     # P1-13: per-settle meter.jsonl. One row per flush (pending cleared first);
@@ -5246,7 +5047,7 @@ def selftest() -> int:
     # and unlink; survives SIGTERM -> exactly one SIGKILL, then death and
     # unlink; never dies -> no unlink and no second start; foreign pid ->
     # no signal at all, stale pid file unlinked, fresh start ensured.
-    restart_real = {name: globals()[name] for name in
+    restart_real = {name: _patch_globals()[name] for name in
                     ("refuse_leaf", "read_pid", "pid_alive", "ensure_watcher",
                      "_pid_is_our_watcher")}
     restart_real_kill = os.kill
@@ -5264,7 +5065,7 @@ def selftest() -> int:
             elif sig == signal.SIGTERM and mode == "dies":
                 rstate["alive"] = False
 
-        globals().update({
+        _patch_globals().update({
             "refuse_leaf": lambda *_a, **_k: None,
             "read_pid": lambda pane: 424242,
             "pid_alive": lambda pid: rstate["alive"],
@@ -5304,7 +5105,7 @@ def selftest() -> int:
               restart_real["_pid_is_our_watcher"](os.getpid(), restart_pane) is False,
               "self pid has no watch token for restart_pane")
     finally:
-        globals().update(restart_real)
+        _patch_globals().update(restart_real)
         os.kill = restart_real_kill
         time.sleep = restart_real_sleep
         restart_pid_path.unlink(missing_ok=True)
@@ -5314,7 +5115,7 @@ def selftest() -> int:
     # read, no real watcher signalled) on the real pid file under the drill
     # TMP: foreign pid -> no signal, stale pid file unlinked; verified
     # watcher -> existing SIGTERM stop signalling, pid file unlinked.
-    stop_real = {name: globals()[name] for name in
+    stop_real = {name: _patch_globals()[name] for name in
                  ("refuse_leaf", "read_pid", "pid_alive", "_pid_is_our_watcher")}
     stop_real_kill = os.kill
     stop_real_sleep = time.sleep
@@ -5330,7 +5131,7 @@ def selftest() -> int:
             if sig == signal.SIGTERM:
                 sstate["alive"] = False
 
-        globals().update({
+        _patch_globals().update({
             "refuse_leaf": lambda *_a, **_k: None,
             "read_pid": lambda pane: stop_pid,
             "pid_alive": lambda pid: sstate["alive"],
@@ -5357,7 +5158,7 @@ def selftest() -> int:
               f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} out={out_f.strip()!r}; "
               f"verified rc={rc_v} sig={st_v['signals']} exists={exists_v} out={out_v.strip()!r}")
     finally:
-        globals().update(stop_real)
+        _patch_globals().update(stop_real)
         os.kill = stop_real_kill
         time.sleep = stop_real_sleep
         stop_pid_path.unlink(missing_ok=True)
@@ -5622,15 +5423,15 @@ def selftest() -> int:
 
     # 34. P2-6 log rotation (>10MB policy, single .1, failure swallowed) and
     #     save/load failure WARN logging (no crash, defaults stand).
-    _real_log34 = globals()["LOG"]
+    _real_log34 = _patch_globals()["LOG"]
     rot_log = TMP / "herdr-watch.selftest-rotate.log"
     rot_log.write_bytes(b"ROTATE-MARKER\n" + b"x" * LOG_ROTATE_BYTES)
     Path(str(rot_log) + ".1").write_text("old backup\n")
-    globals()["LOG"] = rot_log
+    _patch_globals()["LOG"] = rot_log
     try:
         log("after-rotate-marker", "w9:pSelf")
     finally:
-        globals()["LOG"] = _real_log34
+        _patch_globals()["LOG"] = _real_log34
     rot_backup = Path(str(rot_log) + ".1")
     rot_backup_head = rot_backup.read_bytes()[:32] if rot_backup.exists() else b""
     rot_fresh = rot_log.read_text(errors="replace") if rot_log.exists() else ""
@@ -5644,14 +5445,14 @@ def selftest() -> int:
     rot2_log = TMP / "herdr-watch.selftest-rotate2.log"
     rot2_log.write_bytes(b"ROTATE2-MARKER\n" + b"y" * LOG_ROTATE_BYTES)
     Path(str(rot2_log) + ".1").mkdir(exist_ok=True)
-    globals()["LOG"] = rot2_log
+    _patch_globals()["LOG"] = rot2_log
     rot2_raised = None
     try:
         log("after-rotate2-marker", "w9:pSelf")
     except Exception as error:  # noqa: BLE001 - asserted below
         rot2_raised = error
     finally:
-        globals()["LOG"] = _real_log34
+        _patch_globals()["LOG"] = _real_log34
     rot2_ok = (rot2_raised is None and rot2_log.exists()
                and "after-rotate2-marker" in rot2_log.read_text(errors="replace"))
     rot2_log.unlink(missing_ok=True)
@@ -5704,7 +5505,7 @@ def selftest() -> int:
     # 35. P2-6 ensure_watcher: survival sleep(0.6) outside the flock (stub
     #     lock/sleep order recording; sleep probes lock-free with LOCK_NB),
     #     and the /proc cmdline survival check (_pid_is_our_watcher) present.
-    ensure_real_globals = {name: globals()[name] for name in
+    ensure_real_globals = {name: _patch_globals()[name] for name in
                            ("TMP", "read_pid", "pid_alive", "_pid_is_our_watcher",
                             "watcher_log_file", "dead_file", "pid_file", "self_ws")}
     ensure_real_flock = fcntl.flock
@@ -5742,7 +5543,7 @@ def selftest() -> int:
 
     ensure_result = ensure_pid_text = ""
     try:
-        globals().update({
+        _patch_globals().update({
             "TMP": ensure_tmp,
             "read_pid": lambda pane: None,
             "pid_alive": lambda pid: False,
@@ -5759,7 +5560,7 @@ def selftest() -> int:
         ensure_pid_text = (ensure_tmp / "watcher.pid").read_text() \
             if (ensure_tmp / "watcher.pid").exists() else ""
     finally:
-        globals().update(ensure_real_globals)
+        _patch_globals().update(ensure_real_globals)
         fcntl.flock = ensure_real_flock
         subprocess.Popen = ensure_real_popen  # type: ignore[misc]
         time.sleep = ensure_real_sleep
@@ -5767,9 +5568,10 @@ def selftest() -> int:
     _ev_kinds = [kind for kind, _detail in ensure_events]
     _src35 = Path(__file__).read_text()
     _ensure_seg = _src35[_src35.index("def ensure_watcher"):_src35.index("def cmd_spawn")]
+    _src35p = (Path(__file__).resolve().parent / "orq_impl" / "paths.py").read_text()
     _survive_ok = ("_pid_is_our_watcher(pid, pane)" in _ensure_seg
-                   and "/proc/" in _src35[_src35.index("def _pid_is_our_watcher"):
-                                           _src35.index("def watcher_dead")])
+                   and "/proc/" in _src35p[_src35p.index("def _pid_is_our_watcher"):
+                                           _src35p.index("def watcher_dead")])
     check("ensure_watcher sleep(0.6) outside flock (stub lock/sleep order recording)",
           ensure_result == "watcher started (pid 999001)" and ensure_pid_text == "999001"
           and _ev_kinds == ["flock", "spawn", "sleep"] and ensure_free.get("free") is True
@@ -5796,11 +5598,11 @@ def selftest() -> int:
     _doctor_seg = _src36[_src36.index("def cmd_doctor"):_src36.index("def shutil_which")]
     tail_grep_ok = "LOG.read_text" not in _doctor_seg and "_tail_lines(LOG" in _doctor_seg
 
-    tail_real = {name: globals()[name] for name in
+    tail_real = {name: _patch_globals()[name] for name in
                  ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
                   "pid_alive", "agent_rows", "load_registry", "read_allow", "LOG")}
     try:
-        globals().update({
+        _patch_globals().update({
             "caller_role": lambda: "worker",
             "self_pane": lambda: "w9:pSelf",
             "self_ws": lambda: "",
@@ -5821,10 +5623,10 @@ def selftest() -> int:
         tail_doc_in = _doctor_tail_run()
         _tail_fixture(10)  # subscription only before the last 200
         tail_doc_early = _doctor_tail_run()
-        globals()["LOG"] = TMP / "herdr-watch.selftest-tail-missing.log"
+        _patch_globals()["LOG"] = TMP / "herdr-watch.selftest-tail-missing.log"
         tail_doc_missing = _doctor_tail_run()
     finally:
-        globals().update(tail_real)
+        _patch_globals().update(tail_real)
         tail_fixture.unlink(missing_ok=True)
     _tail_label = "watcher log has a subscription for w9:pSelf"
     check("doctor-tail: bounded last-200 (in-last200 detected; absent/OSError warned; helper exact)",
@@ -5854,11 +5656,11 @@ def selftest() -> int:
     (shell_tmp / "worker.md").write_text(_worker_text[:_sh_start] + _sh_seg + _worker_text[_sh_end:])
     shell_mut_hashes, shell_mut_bad = _shell_block_state(shell_tmp)
 
-    shell_real_globals = {name: globals()[name] for name in
+    shell_real_globals = {name: _patch_globals()[name] for name in
                           ("caller_role", "self_pane", "self_ws", "read_pid", "watcher_dead",
                            "pid_alive", "agent_rows", "load_registry", "read_allow", "AGENTS")}
     try:
-        globals().update({
+        _patch_globals().update({
             "caller_role": lambda: "worker",
             "self_pane": lambda: "w9:pSelf",
             "self_ws": lambda: "",
@@ -5870,7 +5672,7 @@ def selftest() -> int:
             "read_allow": lambda pane: [],
         })
         def _doctor_shell_run(agents_root):
-            globals()["AGENTS"] = agents_root
+            _patch_globals()["AGENTS"] = agents_root
             _out = io.StringIO()
             with contextlib.redirect_stdout(_out):
                 cmd_doctor(None)
@@ -5878,7 +5680,7 @@ def selftest() -> int:
         shell_doc_real = _doctor_shell_run(shell_real_globals["AGENTS"])
         shell_doc_mut = _doctor_shell_run(shell_tmp)
     finally:
-        globals().update(shell_real_globals)
+        _patch_globals().update(shell_real_globals)
         shutil.rmtree(shell_tmp, ignore_errors=True)
     check("doctor shell-block hash: real six identical -> OK; mutated temp copy -> WARN names it",
           len(shell_real_hashes) == 6 and shell_real_bad == []
@@ -5929,18 +5731,18 @@ def selftest() -> int:
         manual_global38 = _orphans38(_out38.getvalue())
 
         captured38: list = []
-        real_prune38 = globals()["cmd_prune"]
+        real_prune38 = _patch_globals()["cmd_prune"]
 
         def _capturing38(ns):
             captured38.append(ns)
             return 0
 
-        globals()["cmd_prune"] = _capturing38
+        _patch_globals()["cmd_prune"] = _capturing38
         try:
             sweep_idle("ws-a")
             sweep_idle("")
         finally:
-            globals()["cmd_prune"] = real_prune38
+            _patch_globals()["cmd_prune"] = real_prune38
         prune_setup(rows38, rows38, ws_value="ws-a")
         _out38 = io.StringIO()
         with contextlib.redirect_stdout(_out38):
@@ -5956,7 +5758,7 @@ def selftest() -> int:
                        and [(c.workspace, c.all_workspaces) for c in captured38]
                        == [("ws-a", False), ("", True)])
     finally:
-        globals().update(prune_real)
+        _patch_globals().update(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
     check("prune dedupe evidence: manual capture == sweep_idle-Namespace capture orphans on same fake 2-ws rows",
           dedupe_ok38,
@@ -5974,8 +5776,8 @@ def selftest() -> int:
         {"pane_id": "w9:wfB", "name": "foreman-wfb", "agent_status": "idle", "workspace_id": "w9"},
         {"pane_id": "w9:wfB1", "name": "worker-wfb", "agent_status": "working", "workspace_id": "w9"},
     ]
-    wf_real_herdr = globals()["herdr_json"]
-    globals()["herdr_json"] = lambda *a, **k: {"result": {"snapshot": {"agents": wf_agents}}}
+    wf_real_herdr = _patch_globals()["herdr_json"]
+    _patch_globals()["herdr_json"] = lambda *a, **k: {"result": {"snapshot": {"agents": wf_agents}}}
     try:
         wf_a = Watcher("w9:wfA", "w9", allow=["w9:wfA1"])
         wf_a.state_path = TMP / "herdr-watch-state.selftest-wakefix-a.json"
@@ -6041,7 +5843,7 @@ def selftest() -> int:
         list_file("w9:wfA").unlink(missing_ok=True)
         list_file("w9:wfB").unlink(missing_ok=True)
     finally:
-        globals()["herdr_json"] = wf_real_herdr
+        _patch_globals()["herdr_json"] = wf_real_herdr
 
     # 39b. wakefix D2: announced only after a proved delivery. A working own
     # pane defers unannounced to the outbox; idle + seq proof announces once;
@@ -6072,8 +5874,8 @@ def selftest() -> int:
         return subprocess.CompletedProcess(
             cmd, 0, stdout='{"result": {"agent": {"pane_id": "w9:wfD"}}}', stderr="")
 
-    wf_real_run = globals()["run"]
-    globals()["run"] = wf_run
+    wf_real_run = _patch_globals()["run"]
+    _patch_globals()["run"] = wf_run
     wf_d.deliver = wf_d._deliver
     (OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
     wf_d.enqueue("worker-wfd", "done")  # buffered: own pane working
@@ -6238,7 +6040,7 @@ def selftest() -> int:
           and wf_d.outbox[0]["attempts"] == 1 and wf_d.outbox[1]["attempts"] == 0,
           f"prompts={len(wf_prompts) - wf_before} outbox={[(e['attempts']) for e in wf_d.outbox]}")
     wf_d.outbox.clear()
-    globals()["run"] = wf_real_run
+    _patch_globals()["run"] = wf_real_run
     (OUT / "worker-wfd.md").unlink(missing_ok=True)
     wf_d.state_path.unlink(missing_ok=True)
     wf_d.inbox_path.unlink(missing_ok=True)
