@@ -1,0 +1,288 @@
+"""Extracted from watcher.py group A (snapshot/state). Semantics frozen; Watcher inherits via WatchStateMixin.
+Pure subscribed_ids lives here at module level (re-exported from watcher for compatibility)."""
+from __future__ import annotations
+
+import json
+import time
+
+from . import paths
+
+def subscribed_ids(panes, allow, self_pane):
+    """Pure scoping: named panes in `allow`, excluding self, sorted.
+
+    Empty allow => [] (self excluded, NEVER workspace-all/filterless).
+    Does not mutate `panes` or `allow`.
+    """
+    return sorted(pid for pid, entry in panes.items()
+                  if entry["named"] and pid != self_pane and pid in allow)
+
+
+class WatchStateMixin:
+    # -- external facts ------------------------------------------------------
+
+    def _state_seq(self, name: str) -> int | None:
+        try:
+            agent = paths.herdr_json("agent", "get", name).get("result", {}).get("agent", {})
+        except (paths.OrqError, KeyError):
+            return None
+        seq = agent.get("state_change_seq")
+        return seq if isinstance(seq, int) else None
+
+    def _live_family(self, slug: str) -> list[dict]:
+        """A foreman's children are in HIS pane list, not this subscription.
+
+        Ask Herdr live by name: a grandchild is visible without being watched.
+        """
+        try:
+            agents = paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        except (paths.OrqError, KeyError, TypeError) as error:
+            paths.log(f"family snapshot failed: {error}", self.pane)
+            return []
+        pattern = paths.child_re(slug)
+        return [
+            {"name": agent["name"], "status": agent.get("agent_status")}
+            for agent in agents
+            if (not self.ws or agent.get("workspace_id") == self.ws)
+            and isinstance(agent.get("name"), str)
+            and pattern.match(agent["name"])
+        ]
+
+    def _refresh(self) -> None:
+        agents = paths.herdr_json("api", "snapshot").get("result", {}).get("snapshot", {}).get("agents", [])
+        self.last_snapshot_count = len(
+            [a for a in agents if not self.ws or a.get("workspace_id") == self.ws])
+        present: dict[str, dict] = {}
+        for agent in agents:
+            if self.ws and agent.get("workspace_id") != self.ws:
+                continue
+            pane_id = agent.get("pane_id")
+            if not pane_id:
+                continue
+            if pane_id == self.pane:
+                self.own_seen_at = paths.now()
+            # The own pane is never in the allow list by construction: spawn
+            # appends children to the list of the spawner, never the spawner
+            # itself. Filtering it out here made tick() read its permanent
+            # absence as death and exit ~60s after any list rewrite.
+            # Empty allow admits nobody but self: an emptied list file must
+            # not widen this watcher to every named workspace pane.
+            if pane_id not in self.allow and pane_id != self.pane:
+                continue
+            name = agent.get("name") or ""
+            present[pane_id] = {
+                "name": name or (agent.get("terminal_title") or "").split("|")[-1].strip(),
+                "status": agent.get("agent_status"),
+                "named": bool(name),
+            }
+        # Merge, do not replace: a snapshot that returns a subset must not
+        # wipe the baseline the next transition is diffed against (a pane
+        # seen working before the subset, idle after it, is a settle - with
+        # replace semantics it reappeared as never-seen and was dropped).
+        # Absent panes keep their last status for ABSENT_TICKS healthy
+        # snapshots, then drop. A pane removed from the allow list (retire)
+        # drops at once: membership is the list file to give.
+        merged: dict[str, dict] = {}
+        for pid, entry in self.panes.items():
+            if pid in present:
+                continue  # present wins below
+            if pid not in self.allow and pid != self.pane:
+                continue
+            self.absent[pid] = self.absent.get(pid, 0) + 1
+            if self.absent[pid] <= paths.ABSENT_TICKS:
+                merged[pid] = entry
+        for pid in present:
+            self.absent.pop(pid, None)
+        merged.update(present)
+        self.panes = merged
+        self._validate_restored_pending()
+
+    def _save_state(self) -> None:
+        # Persist the baseline so a restart reconciles, not resets. Without
+        # this, a restarted watcher re-baselines every child at its current
+        # status on the first tick: a settle that landed while we were down
+        # has no working->idle edge left to announce. The persisted status
+        # is that edge.
+        try:
+            offset = time.time() - paths.now()  # monotonic -> wall, once per save
+            pending_by_name = {entry["name"]: dict(entry) for entry in self._restored_pending
+                               if isinstance(entry, dict) and entry.get("name")}
+            pending_by_name.update(
+                {name: dict(entry) if isinstance(entry, dict) else
+                 {"name": name, "status": entry, "enq_wall": time.time(),
+                  "fire_wall": time.time(), "seq": None}
+                 for name, entry in self.pending.items()})
+            flush_wall = self._restored_flush_wall if self.flush_at is None else self.flush_at + offset
+            stalls = {}
+            for name, timer in self.stalls.items():
+                if not timer or not isinstance(timer[0], (int, float)):
+                    continue
+                wakes = timer[3] if len(timer) > 3 else 0  # delivered quiet wakes this episode
+                stalls[name] = [timer[0] + offset,
+                                timer[1] if len(timer) > 1 else 0,
+                                timer[2] if len(timer) > 2 else None,
+                                wakes]
+            payload = {
+                "v": 2,
+                "saved_wall": time.time(),
+                "panes": {pid: {"name": entry["name"], "status": entry["status"],
+                                "named": entry["named"]}
+                          for pid, entry in self.panes.items()},
+                "announced": self.announced,
+                "pending": list(pending_by_name.values()),
+                "flush_wall": flush_wall,
+                "stalls": stalls,
+                "gone": self.gone,
+                "family_at_hold": self.family_at_hold,
+                # mtimes are already wall clock: serialise AS-IS, do not convert.
+                "report_at_work": self.report_at_work,
+            }
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload))
+            tmp.replace(self.state_path)
+        except (OSError, TypeError, ValueError) as error:
+            paths.log(f"WARN state save failed: {error}", self.pane)  # log() swallows its own OSError
+
+    def _load_state(self) -> None:
+        try:
+            payload = json.loads(self.state_path.read_text())
+        except FileNotFoundError:
+            return  # first start: no state yet, not a failure
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+            paths.log(f"WARN state load failed: {error}", self.pane)
+            return  # defaults stand (existing tolerance)
+        if not isinstance(payload, dict):
+            return
+        panes = payload.get("panes")
+        if isinstance(panes, dict):
+            self.panes = {
+                pid: {"name": str(entry.get("name") or ""), "status": entry.get("status"),
+                      "named": bool(entry.get("named"))}
+                for pid, entry in panes.items() if isinstance(entry, dict)
+            }
+        announced = payload.get("announced")
+        if isinstance(announced, dict):
+            self.announced = {name: int(mtime) for name, mtime in announced.items()
+                              if isinstance(mtime, (int, float))}
+        # v2 keys are optional: absent = v1 behaviour (empty).
+        if not any(key in payload for key in
+                   ("pending", "flush_wall", "stalls", "gone", "family_at_hold", "report_at_work")):
+            return
+        saved_wall = payload.get("saved_wall")
+        if not isinstance(saved_wall, (int, float)) or time.time() - saved_wall > paths.STATE_MAX_AGE_S:
+            paths.log("state v2 keys ignored (saved_wall older than STATE_MAX_AGE_S)", self.pane)
+            self._restored_pending = []
+            self._restored_flush_wall = None
+            return
+        offset = time.time() - paths.now()  # wall -> monotonic: mono = wall - offset
+        restored: list[dict] = []
+        pending = payload.get("pending")
+        if isinstance(pending, list):
+            for entry in pending:
+                if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) \
+                        or not isinstance(entry.get("status"), str):
+                    continue
+                seq = entry.get("seq")
+                restored.append({
+                    "name": entry["name"],
+                    "status": entry["status"],
+                    "enq_wall": entry.get("enq_wall") if isinstance(entry.get("enq_wall"), (int, float)) else 0.0,
+                    "fire_wall": entry.get("fire_wall") if isinstance(entry.get("fire_wall"), (int, float)) else None,
+                    "seq": seq if isinstance(seq, int) else None,
+                })
+        self._restored_pending = restored
+        flush_wall = payload.get("flush_wall")
+        self._restored_flush_wall = flush_wall if isinstance(flush_wall, (int, float)) else None
+        stalls = payload.get("stalls")
+        if isinstance(stalls, dict):
+            loaded_stalls: dict[str, list] = {}
+            for name, timer in stalls.items():
+                if not isinstance(timer, list) or len(timer) < 1 or not isinstance(timer[0], (int, float)):
+                    continue
+                round_ = timer[1] if len(timer) > 1 and isinstance(timer[1], int) else 0
+                armed = timer[2] if len(timer) > 2 and isinstance(timer[2], int) else None
+                wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else 0
+                loaded_stalls[name] = [timer[0] - offset, round_, armed, wakes]
+            self.stalls = loaded_stalls
+        family = payload.get("family_at_hold")
+        if isinstance(family, dict):
+            self.family_at_hold = {
+                name: {child: seq if isinstance(seq, int) else None
+                       for child, seq in children.items()}
+                for name, children in family.items() if isinstance(children, dict)
+            }
+        report = payload.get("report_at_work")
+        if isinstance(report, dict):
+            # AS-IS wall mtimes: no conversion.
+            self.report_at_work = {name: mtime for name, mtime in report.items()
+                                   if mtime is None or isinstance(mtime, (int, float))}
+        gone = payload.get("gone")
+        if isinstance(gone, dict):
+            self.gone = {name: marker for name, marker in gone.items()
+                         if isinstance(name, str) and isinstance(marker, str)}
+
+    def _validate_restored_pending(self) -> None:
+        """First-refresh gate for loaded pending: keep only entries whose child
+        is still settled at the seq stored at enqueue, capped at MAX_PENDING.
+        Runs from _refresh and from reconcile (the selftest stubs refresh)."""
+        if not self._restored_pending:
+            self._restored_flush_wall = None
+            return
+        if self.last_snapshot_count == 0:
+            return  # empty snapshot is a fault, not evidence: defer to the next healthy one
+        entries = sorted(self._restored_pending, key=lambda entry: entry.get("enq_wall") or 0)
+        flush_wall = self._restored_flush_wall
+        self._restored_pending = []
+        self._restored_flush_wall = None
+        # Present in this snapshot only: a retained-absent baseline entry (pid in
+        # self.absent) proves nothing about the child now.
+        by_name = {entry["name"]: entry for pid, entry in self.panes.items()
+                   if pid not in self.absent and entry.get("named") and entry.get("name")}
+        # Baseline (merged) panes include absent-retained entries: a child
+        # missing from this present snapshot but still in the baseline may
+        # just be a subset snapshot, so defer rather than drop (B-2).
+        baseline_names = {entry.get("name") for entry in self.panes.values()
+                          if entry.get("named") and entry.get("name")}
+        valid: list[dict] = []
+        deferred: list[dict] = []
+        for entry in entries:
+            name = entry["name"]
+            pane = by_name.get(name)
+            if name in self.pending:
+                continue
+            if pane is None:
+                if name in baseline_names:
+                    deferred.append(entry)
+                continue
+            if pane.get("status") not in ("idle", "done", "blocked"):
+                continue
+            seq, current = entry.get("seq"), self.read_seq(name)
+            if seq is not None and current is None:
+                deferred.append(entry)  # B-6: seq unknown, not a positive match
+                continue
+            if seq is not None and current != seq:
+                continue
+            valid.append(entry)
+        self._restored_pending = deferred
+        if deferred:
+            self._restored_flush_wall = flush_wall
+        valid = valid[:paths.MAX_PENDING]
+        for entry in valid:
+            self.pending[entry["name"]] = entry
+        if valid:
+            now_wall = time.time()
+            candidates = [entry["fire_wall"] for entry in valid
+                          if isinstance(entry.get("fire_wall"), (int, float))]
+            if isinstance(flush_wall, (int, float)):
+                candidates.append(flush_wall)
+            target_wall = min(candidates) if candidates else now_wall
+            self.flush_at = paths.now() + (target_wall - now_wall)  # past = fire on next timers
+        dropped = len(entries) - len(valid) - len(deferred)
+        if dropped or deferred:
+            paths.log(f"restored pending: kept {len(valid)}, dropped {dropped}, "
+                f"deferred {len(deferred)} (not settled at seq)", self.pane)
+        self._save_state()
+
+    def watched_ids(self) -> list[str]:
+        # Re-check allow here too: panes admitted before the list emptied
+        # must stop being subscribed even if _refresh has not dropped them.
+        return subscribed_ids(self.panes, self.allow, self.pane)

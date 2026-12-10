@@ -1,0 +1,333 @@
+"""Extracted from watcher.py group C (state machine). Semantics frozen; Watcher inherits via WatchMachineMixin."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+
+from . import paths, registry
+
+class WatchMachineMixin:
+    # -- state machine -------------------------------------------------------
+
+    def others_working(self) -> bool:
+        return any(entry["named"] and entry["status"] == "working" for entry in self.panes.values())
+
+    def _seed_hold_samples(self) -> None:
+        # Bounded tail seed: last 64KiB of meter.jsonl, last 200 settle gaps
+        # (gap = flush ts - enq_wall per P1-13 meter row).
+        self.hold_samples = []
+        try:
+            with self.meter_path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 65536))
+                tail = handle.read().decode(errors="replace")
+        except OSError:
+            return
+        for line in tail.splitlines()[-200:]:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)) \
+                    and isinstance(row.get("enq_wall"), (int, float)):
+                gap = row["ts"] - row["enq_wall"]
+                if gap >= 0:
+                    self.hold_samples.append(gap)
+        self.hold_samples = self.hold_samples[-200:]
+
+    @staticmethod
+    def _p75(samples: list[float]) -> float:
+        ordered = sorted(samples)
+        n = len(ordered)
+        idx = max(0, min(n - 1, (3 * n + 3) // 4 - 1))  # nearest-rank p75
+        return ordered[idx]
+
+    def _effective_hold(self) -> float:
+        # policy: after >=10 samples, cap = min(env/policy cap,
+        # max(coalesce, p75(samples))). Pre-P2-1 gaps are ~coalesce-sized,
+        # so the clamp engaging near coalesce is the honest baseline.
+        if len(self.hold_samples) >= 10:
+            return min(self.hold_max, max(self.coalesce, self._p75(self.hold_samples)))
+        return self.hold_max
+
+    def meter_row(self, item: dict) -> None:
+        # No token/step field exists in any herdr row payload this code reads
+        # (agent_rows pass-through, snapshot agents, agent get): the only numeric
+        # source is state_change_seq, logged as seq — never relabelled as steps.
+        ts = time.time()
+        row = {"ts": ts, "name": item["name"], "status": item["status"],
+               "seq": item.get("seq"), "enq_wall": item.get("enq_wall")}
+        enq_wall = item.get("enq_wall")
+        if isinstance(enq_wall, (int, float)) and ts - enq_wall >= 0:
+            self.hold_samples.append(ts - enq_wall)
+            self.hold_samples = self.hold_samples[-200:]
+        try:
+            with self.meter_path.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except OSError as error:
+            paths.log(f"meter append failed for {item['name']}: {error}", self.pane)
+
+    def flush(self) -> None:
+        self.flush_at = None
+        if not self.pending:
+            return
+        items = []
+        for name, entry in self.pending.items():
+            if isinstance(entry, dict):
+                items.append({"name": entry["name"], "status": entry["status"],
+                              "seq": entry.get("seq") if isinstance(entry.get("seq"), int) else None,
+                              "enq_wall": entry.get("enq_wall")
+                              if isinstance(entry.get("enq_wall"), (int, float)) else None})
+            else:
+                items.append({"name": name, "status": entry, "seq": None, "enq_wall": None})
+        # Cleared before delivery, so metering here fires exactly once per settle:
+        # immediate, held/coalesced, stall and restored pending all pass through.
+        self.pending = {}
+        for item in items:
+            self.meter_row(item)
+        if len(items) == 1:
+            message, announced = self.compose_wake(items[0]["name"], items[0]["status"])
+        else:
+            message, announced = self.compose_batch(items)
+        summary = ",".join(f"{item['name']}:{item['status']}" for item in items)
+        paths.log(f"flush {summary} ({len(message)}B)", self.pane)
+        if self.deliver(message) is not False:
+            for name, mtime in announced:
+                self.announced[name] = mtime
+            self._save_state()
+        else:
+            # Not delivered, not announced: marking it announced here is what
+            # swallowed scout-exec-clmm - the settle was recorded as told, the
+            # inbox copy was never re-sent, and reconciliation stayed silent.
+            # attempts=1: the delivery that just failed in this flush counts.
+            self.outbox.append({"message": message, "announced": announced, "attempts": 1,
+                                "next": paths.now() + self._backoff_delay(1)})
+            self._save_outbox()
+            self._save_state()  # pending/flush change persists even when delivery failed
+            paths.log(f"wake queued for retry ({summary})", self.pane)
+
+    def enqueue(self, name: str, status: str) -> None:
+        enq_wall = time.time()
+        entry = {"name": name, "status": status, "enq_wall": enq_wall,
+                 "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name)}
+        self.pending[name] = entry
+        # Blocked and GONE bypass the hold (immediate); no sibling working is
+        # immediate, as before. Sibling-working holds to the adaptive cap
+        # (fire_wall = enq + cap); cap 0 is the kill-switch (coalesce only).
+        if status in ("blocked", "gone") or not self.others_working() \
+                or len(self.pending) > paths.MAX_PENDING:
+            self.flush()
+            return
+        delay = self.coalesce if self.hold_max <= 0 else self._effective_hold()
+        entry["fire_wall"] = enq_wall + delay
+        if self.flush_at is None:
+            self.flush_at = paths.now() + delay
+            paths.log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
+        self._save_state()
+
+    def family_record(self, name: str, reg: dict | None = None) -> dict | None:
+        """The registry record that owns this agent, most specific name first.
+
+        `reviewer-stablepairs-2` is the second attempt at a family, and
+        `stablepairs-2` can be a record of its own beside the retired
+        `stablepairs`. Stripping the numeric suffix unconditionally landed on
+        the retired parent and filed every settle of the live family as
+        "family retired, not delivered" (2026-12-05T12:13Z, reviewer wake
+        missed). A slice without its own record still falls back to the base
+        slug, which is why both names are tried.
+        """
+        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name)
+        if reg is None:
+            try:
+                reg = registry.load_registry()
+            except paths.OrqError:
+                return None
+        for slug in (stem, re.sub(r"-\d+$", "", stem)):
+            record = reg.get(slug)
+            if record is not None:
+                return record
+        return None
+
+    def retired_family(self, name: str, registry: dict | None = None) -> bool:
+        """The registry is the ledger: a family it no longer marks live is not news.
+
+        A pane closed by `orq retire` does not end the run - the session keeps
+        going in the background service and can spawn children and write reports
+        long after the family was abandoned. Those settles are noise, and acting
+        on one restarts work the owner already stopped. Only a record this
+        session's own registry still marks live may reach the orchestrator.
+        """
+        record = self.family_record(name, registry)
+        # `shipped` is how a family ends on its own: the foreman writes the
+        # report, marks the ledger, then goes idle. Treating it as retired
+        # swallowed the one settle that says the work is done - foreman-universe
+        # was dropped as "not delivered" at 18:29 and the orchestrator only
+        # found out when the owner asked why. Only a family taken away by hand
+        # (`retired`, `abandoned`, `cancelled`) is not news.
+        return record is not None and record.get("stage") not in (
+            "planning",
+            "working",
+            "review",
+            "shipped",
+        )
+
+    def shipped_family(self, name: str, registry: dict | None = None) -> bool:
+        """The family closed itself: its report is the settle, not a step."""
+        record = self.family_record(name, registry)
+        return record is not None and record.get("stage") == "shipped"
+
+    def should_speak(self, previous: str, status: str, name: str) -> bool | str:
+        if previous == status:
+            return False
+        if status == "blocked":
+            return True
+        if not (status in ("idle", "done") and previous == "working"):
+            return False
+        if name.startswith("foreman-"):
+            if self.shipped_family(name):
+                # A family that closed itself is not "between steps". Deliver
+                # its report once, then stay quiet: on 2026-12-04 a shipped
+                # foreman flickered working -> done, was held for "no report",
+                # and the stall woke the orchestrator 20 minutes later about
+                # work it had already read.
+                report = self.report_head(name)
+                if report and report["mtime"] != self.report_at_work.get(name):
+                    self.report_at_work[name] = report["mtime"]
+                    return True
+                return False
+            if not self.fresh_report(name):
+                return paths.HOLD
+        return True
+
+    def clear_stall(self, name: str) -> None:
+        self.stalls.pop(name, None)
+
+    def family_working(self, slug: str) -> bool:
+        return any(child["status"] == "working" for child in self.live_family(slug))
+
+    def snapshot_family(self, name: str, slug: str) -> None:
+        if name in self.family_at_hold:
+            return
+        self.family_at_hold[name] = {
+            child["name"]: self.read_seq(child["name"]) for child in self.live_family(slug)
+        }
+
+    def family_moved(self, name: str) -> bool:
+        seqs = self.family_at_hold.get(name)
+        if not seqs:
+            return False
+        for child, was in seqs.items():
+            current = self.read_seq(child)
+            if current is not None and was is not None and current != was:
+                return True
+        return False
+
+    def arm_stall(self, name: str, round_: int = 0, wakes: int = 0) -> None:
+        if name in self.stalls:
+            return
+        armed_at = self.read_seq(name)
+        self.snapshot_family(name, name.removeprefix("foreman-"))
+        self.stalls[name] = [paths.now() + self.quiet_ms, round_, armed_at, wakes]
+        self._save_state()
+
+    def handle_stall(self, name: str) -> None:
+        if name not in self.stalls:
+            return
+        if self.retired_family(name):
+            self.stalls.pop(name, None)
+            self.family_at_hold.pop(name, None)
+            self._save_state()
+            paths.log(f"{name}: quiet wake dropped (family retired)", self.pane)
+            return
+        timer = self.stalls.pop(name)
+        round_, armed_at = timer[1], timer[2]
+        # wakes = quiet wakes already delivered this episode, <=2. >0 here
+        # means this deadline is the one second-wake deadline (first + QUIET).
+        wakes = timer[3] if len(timer) > 3 and isinstance(timer[3], int) else 0
+        if self.fresh_report(name):
+            self.family_at_hold.pop(name, None)
+            self._save_state()
+            return
+        entry = next((item for item in self.panes.values() if item["name"] == name), None)
+        if not entry or entry["status"] not in ("idle", "done"):
+            self.family_at_hold.pop(name, None)
+            self._save_state()
+            return
+        slug = name.removeprefix("foreman-")
+        waiting = self.family_working(slug)
+        moved = self.read_seq(name) != armed_at
+        child_moved = self.family_moved(name)
+        minutes = max(1, round(self.quiet_ms / 60))
+        status = f"quiet {minutes}m: no report, nothing working, no activity"
+        if wakes >= 1:
+            # Second wake, exactly once iff still frozen, no child
+            # working/moved, and no fresh report (gated above). Else disarm:
+            # no third wake this episode; a new episode re-arms via ingest.
+            if wakes >= 2 or waiting or moved or child_moved:
+                self.family_at_hold.pop(name, None)
+                self._save_state()
+                paths.log(f"{name}: second quiet wake suppressed "
+                    f"(waiting={waiting} moved={moved} child_moved={child_moved})", self.pane)
+                return
+            paths.log(f"{name}: {status} (second wake)", self.pane)
+            self.family_at_hold.pop(name, None)
+            self.enqueue(name, status)
+            return
+        if round_ < paths.QUIET_ROUNDS and (waiting or moved or child_moved):
+            why = "a child is working" if waiting else ("a child is active" if child_moved else "he is active")
+            paths.log(f"{name}: quiet but {why} - re-arming", self.pane)
+            self.family_at_hold.pop(name, None)
+            self.arm_stall(name, round_ + 1, wakes)  # no wake delivered yet
+            return
+        paths.log(f"{name}: {status} (wake)", self.pane)
+        self.family_at_hold.pop(name, None)
+        self.enqueue(name, status)
+        # Arm the ONE second wake at first_wake + QUIET (quiet_ms == QUIET).
+        self.arm_stall(name, paths.QUIET_ROUNDS, wakes + 1)
+
+    def ingest(self, pane_id: str | None, status: str | None, from_snapshot: bool = False) -> None:
+        if not pane_id or not status or pane_id == self.pane:
+            return
+        known = self.panes.get(pane_id)
+        if known is None:
+            if not from_snapshot:
+                self.refresh()
+            known = self.panes.get(pane_id)
+        if known is None or not known["named"]:
+            paths.log(f"{pane_id}: {status} outside this session's family (quiet)", self.pane)
+            return
+        name = known["name"]
+        previous = known["status"] or "unknown"
+        self.panes[pane_id] = {**known, "status": status}
+        self._save_state()
+
+        if self.retired_family(name):
+            self.pending.pop(name, None)
+            self.clear_stall(name)
+            self._save_state()
+            paths.log(f"{name}: {status} (family retired, not delivered)", self.pane)
+            return
+
+        if status == "working":
+            if name.startswith("foreman-"):
+                report = self.report_head(name)
+                self.report_at_work[name] = report["mtime"] if report else None
+                self.family_at_hold.pop(name, None)
+            self.clear_stall(name)
+            if self.pending.pop(name, None) is not None:
+                paths.log(f"{name}: working again, dropped from the batch", self.pane)
+            if not self.pending:
+                self.flush_at = None
+            self._save_state()
+            return
+
+        speak = self.should_speak(previous, status, name)
+        if speak is True:
+            self.enqueue(name, status)
+        elif speak == paths.HOLD:
+            paths.log(f"{name}: {previous} -> {status} (held: foreman between steps, no report)", self.pane)
+            self.arm_stall(name)
+        else:
+            paths.log(f"{name}: {previous} -> {status} (quiet)", self.pane)
