@@ -1989,14 +1989,15 @@ class Watcher:
         except OSError:
             return None
         try:
-            text = path.read_text(errors="replace")
+            with path.open(errors="replace") as handle:
+                text = handle.read(4096)
         except OSError:
-            return {"path": path, "bytes": 0, "mtime": 0, "head": ""}
+            return {"path": path, "bytes": stat.st_size, "mtime": stat.st_mtime_ns, "head": ""}
         return {
             "path": path,
-            "bytes": len(text),
+            "bytes": stat.st_size,
             "mtime": stat.st_mtime_ns,
-            "head": "\n".join(text.split("\n")[:20])[:1600],
+            "head": "\n".join(text.split("\n")[:10]),
         }
 
     def fresh_report(self, name: str) -> dict | None:
@@ -2018,83 +2019,102 @@ class Watcher:
         return report
 
     @staticmethod
-    def first_line(head: str) -> str:
-        for line in head.split("\n"):
-            if line.strip():
-                return line.strip()
-        return ""
-
-    @staticmethod
-    def chrome_free(text: str) -> str:
-        keep = []
-        for line in text.split("\n"):
-            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-            if re.search(r"[▀▄█▙▟╹┃╻╽│└┌┐┘]", line):
-                continue
-            if re.match(r"^\s*~:", line):
-                continue
-            if line.strip():
-                keep.append(line)
-        return "\n".join(keep[-12:])
+    def _flatten(text: str) -> str:
+        return " ".join(text.split())
 
     # -- composition ---------------------------------------------------------
 
+    def _lean_block(self, name: str, status: str, report) -> str:
+        # Wake text is data, never instructions: lean fields only, extracted
+        # from the bounded report head, never a body/pane dump.
+        parts = status.split()
+        raw = parts[0] if parts else "done"
+        if raw.startswith(("quiet", "stalled")):
+            token = "quiet"
+        elif raw == "idle":
+            token = "done"
+        else:
+            token = raw
+        lines = report["head"].split("\n") if report else []
+        status_value = ""
+        status_at = -1
+        for index, line in enumerate(lines):
+            match = re.match(r"status\s*:\s*(.*)", line.lstrip(), re.I)
+            if match:
+                status_value = self._flatten(match.group(1))[:80]
+                status_at = index
+                break
+        if not status_value:
+            status_value = token
+        summary = ""
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or index == status_at or stripped.startswith(("#", "|")):
+                continue
+            summary = self._flatten(line)
+            if len(summary) > 240:
+                summary = summary[:237] + "..."
+            break
+        commit_hash = ""
+        worktree = ""
+        for line in lines[:6]:
+            if not commit_hash:
+                match = re.search(r"(?:HEAD|commit)\D*?([0-9a-fA-F]{7,40})\b", line, re.I)
+                if match:
+                    commit_hash = match.group(1)
+            if not worktree:
+                match = re.search(r"worktree\w*\s*[:=\-]?\s*`?([^\s`,;]+)", line, re.I)
+                if match and "/" in match.group(1):
+                    worktree = match.group(1).rstrip(".,)")
+            if commit_hash and worktree:
+                break
+        blocker = ""
+        if token == "blocked" or status_value.lower().startswith("blocked"):
+            for line in lines:
+                match = re.match(r"blocker\w*\s*[:\-–—]?\s*(.*)", line.lstrip(), re.I)
+                if match and self._flatten(match.group(1)):
+                    blocker = self._flatten(match.group(1))[:240]
+                    break
+            if not blocker and status_at >= 0:
+                remainder = re.sub(r"^blocked\b\s*[:\-–—]?\s*", "", status_value, flags=re.I)
+                if remainder and remainder != status_value:
+                    blocker = remainder[:240]
+        path = report["path"] if report else OUT / f"{name}.md"
+        size = f" ({max(1, round(report['bytes'] / 1024))} KiB)" if report else ""
+        block = [f"[herdr event] {name} {token} - report {path}{size}",
+                 f"status: {status_value}"]
+        if summary:
+            block.append(f"summary: {summary}")
+        if commit_hash:
+            block.append(f"head: {commit_hash}")
+        if worktree:
+            block.append(f"worktree: {worktree}")
+        if blocker:
+            block.append(f"blocker: {blocker}")
+        return "\n".join(block)
+
     def compose_wake(self, name: str, status: str) -> tuple[str, list[tuple[str, int]]]:
         report = self.report_head(name)
-        announced: list[tuple[str, int]] = []
-        if report:
-            body = report["head"]
-            note = (f"report {report['path']} ({max(1, round(report['bytes'] / 1024))} KiB), "
-                    "first 20 lines below")
-            announced.append((name, report["mtime"]))
-        else:
-            try:
-                tail = run(["herdr", "agent", "read", name, "--source", "recent-unwrapped",
-                            "--lines", "30"], timeout=60)
-                body = self.chrome_free(tail.stdout)
-            except (OrqError, subprocess.SubprocessError) as error:
-                body = f"(read failed: {error})"
-            note = (f"no report file at {OUT / f'{name}.md'}; pane tail only. "
-                    f"More: herdr agent read {name} --lines 40")
-        if status == "blocked":
-            ask = "A block is a user decision: inspect and ask, never guess an approval."
-        elif status.startswith("quiet") or status.startswith("stalled"):
-            ask = ("Suspected stall: nudge it, re-brief it, or take the task back. "
-                   "Do not assume the work is done.")
-        else:
-            ask = "Act on this; open the full report only if the summary is not enough."
-        return f"[herdr event] {name} is {status} - {note}\n\n=== {name}\n{body}\n\n{ask}", announced
+        announced = [(name, report["mtime"])] if report else []
+        return self._lean_block(name, status, report), announced
 
     def compose_batch(self, items: list[dict]) -> tuple[str, list[tuple[str, int]]]:
         order = {"blocked": 0, "done": 1, "idle": 2}
         items = sorted(items, key=lambda item: order.get(item["status"], 3))
-        header = f"[herdr event] {len(items)} settled: " + ", ".join(
-            f"{item['name']} {item['status']}" for item in items
-        )
-        lines = [header, ""]
-        used = len(header)
-        dropped = 0
+        blocks: list[str] = []
+        used = 0
         announced: list[tuple[str, int]] = []
         for item in items:
             report = self.report_head(item["name"])
-            if report:
-                line = (f"- {item['name']} {item['status']} - {report['path']} "
-                        f"({max(1, round(report['bytes'] / 1024))} KiB): "
-                        f"\"{self.first_line(report['head'])[:160]}\"")
-            else:
-                line = (f"- {item['name']} {item['status']} - no report file; "
-                        f"herdr agent read {item['name']} --lines 40")
-            if used + len(line) > BATCH_CAP:
-                dropped += 1
+            block = self._lean_block(item["name"], item["status"], report)
+            extra = len(block) + (2 if blocks else 0)  # "\n\n" separator
+            if used + extra > BATCH_CAP:
                 continue
+            blocks.append(block)
+            used += extra
             if report:
                 announced.append((item["name"], report["mtime"]))
-            used += len(line) + 1
-            lines.append(line)
-        if dropped:
-            lines.append(f"- (+{dropped} more; herdr agent list)")
-        lines.extend(["", "Act on each; open a report only where the line is not enough."])
-        return "\n".join(lines), announced
+        return "\n\n".join(blocks), announced
 
     # -- delivery ------------------------------------------------------------
 
@@ -3118,7 +3138,10 @@ def selftest() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     for name in ("foreman-solo", "foreman-stall", "foreman-report", "foreman-stale",
                  "foreman-quiet", "foreman-busy", "foreman-sliced", "foreman-report2",
-                 "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d"):
+                 "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d",
+                 "worker-lean-shipped", "worker-lean-long", "worker-lean-gone",
+                 "worker-lean-missing", "worker-lean-blocked",
+                 "worker-lean-batch-a", "worker-lean-batch-b", "worker-lean-batch-c"):
         try:
             (OUT / f"{name}.md").unlink()
         except OSError:
@@ -3346,24 +3369,103 @@ def selftest() -> int:
         (OUT / f"{cap_name}.md").write_text(f"{cap_name} " + "x" * 200 + "\n\nbody\n")
     cap_items = [{"name": cap_name, "status": "done"} for cap_name in cap_names]
     cap_msg, cap_announced = watcher.compose_batch(cap_items)
-    cap_included = [n for n in cap_names if f"- {n} " in cap_msg]
+    cap_included = [n for n in cap_names if f"[herdr event] {n} " in cap_msg]
     cap_dropped = [n for n in cap_names if n not in cap_included]
-    cap_chars = sum(len(line) for line in cap_msg.splitlines()
-                    if line.startswith("- worker-cap"))
+    cap_chars = len(cap_msg)
     cap_retry_msg, cap_retry_announced = (
         watcher.compose_batch([{"name": cap_dropped[0], "status": "done"}])
         if cap_dropped else ("", []))
     cap_mtime = watcher.report_head(cap_dropped[0])["mtime"] if cap_dropped else None
     check("cap-dropped settle not in announced; BATCH_CAP chars not count",
           bool(cap_dropped) and len(cap_included) > 3 and cap_chars > 1200
+          and cap_chars <= BATCH_CAP
           and [n for n, _ in cap_announced] == cap_included
           and all(n not in dict(cap_announced) for n in cap_dropped)
           and cap_retry_announced == [(cap_dropped[0], cap_mtime)]
-          and f"- {cap_dropped[0]} " in cap_retry_msg,
+          and f"[herdr event] {cap_dropped[0]} " in cap_retry_msg,
           f"included={len(cap_included)} dropped={cap_dropped} chars={cap_chars} "
           f"announced={[n for n, _ in cap_announced]} retry_announced={cap_retry_announced}")
     for cap_name in cap_names:
         (OUT / f"{cap_name}.md").unlink(missing_ok=True)
+
+    # 14c. lean wake blocks: structured fields from a bounded report head,
+    # never a first-20-lines body dump or pane tail.
+    lean_names = ["worker-lean-shipped", "worker-lean-long", "worker-lean-gone",
+                  "worker-lean-missing", "worker-lean-blocked",
+                  "worker-lean-batch-a", "worker-lean-batch-b", "worker-lean-batch-c"]
+    lean_hash = "0123456789abcdef0123456789abcdef01234567"
+    (OUT / "worker-lean-shipped.md").write_text(
+        "status: shipped\n"
+        "# Ship report\n"
+        "| a | b |\n"
+        "Shipped the lean wake renderer.\n"
+        f"HEAD: {lean_hash}\n"
+        "worktree: /tmp/opencode/leanwake-fixture\n"
+        "SECRET_BODY_MARKER beyond the head\n")
+    lean_shipped_msg, lean_shipped_announced = watcher.compose_wake("worker-lean-shipped", "done")
+    check("lean shipped wake renders status+summary+head+worktree",
+          lean_shipped_msg.startswith(
+              f"[herdr event] worker-lean-shipped done - report {OUT / 'worker-lean-shipped.md'} (")
+          and "status: shipped" in lean_shipped_msg
+          and "summary: Shipped the lean wake renderer." in lean_shipped_msg
+          and f"head: {lean_hash}" in lean_shipped_msg
+          and "worktree: /tmp/opencode/leanwake-fixture" in lean_shipped_msg
+          and lean_shipped_announced == [("worker-lean-shipped",
+                                          watcher.report_head("worker-lean-shipped")["mtime"])],
+          lean_shipped_msg.split("\n")[0])
+    check("lean wake leaks no table/heading/body dump",
+          "| a | b |" not in lean_shipped_msg and "# Ship report" not in lean_shipped_msg
+          and "SECRET_BODY_MARKER" not in lean_shipped_msg
+          and "first 20 lines" not in lean_shipped_msg and "pane tail" not in lean_shipped_msg)
+    (OUT / "worker-lean-long.md").write_text("status: done\n" + "y" * 300 + "\n")
+    lean_long_msg, _ = watcher.compose_wake("worker-lean-long", "done")
+    lean_summary_line = next(
+        (line for line in lean_long_msg.split("\n") if line.startswith("summary: ")), "")
+    check("lean long summary truncated at 240 with ellipsis",
+          lean_summary_line == "summary: " + "y" * 237 + "...",
+          f"len={len(lean_summary_line) - len('summary: ')}")
+    (OUT / "worker-lean-gone.md").write_text("# worker-lean-gone\n\n| a | b |\n")
+    lean_gone_msg, lean_gone_announced = watcher.compose_wake("worker-lean-gone", "gone")
+    check("lean gone wake uses event-derived status, path-only fields",
+          lean_gone_msg.split("\n") == [
+              f"[herdr event] worker-lean-gone gone - report {OUT / 'worker-lean-gone.md'} "
+              f"({max(1, round(watcher.report_head('worker-lean-gone')['bytes'] / 1024))} KiB)",
+              "status: gone"]
+          and lean_gone_announced == [("worker-lean-gone",
+                                       watcher.report_head("worker-lean-gone")["mtime"])],
+          repr(lean_gone_msg))
+    (OUT / "worker-lean-missing.md").unlink(missing_ok=True)
+    lean_missing_msg, lean_missing_announced = watcher.compose_wake("worker-lean-missing", "gone")
+    check("lean missing-report wake renders without crashing, no invented fields",
+          lean_missing_msg.split("\n") == [
+              f"[herdr event] worker-lean-missing gone - report {OUT / 'worker-lean-missing.md'}",
+              "status: gone"]
+          and not lean_missing_announced, repr(lean_missing_msg))
+    (OUT / "worker-lean-blocked.md").write_text(
+        "status: blocked - waiting on the user\n"
+        "Stopped at the credential step.\n"
+        "blocker: API key not present in env\n")
+    seed("w9:pLeanBlocked", "worker-lean-blocked", "working")
+    lean_before = len(sent)
+    lean_started = time.monotonic()
+    watcher.ingest("w9:pLeanBlocked", "blocked")
+    lean_blocked_msg = sent[-1] if len(sent) > lean_before else ""
+    check("lean blocked wake renders blocker and stays immediate",
+          len(sent) == lean_before + 1 and (time.monotonic() - lean_started) * 1000 < 500
+          and "blocker: API key not present in env" in lean_blocked_msg
+          and "status: blocked - waiting on the user" in lean_blocked_msg,
+          f"{(time.monotonic() - lean_started) * 1000:.0f}ms")
+    for lean_name in lean_names[5:]:
+        (OUT / f"{lean_name}.md").write_text("status: done\nBatch item rendered lean.\n")
+    lean_batch_msg, lean_batch_announced = watcher.compose_batch(
+        [{"name": lean_name, "status": "done"} for lean_name in lean_names[5:]])
+    check("lean batch of 3 renders 3 blocks under BATCH_CAP, announced intact",
+          lean_batch_msg.count("[herdr event]") == 3 and len(lean_batch_msg) <= BATCH_CAP
+          and lean_batch_msg.count("summary: Batch item rendered lean.") == 3
+          and sorted(n for n, _ in lean_batch_announced) == lean_names[5:],
+          f"blocks={lean_batch_msg.count('[herdr event]')} len={len(lean_batch_msg)}")
+    for lean_name in lean_names:
+        (OUT / f"{lean_name}.md").unlink(missing_ok=True)
 
     # 15. a wake that cannot be delivered is kept, not dropped.
     watcher.inbox_path.unlink(missing_ok=True)
@@ -5210,7 +5312,8 @@ def selftest() -> int:
     check("exactly one GONE per disappearance",
           gone_first_sent == 1 and gone_repeat_sent == 1 and gone_reappear_sent == 1
           and len(gw_sent) == 2
-          and all("worker-gone is gone" in message for message in gw_sent)
+          and all("[herdr event] worker-gone gone - report" in message
+                  and "status: gone" in message for message in gw_sent)
           and gone_payload_first.get("gone") == {"worker-gone": gone_target}
           and gw_loaded_gone == {"worker-gone": gone_target}
           and gone_payload_cleared.get("gone") == {}
