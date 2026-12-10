@@ -98,6 +98,8 @@ from orq_impl.lean import (report_head, _flatten, _lean_block, compose_wake, com
 from orq_impl import watcher as _impl_watcher
 from orq_impl.watcher import (Watcher, subscribed_ids, _poll_pid_dead, _restart_watcher, cmd_watch)
 
+from orq_impl.cli import main
+
 # Interim (batch A): selftest() below still lives in this shim-to-be and patches
 # globals() by name. _patch_globals() is that same globals() view, except writes
 # also land in the defining orq_impl module (consumers there read patched names
@@ -3419,111 +3421,7 @@ def selftest() -> int:
     return 0 if failures == 0 else 1
 
 
-_impl_watcher.selftest_runner = selftest  # interim hook; next batch (cli/selftest) removes it
-
-
 # --- entry point ------------------------------------------------------------
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="orq", description="Herdr orchestration: spawn, brief, watch, retire.")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    spawn = sub.add_parser("spawn", help="new family agent in its own tab")
-    spawn.add_argument("role", choices=ROLES)
-    spawn.add_argument("slug")
-    spawn.add_argument("--model", metavar="PROVIDER/MODEL", default=None)
-    spawn.add_argument("--dry-run", action="store_true")
-    spawn.add_argument("--no-scope", metavar="REASON", default=None)
-    spawn.set_defaults(func=cmd_spawn)
-
-    brief = sub.add_parser("brief", help="write a brief file and print the dispatch line")
-    brief.add_argument("role", choices=ROLES)
-    brief.add_argument("slug")
-    brief.set_defaults(func=cmd_brief)
-
-    dispatch = sub.add_parser("dispatch", help="prompt a live agent, and prove it started")
-    dispatch.add_argument("role", choices=ROLES)
-    dispatch.add_argument("slug")
-    dispatch.set_defaults(func=cmd_dispatch)
-
-    fresh = sub.add_parser("fresh", help="new session in the same pane; refuses mid-slice")
-    fresh.add_argument("role", choices=[role for role in ROLES if role != "foreman"])
-    fresh.add_argument("slug")
-    fresh.add_argument("--keep-old", action="store_true", help="leave the previous session on disk")
-    fresh.set_defaults(func=cmd_fresh)
-
-    retire = sub.add_parser("retire", help="close a family's panes, delete its sessions")
-    retire.add_argument("target", help="slug, or one agent name")
-    retire.add_argument("--force", action="store_true")
-    retire.add_argument("--keep-sessions", action="store_true", help="leave the transcripts behind")
-    retire.set_defaults(func=cmd_retire)
-
-    prune = sub.add_parser("prune", help="sweep dead agent sessions and stale pane ids")
-    prune.add_argument("--apply", action="store_true", help="delete, do not just report")
-    prune.add_argument("--close-orphans", action="store_true",
-                       help="with --apply, also close the idle panes listed")
-    prune.add_argument("--older-than", type=float, default=1.0, metavar="HOURS")
-    prune.add_argument("--idle-hours", type=float, default=IDLE, metavar="HOURS",
-                       help="leave a family alone until it has been idle this long")
-    prune.add_argument("--all-workspaces", action="store_true",
-                       help="prune every workspace, not just this pane's (default)")
-    prune.set_defaults(func=cmd_prune)
-
-    pack = sub.add_parser("reviewpack", help="the diff as one file for a reviewer")
-    pack.add_argument("slug")
-    pack.add_argument("rev", nargs="?", default="HEAD")
-    pack.add_argument("--repo", default=os.getcwd())
-    pack.set_defaults(func=cmd_reviewpack)
-
-    watch = sub.add_parser("watch", help="the event watcher (daemon)")
-    watch.add_argument("--pane")
-    watch.add_argument("--workspace")
-    watch.add_argument("--restart", action="store_true")
-    watch.add_argument("--stop", action="store_true")
-    watch.add_argument("--selftest", action="store_true")
-    watch.add_argument("--print-wake", metavar="AGENT")
-    watch.add_argument("--print-wake-status", default=None)
-    watch.add_argument("wake_status", nargs="?", default=None, help="status for --print-wake")
-    watch.set_defaults(func=cmd_watch)
-
-    status = sub.add_parser("status", help="what is running, and where")
-    status.set_defaults(func=cmd_status)
-
-    doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
-    doctor.set_defaults(func=cmd_doctor)
-
-    registry = sub.add_parser("registry", help="read or update one registry record (locked)")
-    regsub = registry.add_subparsers(dest="registry_command", required=True)
-    reg_get = regsub.add_parser("get", help="print a record, or one key of it, as JSON")
-    reg_get.add_argument("slug")
-    reg_get.add_argument("key", nargs="?", default=None)
-    reg_get.set_defaults(func=cmd_registry_get)
-    reg_set = regsub.add_parser("set", help="set one field of a record from a JSON value")
-    reg_set.add_argument("slug")
-    reg_set.add_argument("key")
-    reg_set.add_argument("value", metavar="json-value")
-    reg_set.add_argument("--force", action="store_true")
-    reg_set.set_defaults(func=cmd_registry_set)
-    reg_init = regsub.add_parser("init", help="create a planning registry record")
-    reg_init.add_argument("slug")
-    reg_init.add_argument("--task", required=True)
-    reg_init.set_defaults(func=cmd_registry_init)
-
-    verify = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
-    verify.add_argument("slug")
-    verify.add_argument("--timeout", type=_timeout_arg, default=None, metavar="SECONDS",
-                        help=f"bound the run in seconds (record acceptance_timeout or 600, max {VERIFY_MAX_TIMEOUT_S})")
-    verify.add_argument("--reuse", action="store_true",
-                        help="reuse stored verify iff rechecked clean at current HEAD now; refused falls through to a run")
-    verify.set_defaults(func=cmd_verify)
-
-    args = parser.parse_args(argv)
-    try:
-        return args.func(args)
-    except OrqError as error:
-        print(f"orq: {error}", file=sys.stderr)
-        return 1
 
 
 if __name__ == "__main__":
