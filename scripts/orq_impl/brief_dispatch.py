@@ -1,0 +1,204 @@
+"""Brief/dispatch: report convention, shell rule, cmd_brief, cmd_dispatch, meter.
+
+Extracted from orq.py (batch A).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+from . import paths, registry, spawn
+
+def report_convention(report: Path) -> str:
+    return (
+        "\n## Report\n"
+        f"When the work is done or blocked, write your report to {report}:\n"
+        "its first 20 lines are the summary (status, what changed, the\n"
+        "acceptance command and its output, blockers), then the detail.\n"
+        "The file is the deliverable; do not paste the report into chat.\n"
+    )
+
+
+SHELL_RULE = """
+
+## Shell
+
+Every shell command starts with `rtk`: the bare `ls`, `cat`, `rg`, `grep`, `git`
+and `cargo` are denied by this profile's permissions. `rtk ls`, `rtk rg <pat>`,
+`rtk git status`, `rtk cargo test`, `rtk read <file>`. Exact
+bytes - a `test result:` line, a hash, an exit code - come from
+`rtk bypass <cmd>`; never paste a compressed summary as proof. A file you will
+edit is read with the `read` tool and a range, never compressed.
+"""
+
+
+def cmd_brief(args) -> int:
+    role, slug = args.role, args.slug
+    try:
+        registry.validate_slug(slug)
+    except paths.OrqError as error:
+        print(f"orq: {error}", file=sys.stderr)
+        return 2
+    name = f"{role}-{slug}"
+    caller = spawn.caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not brief agents.")
+        return 1
+    if caller in paths.LEAF_ROLES:
+        own = next((row.get("name") for row in spawn.agent_rows() if row.get("pane_id") == paths.self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not brief another agent. "
+                  f"Only {' and '.join(paths.SPAWNERS)} brief; report the need upward.")
+            return 1
+    if sys.stdin.isatty():
+        print(f"body on stdin: orq brief {role} {slug} < draft.md")
+        return 2
+
+    body = sys.stdin.read()
+    if not body.strip():
+        print("refusing: empty brief body on stdin; nothing written")
+        return 2
+    brief = paths.BRIEFS / f"{name}.md"
+    report = paths.OUT / f"{name}.md"
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    meter(body, role)
+    # Every role, scout included: the wake reads the report file, and a scout
+    # briefed without the convention settles in-pane with nothing to read
+    # (scout-stablepairs, 2026-12-05).
+    body += report_convention(report)
+    body += SHELL_RULE
+    if report.exists():
+        report.replace(report.with_suffix(".prev.md"))
+    tmp = brief.with_name(f"{brief.name}.{os.getpid()}.tmp")
+    tmp.write_text(body)
+    tmp.replace(brief)
+
+    print(f"brief:  {brief} ({len(body)} B)")
+    print(f"report: {report}")
+    print("dispatch:")
+    print(f"  orq dispatch {role} {slug}")
+    print()
+    return 0
+
+
+def cmd_dispatch(args) -> int:
+    """Prompt a live agent, and prove it started.
+
+    `herdr agent prompt` answers an envelope. A missing agent is an `error`
+    object with no status field, so a caller that reads the status prints its own
+    default and believes it dispatched - that is how a brief goes to an agent the
+    auto-retire sweep closed an hour ago. This checks the registry, the live
+    agent list and the envelope, then waits for `working`; any disagreement is a
+    non-zero exit, not a sentence. Exit 0 needs a transition to `working`
+    observed after the pre-prompt snapshot; exit 3 is prompt delivered but not
+    yet working; exit 4 is already working at the snapshot, so no transition
+    is attributable to this call (and it does not prompt).
+    """
+    name = f"{args.role}-{args.slug}"
+
+    def checked(rows):
+        for row in rows:
+            if not isinstance(row, dict):
+                raise paths.OrqError(f"agent list returned a non-object row for {name}: {row!r}")
+        return rows
+
+    def target_row():
+        return next((row for row in checked(spawn.agent_rows(paths.self_ws() or None))
+                     if row.get("name") == name), None)
+
+    caller = spawn.caller_role()
+    if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
+        print(f"refusing: unknown caller role {caller!r} does not dispatch. "
+              f"Only angel and foreman dispatch; report the need upward.")
+        return 1
+    if caller in paths.LEAF_ROLES:
+        own = next((row.get("name")
+                    for row in checked(spawn.agent_rows(paths.self_ws() or None))
+                    if row.get("pane_id") == paths.self_pane()), "")
+        if name != own:
+            print(f"refusing: {caller} is a leaf and does not drive another agent. "
+                  f"Only {' and '.join(paths.SPAWNERS)} dispatch; report the need upward.")
+            return 1
+    brief = paths.input_file(paths.BRIEFS, f"{name}.md")
+    if not brief.exists():
+        print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")
+        return 2
+    try:
+        reg = registry.load_registry()
+    except paths.OrqError:
+        record = None
+    else:
+        # A slice (`3dchart-2`) keys on its family record, as `family_record` does.
+        record = reg.get(args.slug)
+        if record is None:
+            record = reg.get(re.sub(r"-\d+$", "", args.slug))
+    if record is None:
+        print(f"refusing: no registry record for {args.slug}; spawn it first:\n"
+              f"  orq spawn {args.role} {args.slug}")
+        return 1
+    if record.get("stage") not in ("planning", "working", "review", "shipped"):
+        print(f"refusing: {args.slug} is {record.get('stage')!r} in the registry; "
+              f"spawn it first:\n  orq spawn {args.role} {args.slug}")
+        return 1
+    before = target_row()
+    if before is None:
+        print(f"refusing: no live agent named {name} in this workspace:\n"
+              f"  orq spawn {args.role} {args.slug}")
+        return 1
+    if before.get("agent_status") == "working":
+        print(f"refusing: {name} is already working; no transition observed, "
+              f"so this dispatch did not prompt it (exit 4)")
+        return 4
+    proc = paths.run(["herdr", "agent", "prompt", name, f"Read {brief} and execute it."], timeout=120)
+    try:
+        answer = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        answer = {}
+    if proc.returncode != 0 or answer.get("error"):
+        reason = (answer.get("error") or {}).get("message") or (proc.stderr or proc.stdout).strip()[:200]
+        print(f"prompt failed: {reason}")
+        return 1
+    for _ in range(12):
+        time.sleep(0.5)
+        row = target_row()
+        if row and row.get("agent_status") == "working":
+            print(f"dispatched {name} ({row.get('pane_id')}) working")
+            return 0
+    print(f"prompt returned but {name} is not working")
+    print("delivered, not yet working — check herdr agent get, do not resubmit (exit 3)")
+    return 3
+
+
+def meter(body: str, role: str) -> None:
+    refs = len(re.findall(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+", body))
+    quoted = len(re.findall(r"`[^`]+`", body))
+    measured = len(re.findall(r"\bmeasured\b", body, re.IGNORECASE))
+    bad = [
+        line for line in body.splitlines()
+        if re.search(r"look around|explore the (code|repo)|survey the|understand the codebase|"
+                     r"figure out where|read the relevant files", line, re.IGNORECASE)
+    ]
+    assigned = [
+        line for line in body.splitlines()
+        if re.search(r"\b(check|verify|confirm|measure|inspect|trace|find|locate|read)\b.*"
+                     r"(\b(file|line|code|tree|repo|function|type|route|test|spec)\b"
+                     r"|[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|md|json|sh|py):?[0-9]*)", line, re.IGNORECASE)
+    ]
+    print(f"meter: refs {refs}  quoted {quoted}  measured {measured}  chores {len(assigned)}")
+    if bad:
+        print("  PROBLEM: the brief asks the model to explore:")
+        for line in bad[:5]:
+            print(f"    {line.strip()}")
+    if refs < 3:
+        print("  PROBLEM: fewer than 3 file:line facts. A planner turn without a dossier is")
+        print("           the 8x case: send scout-<slug> first and put its facts in the brief.")
+    if len(assigned) > 2:
+        print(f"  WARN: {len(assigned)} lines assign verification work; each is a tool call:")
+        for line in assigned[:5]:
+            print(f"    {line.strip()}")
+        print("        Turn these into facts with scout, or you are paying for discovery.")
