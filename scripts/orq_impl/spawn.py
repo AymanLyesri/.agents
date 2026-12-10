@@ -105,18 +105,21 @@ def create_session(role: str, model: str, name: str, cwd=None) -> str:
     ``finally``. The session persists after serve shutdown; callers attach
     it with `--session`, so the first real turn is the dispatch prompt.
     """
-    base, _, variant = model.partition("#")
+    password = secrets.token_urlsafe(24)
+    auth_token = base64.b64encode(f"opencode:{password}".encode()).decode()
+    auth = "Basic " + auth_token
+
+    def clean(text) -> str:
+        return (str(text or "").replace(auth, "***").replace(auth_token, "***")
+                .replace(password, "***")[:200])
+
+    base, hash_sep, variant = model.partition("#")
     provider, sep, model_id = base.partition("/")
-    if not sep or not provider or not model_id:
-        raise paths.OrqError(f"session create failed: bad model {model!r} (want provider/model[#variant])")
+    if (hash_sep and not variant) or not sep or not provider or not model_id:
+        raise paths.OrqError(f"session create failed: bad model {clean(model)!r} (want provider/model[#variant])")
     model_ref: dict = {"id": model_id, "providerID": provider}
     if variant:
         model_ref["variant"] = variant
-    password = secrets.token_urlsafe(24)
-    auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
-
-    def clean(text) -> str:
-        return str(text or "").replace(password, "***")[:200]
 
     last_err = "serve never became ready"
     for attempt in range(3):
@@ -161,6 +164,24 @@ def create_session(role: str, model: str, name: str, cwd=None) -> str:
                 if attempt < 2:
                     continue
                 raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
+            identity_ok = False
+            probe_err = ""
+            try:
+                req = urllib.request.Request(base_url + "/openapi.json", headers={"Authorization": auth})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    probe = json.loads(resp.read() or b"")
+                info = probe.get("info") if isinstance(probe, dict) else None
+                title = info.get("title") if isinstance(info, dict) else None
+                identity_ok = title == "opencode HttpApi"
+                if not identity_ok:
+                    probe_err = f"unexpected serve identity {clean(title)!r}"
+            except Exception as error:
+                probe_err = clean(error)
+            if not identity_ok:
+                last_err = probe_err or "serve identity probe failed"
+                if attempt < 2:
+                    continue
+                raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
             body = json.dumps({"title": name, "agent": role, "model": model_ref}).encode()
             req = urllib.request.Request(
                 base_url + "/api/session", data=body, method="POST",
@@ -182,23 +203,35 @@ def create_session(role: str, model: str, name: str, cwd=None) -> str:
                 parsed = json.loads(raw)
             except (ValueError, TypeError):
                 raise paths.OrqError(f"session create failed: bad response {clean(raw)}")
-            data = parsed.get("data") if isinstance(parsed, dict) else None
-            sid = (data or {}).get("id") or (parsed.get("id") if isinstance(parsed, dict) else None)
-            if not sid:
+            if not isinstance(parsed, dict):
+                raise paths.OrqError(f"session create failed: bad response {clean(raw)}")
+            data = parsed.get("data")
+            if data is not None and not isinstance(data, dict):
+                raise paths.OrqError(f"session create failed: no id in response {clean(raw)}")
+            sid = (data or {}).get("id") or parsed.get("id")
+            if not isinstance(sid, str) or not sid:
                 raise paths.OrqError(f"session create failed: no id in response {clean(raw)}")
             return sid
         finally:
             try:
                 if proc.poll() is None:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
                     try:
                         proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
             except Exception:
                 pass
-    raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
 
 
 def cmd_spawn(args) -> int:

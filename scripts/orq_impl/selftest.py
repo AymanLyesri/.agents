@@ -1743,23 +1743,34 @@ def selftest() -> int:
 
     # 26b. cleanstart: mint-unit (stubbed Popen/urlopen) + fresh attach cleanup.
     import base64, urllib.error, urllib.request
-    mint_state: dict = {"popen": [], "reqs": [], "terminated": 0, "posts": [], "fail_post": False}
+    mint_state: dict = {"popen": [], "reqs": [], "terminated": 0, "killed": 0, "posts": [], "fail_post": False,
+                        "poll_exit_procs": 0, "post_body": None, "bad_identity": False,
+                        "wait_timeout": False, "terminate_raises": False}
 
     class _FakeProc:
         def __init__(self, cmd, **kw):
             mint_state["popen"].append((list(cmd), kw))
+            self._exit = mint_state.get("poll_exit_procs", 0) > 0
+            if self._exit:
+                mint_state["poll_exit_procs"] -= 1
 
         def poll(self):
-            return None
+            return 1 if self._exit else None
 
         def terminate(self):
             mint_state["terminated"] += 1
+            if mint_state.get("terminate_raises"):
+                mint_state["terminate_raises"] = False
+                raise OSError("terminate boom")
 
         def wait(self, timeout=None):
+            if mint_state.get("wait_timeout"):
+                mint_state["wait_timeout"] = False
+                raise subprocess.TimeoutExpired(cmd="opencode", timeout=timeout or 5)
             return 0
 
         def kill(self):
-            mint_state["terminated"] += 1
+            mint_state["killed"] += 1
 
     class _FakeResp:
         def __init__(self, body):
@@ -1779,8 +1790,16 @@ def selftest() -> int:
         if req.get_method() == "POST":
             mint_state["posts"].append(json.loads(req.data.decode()))
             if mint_state["fail_post"]:
-                raise urllib.error.HTTPError(req.full_url, 500, "boom", hdrs=None, fp=io.BytesIO(b"server boom"))
+                pw = mint_state["popen"][-1][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
+                token = base64.b64encode(f"opencode:{pw}".encode()).decode()
+                raise urllib.error.HTTPError(req.full_url, 500, "boom", hdrs=None,
+                                            fp=io.BytesIO(f"boom {pw} {token}".encode()))
+            if mint_state.get("post_body"):
+                return _FakeResp(mint_state["post_body"])
             return _FakeResp(b'{"data":{"id":"ses_fake"}}')
+        if "/openapi.json" in (req.full_url or ""):
+            title = "foreign" if mint_state.get("bad_identity") else "opencode HttpApi"
+            return _FakeResp(json.dumps({"info": {"title": title}}).encode())
         return _FakeResp(b'{"data":[]}')
 
     mint_real = _cap((subprocess, "Popen"), (urllib.request, "urlopen"))
@@ -1793,24 +1812,82 @@ def selftest() -> int:
         auth_ok = bool(pw_used) and all(
             v == "Basic " + base64.b64encode(f"opencode:{pw_used}".encode()).decode() for v in auth_vals)
         popen_cmd = mint_state["popen"][0][0]
+        popen_kw = mint_state["popen"][0][1]
         check("cleanstart: mint-unit POST body shape (incl #variant), env-password auth, serve terminated",
               sid_mint == "ses_fake"
               and mint_state["posts"] == [{"title": "worker-ordofix", "agent": "worker",
                                             "model": {"id": "modx", "providerID": "prov", "variant": "fast"}}]
-              and auth_ok and mint_state["terminated"] >= 1
+              and auth_ok and mint_state["terminated"] >= 1 and mint_state["killed"] == 0
+              and popen_kw.get("stdin") is subprocess.DEVNULL and popen_kw.get("stdout") is subprocess.DEVNULL
+              and popen_kw.get("stderr") is subprocess.DEVNULL and popen_kw.get("cwd") == Path("/tmp")
               and popen_cmd[:4] == ["opencode", "serve", "--hostname", "127.0.0.1"] and popen_cmd[5].isdigit(),
-              f"posts={mint_state['posts']} auth_ok={auth_ok} term={mint_state['terminated']} popen={popen_cmd}")
+              f"posts={mint_state['posts']} auth_ok={auth_ok} term={mint_state['terminated']} "
+              f"killed={mint_state['killed']} kw={ {k: popen_kw.get(k) for k in ('stdin', 'stdout', 'stderr', 'cwd')} } "
+              f"popen={popen_cmd}")
         mint_state["fail_post"] = True
         mint_state["terminated"] = 0
+        mint_state["killed"] = 0
         mint_err = None
         try:
             spawn.create_session("worker", "prov/modx", "worker-ordofix")
         except paths.OrqError as error:
             mint_err = str(error)
         pw2 = mint_state["popen"][-1][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
+        token2 = base64.b64encode(f"opencode:{pw2}".encode()).decode() if pw2 else ""
         check("cleanstart: mint POST failure -> scrubbed OrqError, serve terminated in finally",
-              mint_err is not None and pw2 not in mint_err and mint_state["terminated"] >= 1,
-              f"err={mint_err!r} term={mint_state['terminated']}")
+              mint_err is not None and pw2 and pw2 not in mint_err and token2 and token2 not in mint_err
+              and ("Basic " + token2) not in mint_err and mint_state["terminated"] >= 1,
+              f"err={mint_err!r} term={mint_state['terminated']} killed={mint_state['killed']}")
+        mint_state["fail_post"] = False
+        mint_state["poll_exit_procs"] = 1
+        popen_n, post_n = len(mint_state["popen"]), len(mint_state["posts"])
+        sid_poll = spawn.create_session("worker", "prov/modx", "worker-ordofix")
+        check("cleanstart: mint poll-exit on first attempt retries and succeeds on next",
+              sid_poll == "ses_fake" and len(mint_state["popen"]) == popen_n + 2
+              and len(mint_state["posts"]) == post_n + 1,
+              f"sid={sid_poll!r} popen={len(mint_state['popen'])} posts={len(mint_state['posts'])}")
+        popen_n = len(mint_state["popen"])
+        model_errs = []
+        for bad_model in ("badmodel", "prov/mod#", "x" * 300):
+            try:
+                spawn.create_session("worker", bad_model, "worker-ordofix")
+            except paths.OrqError as error:
+                model_errs.append(str(error))
+        check("cleanstart: mint malformed model (no slash/trailing #/long) refused scrubbed before Popen",
+              len(model_errs) == 3 and len(mint_state["popen"]) == popen_n
+              and all(len(e) <= 280 for e in model_errs),
+              f"errors={model_errs!r}")
+        data_errs = []
+        term_n = mint_state["terminated"]
+        for bad_body in (b'{"data":"nope"}', b'{"data":{"id":123}}', b'["x"]'):
+            mint_state["post_body"] = bad_body
+            try:
+                spawn.create_session("worker", "prov/modx", "worker-ordofix")
+            except paths.OrqError as error:
+                data_errs.append(str(error))
+        mint_state["post_body"] = None
+        check("cleanstart: mint malformed data/non-str sid/non-dict response -> scrubbed OrqError",
+              len(data_errs) == 3 and mint_state["terminated"] >= term_n + 3,
+              f"errors={data_errs!r} term={mint_state['terminated']}")
+        mint_state["bad_identity"] = True
+        popen_n, post_n = len(mint_state["popen"]), len(mint_state["posts"])
+        identity_err = None
+        try:
+            spawn.create_session("worker", "prov/modx", "worker-ordofix")
+        except paths.OrqError as error:
+            identity_err = str(error)
+        mint_state["bad_identity"] = False
+        check("cleanstart: mint foreign serve identity probe -> no POST, not-ready OrqError",
+              identity_err is not None and len(mint_state["posts"]) == post_n
+              and len(mint_state["popen"]) == popen_n + 3,
+              f"err={identity_err!r} popen={len(mint_state['popen'])} posts={len(mint_state['posts'])}")
+        mint_state["terminate_raises"] = True
+        mint_state["wait_timeout"] = True
+        term_n, killed_n = mint_state["terminated"], mint_state["killed"]
+        sid_kill = spawn.create_session("worker", "prov/modx", "worker-ordofix")
+        check("cleanstart: mint terminate-raises + wait-timeout -> kill attempted, session returned",
+              sid_kill == "ses_fake" and mint_state["terminated"] > term_n and mint_state["killed"] > killed_n,
+              f"sid={sid_kill!r} term={mint_state['terminated']} killed={mint_state['killed']}")
     finally:
         _uncap(mint_real)
 

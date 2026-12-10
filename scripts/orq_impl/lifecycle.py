@@ -6,6 +6,7 @@ at call time; live_session_ids stays bare, imported from prune.
 from __future__ import annotations
 
 import re
+import sys
 
 from . import paths, registry, spawn
 from .prune import live_session_ids
@@ -31,7 +32,7 @@ def cmd_fresh(args) -> int:
         try:
             paths.delete_session({"id": sid, "directory": row.get("cwd")})
         except Exception:
-            pass
+            print(f"warning: failed to delete new session {sid} after attach failure", file=sys.stderr)
         raise
     print(f"reset {name} -> new session, pane {row['pane_id']}")
 
