@@ -1671,6 +1671,8 @@ class Watcher:
         # at start and appended in-memory as settles flush (P1-13 rows).
         self.hold_samples: list[float] = []
         self.quiet_ms = QUIET
+        # Bounded turn-proof poll after a clean prompt (dispatch working-wait scale).
+        self.proof_wait_s = 6.0
         self.panes: dict[str, dict] = {}
         self.allow = allow if allow is not None else read_allow(pane)
         self.sock: socket.socket | None = None
@@ -1761,7 +1763,9 @@ class Watcher:
             # appends children to the list of the spawner, never the spawner
             # itself. Filtering it out here made tick() read its permanent
             # absence as death and exit ~60s after any list rewrite.
-            if self.allow and pane_id not in self.allow and pane_id != self.pane:
+            # Empty allow admits nobody but self: an emptied list file must
+            # not widen this watcher to every named workspace pane.
+            if pane_id not in self.allow and pane_id != self.pane:
                 continue
             name = agent.get("name") or ""
             present[pane_id] = {
@@ -1780,7 +1784,7 @@ class Watcher:
         for pid, entry in self.panes.items():
             if pid in present:
                 continue  # present wins below
-            if self.allow and pid not in self.allow and pid != self.pane:
+            if pid not in self.allow and pid != self.pane:
                 continue
             self.absent[pid] = self.absent.get(pid, 0) + 1
             if self.absent[pid] <= ABSENT_TICKS:
@@ -1978,7 +1982,10 @@ class Watcher:
         self._save_state()
 
     def watched_ids(self) -> list[str]:
-        return sorted(pid for pid, entry in self.panes.items() if entry["named"] and pid != self.pane)
+        # Re-check allow here too: panes admitted before the list emptied
+        # must stop being subscribed even if _refresh has not dropped them.
+        return sorted(pid for pid, entry in self.panes.items()
+                      if entry["named"] and pid != self.pane and pid in self.allow)
 
     # -- report files --------------------------------------------------------
 
@@ -1990,14 +1997,16 @@ class Watcher:
             return None
         try:
             with path.open(errors="replace") as handle:
-                text = handle.read(4096)
+                # Bounded head window: 16 KiB / 40 lines, so a head:/worktree:
+                # line after the opening lines is still found.
+                text = handle.read(16384)
         except OSError:
             return {"path": path, "bytes": stat.st_size, "mtime": stat.st_mtime_ns, "head": ""}
         return {
             "path": path,
             "bytes": stat.st_size,
             "mtime": stat.st_mtime_ns,
-            "head": "\n".join(text.split("\n")[:10]),
+            "head": "\n".join(text.split("\n")[:40]),
         }
 
     def fresh_report(self, name: str) -> dict | None:
@@ -2057,7 +2066,7 @@ class Watcher:
             break
         commit_hash = ""
         worktree = ""
-        for line in lines[:6]:
+        for line in lines:  # whole bounded head, not only the opening lines
             if not commit_hash:
                 match = re.search(r"\b(?:HEAD|commit)\b\s*(?:[:=\-]\s*)?([0-9a-fA-F]{7,40})(?![0-9A-Za-z])", line, re.I)
                 if match:
@@ -2119,14 +2128,63 @@ class Watcher:
     # -- delivery ------------------------------------------------------------
 
     def _deliver(self, message: str) -> bool:
+        # Deferral is delivery, not holding: a working own pane cannot take
+        # this as a new turn yet, so return False and let flush/outbox retry
+        # it when the pane next idles. Blocked settles still flush at once.
+        own = self.panes.get(self.pane) or {}
+        if own.get("status") == "working":
+            log(f"delivery deferred: own pane {self.pane} working", self.pane)
+            return False
+        before_status = own.get("status")
+        own_name = own.get("name") or self.pane
+        try:
+            before_seq = self.read_seq(own_name)
+        except (OrqError, KeyError, TypeError):
+            before_seq = None
+
+        def turn_observed() -> bool:
+            try:
+                seq = self.read_seq(own_name)
+            except (OrqError, KeyError, TypeError):
+                seq = None
+            if before_seq is not None and seq is not None and seq > before_seq:
+                return True
+            try:
+                self.refresh()
+            except (OrqError, KeyError, TypeError):
+                pass
+            status = (self.panes.get(self.pane) or {}).get("status")
+            if not status:
+                return False
+            return status == "working" if not before_status else status != before_status
+
         error = ""
         for attempt in (1, 2):
             try:
                 proc = run(["herdr", "agent", "prompt", self.pane, message], timeout=120)
-                if proc.returncode == 0:
-                    log(f"prompted {self.pane} ({len(message)}B)", self.pane)
-                    return True
-                error = (proc.stderr or proc.stdout).strip()[:300]
+                try:
+                    answer = json.loads(proc.stdout) if proc.stdout else {}
+                except json.JSONDecodeError:
+                    answer = {}
+                if not isinstance(answer, dict):
+                    answer = {}
+                envelope_error = answer.get("error")
+                if proc.returncode == 0 and not envelope_error:
+                    deadline = time.monotonic() + getattr(self, "proof_wait_s", 6.0)
+                    while True:
+                        if turn_observed():
+                            log(f"prompted {self.pane} ({len(message)}B)", self.pane)
+                            return True
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(0.5, remaining))
+                    # Unproven: no second prompt here; the outbox retry may
+                    # re-prompt later (at-least-once, see report).
+                    log(f"prompt unproven: no turn observed for {self.pane}", self.pane)
+                    return False
+                detail = envelope_error.get("message") if isinstance(envelope_error, dict) else envelope_error
+                error = str(detail or (proc.stderr or proc.stdout).strip())[:300]
             except (OrqError, subprocess.SubprocessError) as caught:
                 error = str(caught)[:300]
             if attempt == 1:
@@ -3198,6 +3256,9 @@ def selftest() -> int:
 
     def seed(pane_id: str, name: str, status: str) -> None:
         watcher.panes[pane_id] = {"name": name, "status": status, "named": True}
+        # Seeded panes are explicitly allowed: empty allow now admits nobody.
+        if pane_id not in watcher.allow:
+            watcher.allow.append(pane_id)
 
     def wait(seconds: float) -> None:
         time.sleep(seconds)
@@ -3571,6 +3632,7 @@ def selftest() -> int:
     restarted.deliver = lambda message: sent2.append(message)
 
     def landed() -> None:
+        restarted.allow = ["w9:pZ"]  # explicitly allowed, not empty=all
         restarted.panes = {"w9:pZ": {"name": "worker-restart", "status": "idle", "named": True}}
 
     restarted.refresh = landed
@@ -3634,7 +3696,8 @@ def selftest() -> int:
     # restarted watcher fires restored pending exactly once, only if the child
     # is still settled at the seq stored at enqueue.
     def fake_watcher(label: str, seq_map: dict, snap_panes: dict, fresh: bool = True):
-        w = Watcher(pane, "", allow=[])
+        # Snapshot panes are explicitly allowed: empty allow admits nobody.
+        w = Watcher(pane, "", allow=list(snap_panes))
         w.state_path = TMP / f"herdr-watch-state.selftest-{label}.json"
         if fresh:
             w.state_path.unlink(missing_ok=True)
@@ -4803,6 +4866,7 @@ def selftest() -> int:
               f"closed={closed} deleted={sstate['deleted']} allow={allow_left}")
 
         s_setup(ok=True)
+        list_file("w9:pSibling").write_text("w9:pStay\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc_spawn_ok = main(["spawn", "worker", "ordofix"])
@@ -4810,6 +4874,7 @@ def selftest() -> int:
         check("spawn success control: registry-ok prints spawned, watcher ensured, pane allowed",
               rc_spawn_ok == 0 and "spawned worker-ordofix pane=w9:pNew" in out.getvalue()
               and sstate["watched"] == ["w9:pOwn"] and read_allow("w9:pOwn") == ["w9:pNew"]
+              and read_allow("w9:pSibling") == ["w9:pStay"]
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
               f"rc={rc_spawn_ok} out={out.getvalue().strip()!r} reg={reg}")
@@ -5884,6 +5949,136 @@ def selftest() -> int:
           f"manual_scoped={sorted(manual_scoped38)} sweep_scoped={sorted(sweep_scoped38)} "
           f"manual_global={sorted(manual_global38)} sweep_global={sorted(sweep_global38)} "
           f"captured={[(c.workspace, c.all_workspaces) for c in captured38]}")
+
+    # 39. wakefix D1: two-watcher scoping. Empty allow admits/subscribes to
+    # nobody but self; a non-empty allow is unchanged. (Spawn appends only
+    # to the spawner's list: see the extended spawn check in section 26.)
+    wf_agents = [
+        {"pane_id": "w9:wfA", "name": "foreman-wfa", "agent_status": "idle", "workspace_id": "w9"},
+        {"pane_id": "w9:wfA1", "name": "worker-wfa", "agent_status": "working", "workspace_id": "w9"},
+        {"pane_id": "w9:sib1", "name": "worker-sib", "agent_status": "working", "workspace_id": "w9"},
+        {"pane_id": "w9:wfB", "name": "foreman-wfb", "agent_status": "idle", "workspace_id": "w9"},
+        {"pane_id": "w9:wfB1", "name": "worker-wfb", "agent_status": "working", "workspace_id": "w9"},
+    ]
+    wf_real_herdr = globals()["herdr_json"]
+    globals()["herdr_json"] = lambda *a, **k: {"result": {"snapshot": {"agents": wf_agents}}}
+    try:
+        wf_a = Watcher("w9:wfA", "w9", allow=["w9:wfA1"])
+        wf_a.state_path = TMP / "herdr-watch-state.selftest-wakefix-a.json"
+        wf_a.refresh()
+        check("wakefix D1: non-empty allow admits only listed child + self",
+              sorted(wf_a.panes) == ["w9:wfA", "w9:wfA1"] and wf_a.watched_ids() == ["w9:wfA1"],
+              f"panes={sorted(wf_a.panes)} watched={wf_a.watched_ids()}")
+        wf_b = Watcher("w9:wfB", "w9", allow=[])
+        wf_b.state_path = TMP / "herdr-watch-state.selftest-wakefix-b.json"
+        wf_b.refresh()
+        check("wakefix D1: empty allow admits/subscribes to no sibling panes",
+              sorted(wf_b.panes) == ["w9:wfB"] and wf_b.watched_ids() == [],
+              f"panes={sorted(wf_b.panes)} watched={wf_b.watched_ids()}")
+        wf_b.panes["w9:sib1"] = {"name": "worker-sib", "status": "working", "named": True}
+        check("wakefix D1: watched_ids re-checks allow (stale sibling not subscribed)",
+              wf_b.watched_ids() == [], f"watched={wf_b.watched_ids()}")
+    finally:
+        globals()["herdr_json"] = wf_real_herdr
+
+    # 39b. wakefix D2: announced only after a proved delivery. A working own
+    # pane defers unannounced to the outbox; idle + seq proof announces once;
+    # status transition also proves; error envelope / no proof do not.
+    wf_d = Watcher("w9:wfD", "", allow=["w9:wfD1"])
+    wf_d.state_path = TMP / "herdr-watch-state.selftest-wakefix-d.json"
+    wf_d.state_path.unlink(missing_ok=True)
+    wf_d.inbox_path = TMP / "wake-inbox.selftest-wakefix-d.md"
+    wf_d.inbox_path.unlink(missing_ok=True)
+    wf_d.meter_path = TMP / "meter.selftest-wakefix-d.jsonl"
+    wf_d.meter_path.unlink(missing_ok=True)
+    wf_d.proof_wait_s = 0.3
+    wf_seq = {"foreman-wfd": 10}
+    wf_d.read_seq = lambda name: wf_seq.get(name)
+    wf_d.refresh = lambda: None
+    wf_d.panes = {"w9:wfD": {"name": "foreman-wfd", "status": "working", "named": True},
+                  "w9:wfD1": {"name": "worker-wfd", "status": "idle", "named": True}}
+    wf_prompts: list = []
+    wf_mode = {"kind": "ok"}
+
+    def wf_run(cmd, timeout=60, cwd=None):
+        wf_prompts.append(list(cmd))
+        if wf_mode["kind"] == "error":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"error": {"message": "agent_blocked"}}', stderr="")
+        if wf_mode["kind"] == "seq":
+            wf_seq["foreman-wfd"] = 11
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout='{"result": {"agent": {"pane_id": "w9:wfD"}}}', stderr="")
+
+    wf_real_run = globals()["run"]
+    globals()["run"] = wf_run
+    wf_d.deliver = wf_d._deliver
+    (OUT / "worker-wfd.md").write_text("status: done\nDid the wakefix delivery work.\n")
+    wf_d.enqueue("worker-wfd", "done")  # buffered: own pane working
+    wf_d.flush()  # hold-expiry attempt while own pane still working
+    check("wakefix D2: busy target stays unannounced + queued, no prompt sent",
+          not wf_prompts and "worker-wfd" not in wf_d.announced and len(wf_d.outbox) == 1,
+          f"prompts={len(wf_prompts)} outbox={len(wf_d.outbox)} announced={wf_d.announced}")
+    wf_mode["kind"] = "seq"
+    wf_d.panes["w9:wfD"]["status"] = "idle"
+    if wf_d.outbox:
+        wf_d.outbox[0]["next"] = 0.0
+    wf_d.drain_outbox()
+    check("wakefix D2: idle delivery with seq proof announces exactly once",
+          len(wf_prompts) == 1 and not wf_d.outbox
+          and wf_d.announced.get("worker-wfd") == wf_d.report_head("worker-wfd")["mtime"],
+          f"prompts={len(wf_prompts)} announced={wf_d.announced}")
+    wf_mode["kind"] = "ok"
+    wf_d.refresh = lambda: wf_d.panes["w9:wfD"].update(status="working")
+    wf_before = len(wf_prompts)
+    wf_status_ok = wf_d._deliver("wake status proof")
+    check("wakefix D2: clean prompt with status-transition proof delivers",
+          wf_status_ok is True and len(wf_prompts) == wf_before + 1,
+          f"ok={wf_status_ok} prompts={len(wf_prompts) - wf_before}")
+    wf_d.panes["w9:wfD"]["status"] = "idle"
+    wf_mode["kind"] = "error"
+    wf_before = len(wf_prompts)
+    wf_error_ok = wf_d._deliver("wake error")
+    check("wakefix D2: prompt error-envelope fails (existing 2-attempt policy)",
+          wf_error_ok is False and len(wf_prompts) == wf_before + 2,
+          f"ok={wf_error_ok} prompts={len(wf_prompts) - wf_before}")
+    wf_mode["kind"] = "ok"
+    wf_d.refresh = lambda: None
+    wf_d.panes["w9:wfD"]["status"] = "idle"
+    wf_before = len(wf_prompts)
+    wf_unproven_ok = wf_d._deliver("wake unproven")
+    check("wakefix D2: clean prompt without turn proof is not delivered, one prompt",
+          wf_unproven_ok is False and len(wf_prompts) == wf_before + 1,
+          f"ok={wf_unproven_ok} prompts={len(wf_prompts) - wf_before}")
+    globals()["run"] = wf_real_run
+    (OUT / "worker-wfd.md").unlink(missing_ok=True)
+    wf_d.state_path.unlink(missing_ok=True)
+    wf_d.inbox_path.unlink(missing_ok=True)
+    wf_d.meter_path.unlink(missing_ok=True)
+
+    # 39c. wakefix D3: verdict-first report never invents status:blocked;
+    # HEAD at line 14 (past the old windows) is found in the bounded head.
+    wf_hash = "abcdef0123456789abcdef0123456789abcdef01"
+    wf_lines = (["verdict: blocked - apply 1 score correction before overall"]
+                + [f"detail line {index}" for index in range(2, 14)]
+                + [f"HEAD: {wf_hash}", "worktree: /tmp/opencode/wakefix-fixture"])
+    (OUT / "worker-wf-verdict.md").write_text("\n".join(wf_lines) + "\n")
+    wf_verdict_msg, _wf_verdict_announced = wf_d.compose_wake("worker-wf-verdict", "done")
+    check("wakefix D3: verdict-first keeps event status + verdict summary, finds late head/worktree",
+          "status: blocked" not in wf_verdict_msg
+          and "status: done" in wf_verdict_msg
+          and "summary: verdict: blocked - apply 1 score correction before overall" in wf_verdict_msg
+          and f"head: {wf_hash}" in wf_verdict_msg
+          and "worktree: /tmp/opencode/wakefix-fixture" in wf_verdict_msg,
+          wf_verdict_msg.replace("\n", " | "))
+    (OUT / "worker-wf-verdict.md").unlink(missing_ok=True)
+    (OUT / "worker-wf-missing.md").unlink(missing_ok=True)
+    wf_missing_msg, wf_missing_announced = wf_d.compose_wake("worker-wf-missing", "done")
+    check("wakefix D3: missing report still safe (status only, nothing announced)",
+          wf_missing_msg.split("\n") == [
+              f"[herdr event] worker-wf-missing done - report {OUT / 'worker-wf-missing.md'}",
+              "status: done"]
+          and not wf_missing_announced, repr(wf_missing_msg))
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
