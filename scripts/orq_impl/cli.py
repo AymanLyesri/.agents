@@ -13,7 +13,7 @@ import argparse
 import os
 import sys
 
-from . import brief_dispatch, paths, prune, registry, spawn, status_doctor, verify, watcher
+from . import brief_dispatch, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,13 +42,13 @@ def main(argv: list[str] | None = None) -> int:
     fresh.add_argument("role", choices=[role for role in paths.ROLES if role != "foreman"])
     fresh.add_argument("slug")
     fresh.add_argument("--keep-old", action="store_true", help="leave the previous session on disk")
-    fresh.set_defaults(func=prune.cmd_fresh)
+    fresh.set_defaults(func=lifecycle.cmd_fresh)
 
     retire = sub.add_parser("retire", help="close a family's panes, delete its sessions")
     retire.add_argument("target", help="slug, or one agent name")
     retire.add_argument("--force", action="store_true")
     retire.add_argument("--keep-sessions", action="store_true", help="leave the transcripts behind")
-    retire.set_defaults(func=prune.cmd_retire)
+    retire.set_defaults(func=lifecycle.cmd_retire)
 
     prune_p = sub.add_parser("prune", help="sweep dead agent sessions and stale pane ids")
     prune_p.add_argument("--apply", action="store_true", help="delete, do not just report")
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     pack.add_argument("slug")
     pack.add_argument("rev", nargs="?", default="HEAD")
     pack.add_argument("--repo", default=os.getcwd())
-    pack.set_defaults(func=prune.cmd_reviewpack)
+    pack.set_defaults(func=reviewpack.cmd_reviewpack)
 
     watch = sub.add_parser("watch", help="the event watcher (daemon)")
     watch.add_argument("--pane")

@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import brief_dispatch, cli, lean, paths, prune, registry, spawn, status_doctor, verify, watcher as watcher_mod
+from . import brief_dispatch, cli, lean, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher as watcher_mod
 
 
 def _cap(*pairs):
@@ -1714,7 +1714,7 @@ def selftest() -> int:
         (pack_repo / "big.txt").write_text("y" * (50 * 1024 + 100))
         (pack_repo / "target" / "excluded.txt").write_text("excluded-secret\n")
         paths.REVIEWS = pack_out
-        rc_pack, _pack_out = _capout(lambda: prune.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD")))
+        rc_pack, _pack_out = _capout(lambda: reviewpack.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="ordofix", rev="HEAD")))
         pack_text = (pack_out / "ordofix.md").read_text()
         check("reviewpack (new): untracked text present, binary skipped, >50KiB truncated marker",
               rc_pack == 0 and "hello new file" in pack_text
@@ -1730,7 +1730,7 @@ def selftest() -> int:
               "target paths leaked into pack")
         pack_slug_err = None
         try:
-            prune.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="BAD SLUG!", rev="HEAD"))
+            reviewpack.cmd_reviewpack(argparse.Namespace(repo=str(pack_repo), slug="BAD SLUG!", rev="HEAD"))
         except paths.OrqError as error:
             pack_slug_err = str(error)
         check("reviewpack (new): invalid slug refused by validate_slug before work",
@@ -1747,7 +1747,7 @@ def selftest() -> int:
     #     All closes are stubbed `run` calls: zero real pane operations.
     retire_real = _cap((paths, "refuse_leaf"), (paths, "agent_rows"), (paths, "self_pane"),
                        (paths, "self_ws"), (paths, "list_file"), (paths, "run"),
-                       (prune, "live_session_ids"), (paths, "delete_session"),
+                       (lifecycle, "live_session_ids"), (paths, "delete_session"),
                        (registry, "registry_update"), (spawn, "role_model"))
     retire_tmp = paths.TMP / "selftest-retire-tmp"
     allow_path = retire_tmp / "allow.txt"
@@ -1769,19 +1769,19 @@ def selftest() -> int:
               (paths, "agent_rows", lambda ws=None: [dict(r) for r in rstate["rows"]]),
               (paths, "self_pane", lambda: "w9:pSelf"), (paths, "self_ws", lambda: "ws-a"),
               (paths, "list_file", lambda pane: allow_path), (paths, "run", retire_run),
-              (prune, "live_session_ids", lambda: set(rstate["live"])),
+              (lifecycle, "live_session_ids", lambda: set(rstate["live"])),
               (paths, "delete_session", lambda s: rstate["delete"].append(s.get("id")) or True),
               (registry, "registry_update", retire_registry), (spawn, "role_model", lambda role: "stub-model")])
         retire_args = argparse.Namespace(target="ordofix", force=False, keep_sessions=False)
         retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
                       _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        rc_retire, retire_text = _capout(lambda: prune.cmd_retire(retire_args))
+        rc_retire, retire_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
         fresh_err = None
         retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad", "blocked")])
         rstate["close"] = []
         try:
-            prune.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
+            lifecycle.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
         except paths.OrqError as error:
             fresh_err = str(error)
         check("retire exit1 on failed close; fresh refuses blocked",
@@ -1796,7 +1796,7 @@ def selftest() -> int:
         retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
                       _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        rc_retire2, _t2 = _capout(lambda: prune.cmd_retire(retire_args))
+        rc_retire2, _t2 = _capout(lambda: lifecycle.cmd_retire(retire_args))
         check("retire failed close (new): all targets attempted, still-live session kept, closed session deleted",
               rc_retire2 == 1 and [c[-1] for c in rstate["close"]] == ["w9:pBad", "w9:pOk"]
               and rstate["delete"] == ["sid-ok"],
@@ -1807,7 +1807,7 @@ def selftest() -> int:
         retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
                       _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
                      close_rc={"w9:pBad": 3}, live={"sid-bad"})
-        rc_b3, _b3_text = _capout(lambda: prune.cmd_retire(retire_args))
+        rc_b3, _b3_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
         registry.registry_update = retire_registry
         _b3_allow = allow_path.read_text().splitlines()
         check("retire failed-close keeps allow+unretired (stubbed closes) (B-3)",
@@ -1816,13 +1816,13 @@ def selftest() -> int:
               and "failed to close:" in _b3_text and "-> retired" not in _b3_text,
               f"rc={rc_b3} allow={_b3_allow} reg={_b3_reg} out={_b3_text!r}")
         retire_setup([_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
-        rc_retire_ok, out_text = _capout(lambda: prune.cmd_retire(retire_args))
+        rc_retire_ok, out_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
         check("retire all-close-ok control (new): exit 0, no failed listing",
               rc_retire_ok == 0 and "failed to close:" not in out_text
               and rstate["delete"] == ["sid-ok"],
               f"rc={rc_retire_ok} out={out_text!r}")
         retire_setup([_row("worker-ordofix", "w9:pBlocked", "sid-x", "blocked")])
-        rc_retire_busy, out_text = _capout(lambda: prune.cmd_retire(retire_args))
+        rc_retire_busy, out_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
         check("retire busy/blocked refusal intact first (new): exit 1, zero closes attempted",
               rc_retire_busy == 1 and rstate["close"] == []
               and "still working or blocked" in out_text,
@@ -2517,7 +2517,7 @@ def selftest() -> int:
                       and any("[w9:pSelf] subscribed to" in line for line in tail_lines)
                       and paths._tail_lines(tail_fixture, 0) == [])
     _src36 = (Path(__file__).resolve().parent / "status_doctor.py").read_text()
-    _doctor_seg = _src36[_src36.index("def cmd_doctor"):_src36.index("def shutil_which")]
+    _doctor_seg = _src36[_src36.index("def cmd_doctor"):]
     tail_grep_ok = "LOG.read_text" not in _doctor_seg and "paths._tail_lines(paths.LOG" in _doctor_seg
 
     tail_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
