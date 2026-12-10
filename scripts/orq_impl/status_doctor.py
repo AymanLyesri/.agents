@@ -31,7 +31,7 @@ def cmd_status(_args) -> int:
         print("watcher: not running  -> orq watch --restart")
 
     # Single snapshot: fetch once unscoped, partition locally by workspace.
-    all_rows = [row for row in spawn.agent_rows() if isinstance(row, dict)]
+    all_rows = [row for row in paths.agent_rows() if isinstance(row, dict)]
     rows = [row for row in all_rows if not ws or row.get("workspace_id") == ws]
     others = [row for row in all_rows if ws and row.get("workspace_id") != ws]
     listed = set(paths.read_allow(pane)) if pane else set()
@@ -169,7 +169,7 @@ def cmd_doctor(_args) -> int:
     try:
         reg = registry.load_registry()
         check(True, f"registry parses ({len(reg)} records)")
-        live = {row["name"] for row in spawn.agent_rows(ws or None)}
+        live = {row["name"] for row in paths.agent_rows(ws or None)}
         lingering = [
             slug for slug, record in reg.items()
             if record.get("stage") in ("planning", "working", "review")
@@ -188,7 +188,7 @@ def cmd_doctor(_args) -> int:
             watcher_ok = bool(pid and paths.pid_alive(pid))
             watcher_label = f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart"
         try:
-            caller = spawn.caller_role()
+            caller = paths.caller_role()
         except (paths.OrqError, subprocess.SubprocessError) as error:
             warn(False, f"caller role lookup ({error})")
             caller = None
@@ -200,7 +200,7 @@ def cmd_doctor(_args) -> int:
             warn(watcher_ok, watcher_label)
         allow = paths.read_allow(pane)
         try:
-            live_panes = {row["pane_id"] for row in spawn.agent_rows()}
+            live_panes = {row["pane_id"] for row in paths.agent_rows()}
         except (paths.OrqError, subprocess.SubprocessError) as error:
             warn(False, f"watch list live panes ({error})")
         else:

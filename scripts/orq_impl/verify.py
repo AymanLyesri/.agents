@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import paths, registry, spawn
+from . import paths, registry
 
 VERIFY_DEFAULT_TIMEOUT_S = 600
 VERIFY_KILL_GRACE_S = 2  # SIGTERM to the verify process group, then SIGKILL after this grace
@@ -60,7 +60,7 @@ def _timeout_arg(text: str) -> int:
 
 
 def cmd_verify(args) -> int:
-    spawn.refuse_leaf("run verify")
+    paths.refuse_leaf("run verify")
     registry.validate_slug(args.slug)
     data = registry.load_registry()
     if args.slug not in data:

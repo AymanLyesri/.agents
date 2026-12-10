@@ -12,9 +12,8 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
-from . import paths, spawn
+from . import paths
 
 
 # Canonical stages, SKILL.md:86-87: planning -> working -> review ->
@@ -114,7 +113,7 @@ def git_dirty(worktree) -> bool:
 
 
 def cmd_registry_init(args) -> int:
-    spawn.refuse_leaf("create a registry record")
+    paths.refuse_leaf("create a registry record")
     validate_slug(args.slug)
 
     def mutate(data):
@@ -179,7 +178,7 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
 
 def cmd_registry_set(args) -> int:
     validate_slug(args.slug)
-    spawn.refuse_leaf("set a registry field")
+    paths.refuse_leaf("set a registry field")
     try:
         value = json.loads(args.value)
     except json.JSONDecodeError as error:

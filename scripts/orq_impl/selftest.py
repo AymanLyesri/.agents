@@ -848,10 +848,10 @@ def selftest() -> int:
     gate_repo = paths.TMP / "selftest-gate-repo"
     gate_state = paths.TMP / "tasks.selftest-gate.json"
     real_state = paths.STATE
-    real_refuse = spawn.refuse_leaf
+    real_refuse = paths.refuse_leaf
     try:
         paths.STATE = gate_state
-        spawn.refuse_leaf = lambda *_a, **_k: None
+        paths.refuse_leaf = lambda *_a, **_k: None
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         gate_repo.mkdir(parents=True)
@@ -1082,7 +1082,7 @@ def selftest() -> int:
               f"suffixed={[p.name for p in _suffixed_logs]}")
     finally:
         paths.STATE = real_state
-        spawn.refuse_leaf = real_refuse
+        paths.refuse_leaf = real_refuse
         gate_state.unlink(missing_ok=True)
         shutil.rmtree(gate_repo, ignore_errors=True)
         (paths.OUT / "gatefix.verify.log").unlink(missing_ok=True)
@@ -1136,7 +1136,7 @@ def selftest() -> int:
     _status_real = {
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "load_registry": registry.load_registry,
     }
     try:
@@ -1154,7 +1154,7 @@ def selftest() -> int:
 
         paths.self_pane = lambda: ""
         paths.self_ws = lambda: "w1"
-        spawn.agent_rows = _fake_agent_rows
+        paths.agent_rows = _fake_agent_rows
         registry.load_registry = lambda: {
             "aaa1": {"stage": "working", "agents": {"worker-aaa1": {"role": "worker"}}},
             "bbb2": {"stage": "planning", "agents": {"foreman-bbb2": {"role": "foreman"}}},
@@ -1176,7 +1176,7 @@ def selftest() -> int:
     finally:
         paths.self_pane = _status_real["self_pane"]
         paths.self_ws = _status_real["self_ws"]
-        spawn.agent_rows = _status_real["agent_rows"]
+        paths.agent_rows = _status_real["agent_rows"]
         registry.load_registry = _status_real["load_registry"]
 
     # 22. P0-5: spawn ownership matrix (pure) + gate-first stubs. The pure
@@ -1211,10 +1211,10 @@ def selftest() -> int:
               for leaf in paths.LEAF_ROLES))
 
     spawn_real_globals = {
-        "caller_name": spawn.caller_name,
-        "caller_role": spawn.caller_role,
+        "caller_name": paths.caller_name,
+        "caller_role": paths.caller_role,
         "self_pane": paths.self_pane,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "run": paths.run,
         "herdr_json": paths.herdr_json,
         "require_pane": paths.require_pane,
@@ -1222,11 +1222,11 @@ def selftest() -> int:
     }
     try:
         paths.self_pane = lambda: "w9:pOwn"
-        spawn.agent_rows = lambda *a, **k: [
+        paths.agent_rows = lambda *a, **k: [
             {"pane_id": "w9:pOwn", "name": "foreman-ordofix"},
             {"pane_id": "w9:pOther", "name": "worker-otherfam"}]
         check("caller_name returns full foreman-<slug>; caller_role contract unchanged",
-              spawn.caller_name() == "foreman-ordofix" and spawn.caller_role() == "foreman")
+              paths.caller_name() == "foreman-ordofix" and paths.caller_role() == "foreman")
 
         creates: list = []
 
@@ -1238,9 +1238,9 @@ def selftest() -> int:
             creates.append(a)
             return {"result": {}}
 
-        spawn.caller_name = lambda: "foreman-ordofix"
-        spawn.caller_role = lambda: "foreman"
-        spawn.agent_rows = lambda *a, **k: []
+        paths.caller_name = lambda: "foreman-ordofix"
+        paths.caller_role = lambda: "foreman"
+        paths.agent_rows = lambda *a, **k: []
         paths.run = fake_run
         paths.herdr_json = fake_herdr
         paths.require_pane = lambda: "w9:pOwn"
@@ -1298,10 +1298,10 @@ def selftest() -> int:
               empty_refused is not None and "--model" in empty_refused,
               f"refused={empty_refused!r}")
     finally:
-        spawn.caller_name = spawn_real_globals["caller_name"]
-        spawn.caller_role = spawn_real_globals["caller_role"]
+        paths.caller_name = spawn_real_globals["caller_name"]
+        paths.caller_role = spawn_real_globals["caller_role"]
         paths.self_pane = spawn_real_globals["self_pane"]
-        spawn.agent_rows = spawn_real_globals["agent_rows"]
+        paths.agent_rows = spawn_real_globals["agent_rows"]
         paths.run = spawn_real_globals["run"]
         paths.herdr_json = spawn_real_globals["herdr_json"]
         paths.require_pane = spawn_real_globals["require_pane"]
@@ -1331,14 +1331,14 @@ def selftest() -> int:
           f"scoped={sorted(scoped_orphans)} untouched={scoped_untouched} global={sorted(global_orphans)}")
 
     prune_real = {
-        "refuse_leaf": spawn.refuse_leaf,
+        "refuse_leaf": paths.refuse_leaf,
         "live_session_ids": prune.live_session_ids,
         "session_roots": prune.session_roots,
         "list_sessions": prune.list_sessions,
         "herdr_json": paths.herdr_json,
         "load_registry": registry.load_registry,
         "registry_update": registry.registry_update,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
         "run": paths.run,
@@ -1372,14 +1372,14 @@ def selftest() -> int:
         prune_state.update(snapshot=snapshot, recheck=recheck, close_rc=close_rc or {},
                            close=[], delete=[], calls=0, ws=ws_value)
         prune_tmp.mkdir(parents=True, exist_ok=True)
-        spawn.refuse_leaf = lambda *_a, **_k: None
+        paths.refuse_leaf = lambda *_a, **_k: None
         prune.live_session_ids = lambda: set()
         prune.session_roots = lambda: []
         prune.list_sessions = lambda *_a, **_k: []
         paths.herdr_json = prune_snapshot_agents
         registry.load_registry = lambda: {}
         registry.registry_update = lambda _mut: []
-        spawn.agent_rows = prune_rows
+        paths.agent_rows = prune_rows
         paths.self_pane = lambda: "w9:pSelf"
         paths.self_ws = lambda: prune_state["ws"]
         paths.run = prune_run
@@ -1497,14 +1497,14 @@ def selftest() -> int:
               and captured[1].workspace == "ws-a" and captured[1].all_workspaces is False,
               f"{[(c.workspace, c.all_workspaces) for c in captured]}")
     finally:
-        spawn.refuse_leaf = prune_real["refuse_leaf"]
+        paths.refuse_leaf = prune_real["refuse_leaf"]
         prune.live_session_ids = prune_real["live_session_ids"]
         prune.session_roots = prune_real["session_roots"]
         prune.list_sessions = prune_real["list_sessions"]
         paths.herdr_json = prune_real["herdr_json"]
         registry.load_registry = prune_real["load_registry"]
         registry.registry_update = prune_real["registry_update"]
-        spawn.agent_rows = prune_real["agent_rows"]
+        paths.agent_rows = prune_real["agent_rows"]
         paths.self_pane = prune_real["self_pane"]
         paths.self_ws = prune_real["self_ws"]
         paths.run = prune_real["run"]
@@ -1515,10 +1515,10 @@ def selftest() -> int:
 
     # 24. P1-7: dispatch snapshot/transition + scoped poll + isinstance guard.
     dispatch_real = {
-        "caller_role": spawn.caller_role,
+        "caller_role": paths.caller_role,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "load_registry": registry.load_registry,
         "run": paths.run,
         "BRIEFS": paths.BRIEFS,
@@ -1552,10 +1552,10 @@ def selftest() -> int:
     try:
         dbriefs.mkdir(parents=True, exist_ok=True)
         (dbriefs / "worker-ordofix.md").write_text("brief\n")
-        spawn.caller_role = lambda: None
+        paths.caller_role = lambda: None
         paths.self_pane = lambda: "w9:pSelf"
         paths.self_ws = lambda: "ws-a"
-        spawn.agent_rows = d_rows
+        paths.agent_rows = d_rows
         registry.load_registry = lambda: {"ordofix": {"stage": "working"}}
         paths.run = d_run
         paths.BRIEFS = dbriefs
@@ -1600,10 +1600,10 @@ def selftest() -> int:
               and "AttributeError" not in err.getvalue() and dstate["prompts"] == [],
               f"rc={rc_bad} err={err.getvalue().strip()}")
     finally:
-        spawn.caller_role = dispatch_real["caller_role"]
+        paths.caller_role = dispatch_real["caller_role"]
         paths.self_pane = dispatch_real["self_pane"]
         paths.self_ws = dispatch_real["self_ws"]
-        spawn.agent_rows = dispatch_real["agent_rows"]
+        paths.agent_rows = dispatch_real["agent_rows"]
         registry.load_registry = dispatch_real["load_registry"]
         paths.run = dispatch_real["run"]
         paths.BRIEFS = dispatch_real["BRIEFS"]
@@ -1613,7 +1613,7 @@ def selftest() -> int:
     # 25. P1-8: brief slug/empty exits pre-write, meter caller-only, tmp+replace
     #     overwrite with report-only rotation.
     brief_real = {
-        "caller_role": spawn.caller_role,
+        "caller_role": paths.caller_role,
         "BRIEFS": paths.BRIEFS,
         "OUT": paths.OUT,
         "meter": brief_dispatch.meter,
@@ -1637,7 +1637,7 @@ def selftest() -> int:
         sys.stdin = io.StringIO(body_text)
 
     try:
-        spawn.caller_role = lambda: None
+        paths.caller_role = lambda: None
         paths.BRIEFS = bbriefs
         paths.OUT = bout
         brief_dispatch.meter = lambda body, role: metered.append(body)
@@ -1686,7 +1686,7 @@ def selftest() -> int:
               and sorted(p.name for p in bbriefs.iterdir()) == before_files,
               f"rc={rc_slug} err={err.getvalue().strip()}")
     finally:
-        spawn.caller_role = brief_real["caller_role"]
+        paths.caller_role = brief_real["caller_role"]
         paths.BRIEFS = brief_real["BRIEFS"]
         paths.OUT = brief_real["OUT"]
         brief_dispatch.meter = brief_real["meter"]
@@ -1697,9 +1697,9 @@ def selftest() -> int:
     # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
     #     OrqError exit 1 via main, no "spawned" print; success control.
     spawn9_real = {
-        "caller_role": spawn.caller_role,
-        "caller_name": spawn.caller_name,
-        "agent_rows": spawn.agent_rows,
+        "caller_role": paths.caller_role,
+        "caller_name": paths.caller_name,
+        "agent_rows": paths.agent_rows,
         "role_model": spawn.role_model,
         "require_pane": paths.require_pane,
         "run": paths.run,
@@ -1745,9 +1745,9 @@ def selftest() -> int:
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
-        spawn.caller_role = lambda: None
-        spawn.caller_name = lambda: None
-        spawn.agent_rows = lambda *a, **k: []
+        paths.caller_role = lambda: None
+        paths.caller_name = lambda: None
+        paths.agent_rows = lambda *a, **k: []
         spawn.role_model = lambda role: "stub-model"
         paths.require_pane = lambda: "w9:pOwn"
         paths.run = s_run
@@ -1788,9 +1788,9 @@ def selftest() -> int:
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
               f"rc={rc_spawn_ok} out={out.getvalue().strip()!r} reg={reg}")
     finally:
-        spawn.caller_role = spawn9_real["caller_role"]
-        spawn.caller_name = spawn9_real["caller_name"]
-        spawn.agent_rows = spawn9_real["agent_rows"]
+        paths.caller_role = spawn9_real["caller_role"]
+        paths.caller_name = spawn9_real["caller_name"]
+        paths.agent_rows = spawn9_real["agent_rows"]
         spawn.role_model = spawn9_real["role_model"]
         paths.require_pane = spawn9_real["require_pane"]
         paths.run = spawn9_real["run"]
@@ -1862,8 +1862,8 @@ def selftest() -> int:
     #     busy/blocked refusal intact first; fresh refuses blocked too.
     #     All closes are stubbed `run` calls: zero real pane operations.
     retire_real = {
-        "refuse_leaf": spawn.refuse_leaf,
-        "agent_rows": spawn.agent_rows,
+        "refuse_leaf": paths.refuse_leaf,
+        "agent_rows": paths.agent_rows,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
         "list_file": paths.list_file,
@@ -1896,8 +1896,8 @@ def selftest() -> int:
         return mutate({})
 
     try:
-        spawn.refuse_leaf = lambda *_a, **_k: None
-        spawn.agent_rows = lambda ws=None: [dict(r) for r in rstate["rows"]]
+        paths.refuse_leaf = lambda *_a, **_k: None
+        paths.agent_rows = lambda ws=None: [dict(r) for r in rstate["rows"]]
         paths.self_pane = lambda: "w9:pSelf"
         paths.self_ws = lambda: "ws-a"
         paths.list_file = lambda pane: allow_path
@@ -1972,8 +1972,8 @@ def selftest() -> int:
               and "still working or blocked" in out.getvalue(),
               f"rc={rc_retire_busy} close={rstate['close']}")
     finally:
-        spawn.refuse_leaf = retire_real["refuse_leaf"]
-        spawn.agent_rows = retire_real["agent_rows"]
+        paths.refuse_leaf = retire_real["refuse_leaf"]
+        paths.agent_rows = retire_real["agent_rows"]
         paths.self_pane = retire_real["self_pane"]
         paths.self_ws = retire_real["self_ws"]
         paths.list_file = retire_real["list_file"]
@@ -1989,13 +1989,13 @@ def selftest() -> int:
     #     and per-profile OSError -> FAIL line, doctor completes (stubbed
     #     caller_role/read_pid/agent_rows/AGENTS, restored in finally).
     doctor_real = {
-        "caller_role": spawn.caller_role,
+        "caller_role": paths.caller_role,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
         "read_pid": paths.read_pid,
         "watcher_dead": paths.watcher_dead,
         "pid_alive": paths.pid_alive,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "load_registry": registry.load_registry,
         "read_allow": paths.read_allow,
         "AGENTS": paths.AGENTS,
@@ -2004,7 +2004,7 @@ def selftest() -> int:
 
     def doctor_run_among(role_value):
         out = io.StringIO()
-        spawn.caller_role = lambda: role_value
+        paths.caller_role = lambda: role_value
         with contextlib.redirect_stdout(out):
             rc = status_doctor.cmd_doctor(None)
         text = out.getvalue()
@@ -2018,7 +2018,7 @@ def selftest() -> int:
         paths.read_pid = lambda pane: None
         paths.watcher_dead = lambda pane: None
         paths.pid_alive = lambda pid: False
-        spawn.agent_rows = lambda *a, **k: []
+        paths.agent_rows = lambda *a, **k: []
         registry.load_registry = lambda: {}
         paths.read_allow = lambda pane: []
         _rc_leaf, leaf_text, leaf_fails = doctor_run_among("worker")
@@ -2037,7 +2037,7 @@ def selftest() -> int:
             if _role != "worker":
                 (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub-model\n")
         paths.AGENTS = agents_tmp
-        spawn.caller_role = lambda: "foreman"
+        paths.caller_role = lambda: "foreman"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc_doc = status_doctor.cmd_doctor(None)
@@ -2049,13 +2049,13 @@ def selftest() -> int:
               and isinstance(rc_doc, int),
               f"rc={rc_doc}")
     finally:
-        spawn.caller_role = doctor_real["caller_role"]
+        paths.caller_role = doctor_real["caller_role"]
         paths.self_pane = doctor_real["self_pane"]
         paths.self_ws = doctor_real["self_ws"]
         paths.read_pid = doctor_real["read_pid"]
         paths.watcher_dead = doctor_real["watcher_dead"]
         paths.pid_alive = doctor_real["pid_alive"]
-        spawn.agent_rows = doctor_real["agent_rows"]
+        paths.agent_rows = doctor_real["agent_rows"]
         registry.load_registry = doctor_real["load_registry"]
         paths.read_allow = doctor_real["read_allow"]
         paths.AGENTS = doctor_real["AGENTS"]
@@ -2185,7 +2185,7 @@ def selftest() -> int:
     # unlink; never dies -> no unlink and no second start; foreign pid ->
     # no signal at all, stale pid file unlinked, fresh start ensured.
     restart_real = {
-        "refuse_leaf": spawn.refuse_leaf,
+        "refuse_leaf": paths.refuse_leaf,
         "read_pid": paths.read_pid,
         "pid_alive": paths.pid_alive,
         "ensure_watcher": spawn.ensure_watcher,
@@ -2206,7 +2206,7 @@ def selftest() -> int:
             elif sig == signal.SIGTERM and mode == "dies":
                 rstate["alive"] = False
 
-        spawn.refuse_leaf = lambda *_a, **_k: None
+        paths.refuse_leaf = lambda *_a, **_k: None
         paths.read_pid = lambda pane: 424242
         paths.pid_alive = lambda pid: rstate["alive"]
         paths._pid_is_our_watcher = lambda pid, pane: mode != "foreign"
@@ -2244,7 +2244,7 @@ def selftest() -> int:
               restart_real["_pid_is_our_watcher"](os.getpid(), restart_pane) is False,
               "self pid has no watch token for restart_pane")
     finally:
-        spawn.refuse_leaf = restart_real["refuse_leaf"]
+        paths.refuse_leaf = restart_real["refuse_leaf"]
         paths.read_pid = restart_real["read_pid"]
         paths.pid_alive = restart_real["pid_alive"]
         spawn.ensure_watcher = restart_real["ensure_watcher"]
@@ -2259,7 +2259,7 @@ def selftest() -> int:
     # TMP: foreign pid -> no signal, stale pid file unlinked; verified
     # watcher -> existing SIGTERM stop signalling, pid file unlinked.
     stop_real = {
-        "refuse_leaf": spawn.refuse_leaf,
+        "refuse_leaf": paths.refuse_leaf,
         "read_pid": paths.read_pid,
         "pid_alive": paths.pid_alive,
         "_pid_is_our_watcher": paths._pid_is_our_watcher,
@@ -2278,7 +2278,7 @@ def selftest() -> int:
             if sig == signal.SIGTERM:
                 sstate["alive"] = False
 
-        spawn.refuse_leaf = lambda *_a, **_k: None
+        paths.refuse_leaf = lambda *_a, **_k: None
         paths.read_pid = lambda pane: stop_pid
         paths.pid_alive = lambda pid: sstate["alive"]
         paths._pid_is_our_watcher = lambda pid, pane: mode != "foreign"
@@ -2303,7 +2303,7 @@ def selftest() -> int:
               f"foreign rc={rc_f} sig={st_f['signals']} exists={exists_f} out={out_f.strip()!r}; "
               f"verified rc={rc_v} sig={st_v['signals']} exists={exists_v} out={out_v.strip()!r}")
     finally:
-        spawn.refuse_leaf = stop_real["refuse_leaf"]
+        paths.refuse_leaf = stop_real["refuse_leaf"]
         paths.read_pid = stop_real["read_pid"]
         paths.pid_alive = stop_real["pid_alive"]
         paths._pid_is_our_watcher = stop_real["_pid_is_our_watcher"]
@@ -2760,25 +2760,25 @@ def selftest() -> int:
     tail_grep_ok = "LOG.read_text" not in _doctor_seg and "paths._tail_lines(paths.LOG" in _doctor_seg
 
     tail_real = {
-        "caller_role": spawn.caller_role,
+        "caller_role": paths.caller_role,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
         "read_pid": paths.read_pid,
         "watcher_dead": paths.watcher_dead,
         "pid_alive": paths.pid_alive,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "load_registry": registry.load_registry,
         "read_allow": paths.read_allow,
         "LOG": paths.LOG,
     }
     try:
-        spawn.caller_role = lambda: "worker"
+        paths.caller_role = lambda: "worker"
         paths.self_pane = lambda: "w9:pSelf"
         paths.self_ws = lambda: ""
         paths.read_pid = lambda pane: None
         paths.watcher_dead = lambda pane: None
         paths.pid_alive = lambda pid: False
-        spawn.agent_rows = lambda *a, **k: []
+        paths.agent_rows = lambda *a, **k: []
         registry.load_registry = lambda: {}
         paths.read_allow = lambda pane: []
         paths.LOG = tail_fixture
@@ -2794,13 +2794,13 @@ def selftest() -> int:
         paths.LOG = paths.TMP / "herdr-watch.selftest-tail-missing.log"
         tail_doc_missing = _doctor_tail_run()
     finally:
-        spawn.caller_role = tail_real["caller_role"]
+        paths.caller_role = tail_real["caller_role"]
         paths.self_pane = tail_real["self_pane"]
         paths.self_ws = tail_real["self_ws"]
         paths.read_pid = tail_real["read_pid"]
         paths.watcher_dead = tail_real["watcher_dead"]
         paths.pid_alive = tail_real["pid_alive"]
-        spawn.agent_rows = tail_real["agent_rows"]
+        paths.agent_rows = tail_real["agent_rows"]
         registry.load_registry = tail_real["load_registry"]
         paths.read_allow = tail_real["read_allow"]
         paths.LOG = tail_real["LOG"]
@@ -2834,25 +2834,25 @@ def selftest() -> int:
     shell_mut_hashes, shell_mut_bad = status_doctor._shell_block_state(shell_tmp)
 
     shell_real_globals = {
-        "caller_role": spawn.caller_role,
+        "caller_role": paths.caller_role,
         "self_pane": paths.self_pane,
         "self_ws": paths.self_ws,
         "read_pid": paths.read_pid,
         "watcher_dead": paths.watcher_dead,
         "pid_alive": paths.pid_alive,
-        "agent_rows": spawn.agent_rows,
+        "agent_rows": paths.agent_rows,
         "load_registry": registry.load_registry,
         "read_allow": paths.read_allow,
         "AGENTS": paths.AGENTS,
     }
     try:
-        spawn.caller_role = lambda: "worker"
+        paths.caller_role = lambda: "worker"
         paths.self_pane = lambda: "w9:pSelf"
         paths.self_ws = lambda: ""
         paths.read_pid = lambda pane: None
         paths.watcher_dead = lambda pane: None
         paths.pid_alive = lambda pid: False
-        spawn.agent_rows = lambda *a, **k: []
+        paths.agent_rows = lambda *a, **k: []
         registry.load_registry = lambda: {}
         paths.read_allow = lambda pane: []
         def _doctor_shell_run(agents_root):
@@ -2864,13 +2864,13 @@ def selftest() -> int:
         shell_doc_real = _doctor_shell_run(shell_real_globals["AGENTS"])
         shell_doc_mut = _doctor_shell_run(shell_tmp)
     finally:
-        spawn.caller_role = shell_real_globals["caller_role"]
+        paths.caller_role = shell_real_globals["caller_role"]
         paths.self_pane = shell_real_globals["self_pane"]
         paths.self_ws = shell_real_globals["self_ws"]
         paths.read_pid = shell_real_globals["read_pid"]
         paths.watcher_dead = shell_real_globals["watcher_dead"]
         paths.pid_alive = shell_real_globals["pid_alive"]
-        spawn.agent_rows = shell_real_globals["agent_rows"]
+        paths.agent_rows = shell_real_globals["agent_rows"]
         registry.load_registry = shell_real_globals["load_registry"]
         paths.read_allow = shell_real_globals["read_allow"]
         paths.AGENTS = shell_real_globals["AGENTS"]
@@ -2951,14 +2951,14 @@ def selftest() -> int:
                        and [(c.workspace, c.all_workspaces) for c in captured38]
                        == [("ws-a", False), ("", True)])
     finally:
-        spawn.refuse_leaf = prune_real["refuse_leaf"]
+        paths.refuse_leaf = prune_real["refuse_leaf"]
         prune.live_session_ids = prune_real["live_session_ids"]
         prune.session_roots = prune_real["session_roots"]
         prune.list_sessions = prune_real["list_sessions"]
         paths.herdr_json = prune_real["herdr_json"]
         registry.load_registry = prune_real["load_registry"]
         registry.registry_update = prune_real["registry_update"]
-        spawn.agent_rows = prune_real["agent_rows"]
+        paths.agent_rows = prune_real["agent_rows"]
         paths.self_pane = prune_real["self_pane"]
         paths.self_ws = prune_real["self_ws"]
         paths.run = prune_real["run"]

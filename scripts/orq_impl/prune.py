@@ -22,7 +22,7 @@ from . import paths, registry, spawn
 
 def live_session_ids() -> set[str]:
     ids: set[str] = set()
-    for row in spawn.agent_rows():
+    for row in paths.agent_rows():
         sid = (row.get("agent_session") or {}).get("value")
         if sid:
             ids.add(sid)
@@ -38,7 +38,7 @@ def session_roots() -> list[Path]:
                 roots.add(Path(record["worktree"]))
     except paths.OrqError:
         pass
-    for row in spawn.agent_rows():
+    for row in paths.agent_rows():
         if row.get("cwd"):
             roots.add(Path(row["cwd"]))
     return sorted(root for root in roots if root.is_dir())
@@ -112,7 +112,7 @@ def cmd_prune(args) -> int:
     sessions whose pane is gone, and registry records still marked live with no
     agent behind them. Reports by default; `--apply` acts on the first two.
     """
-    spawn.refuse_leaf("prune the family")
+    paths.refuse_leaf("prune the family")
     # P0-6 scope. The watcher sweep passes `workspace` explicitly in its
     # Namespace ("" = global, as today) and sets `all_workspaces` there too;
     # that explicit setting is the primary mechanism, and the getattr
@@ -166,8 +166,8 @@ def cmd_prune(args) -> int:
         reg = registry.load_registry()
     except paths.OrqError:
         reg = {}
-    live_agents = {row["name"] for row in spawn.agent_rows()}
-    agents = spawn.agent_rows(prune_ws or None)
+    live_agents = {row["name"] for row in paths.agent_rows()}
+    agents = paths.agent_rows(prune_ws or None)
     orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours)
     lingering = [
         slug for slug, record in reg.items()
@@ -244,7 +244,7 @@ def cmd_prune(args) -> int:
             # The candidate snapshot is minutes stale: re-fetch this agent's
             # status immediately before closing, and never close blind.
             try:
-                fresh = next((r for r in spawn.agent_rows() if r.get("name") == row["name"]), None)
+                fresh = next((r for r in paths.agent_rows() if r.get("name") == row["name"]), None)
             except (paths.OrqError, KeyError, TypeError):
                 print(f"  skip close {row['name']}: recheck failed")
                 continue
@@ -328,10 +328,10 @@ def sweep_idle(ws: str = "") -> str:
 
 
 def cmd_fresh(args) -> int:
-    spawn.refuse_leaf("reset an agent")
+    paths.refuse_leaf("reset an agent")
     role, slug = args.role, args.slug
     name = f"{role}-{slug}"
-    rows = {row["name"]: row for row in spawn.agent_rows()}
+    rows = {row["name"]: row for row in paths.agent_rows()}
     row = rows.get(name)
     if not row:
         raise paths.OrqError(f"no such agent: {name} (spawn it instead)")
@@ -369,7 +369,7 @@ def cmd_fresh(args) -> int:
 
 
 def cmd_retire(args) -> int:
-    spawn.refuse_leaf("retire agents")
+    paths.refuse_leaf("retire agents")
     target = args.target
     if any(target.startswith(role + "-") for role in paths.ROLES):
         pattern = re.compile(rf"^{re.escape(target)}$")
@@ -389,7 +389,7 @@ def cmd_retire(args) -> int:
     # settle was dropped as "family retired, not delivered" a minute later.
     family = re.sub(r"-\d+$", "", slug)
     child = target.split("-", 1)[0] in paths.LEAF_ROLES
-    rows = [row for row in spawn.agent_rows(paths.self_ws() or None) if pattern.match(row["name"])]
+    rows = [row for row in paths.agent_rows(paths.self_ws() or None) if pattern.match(row["name"])]
     if not rows:
         # A thread whose panes are already gone still needs closing in the record.
         def mutate_no_live(registry):
