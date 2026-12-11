@@ -69,8 +69,8 @@ PATH="$PWD/target/release:$PATH" sig ledger --check
 
 ## This machine's tooling
 
-- Orchestrator families: `~/.agents/skills/ordo/agents/*.md`; `spawn.sh`
-  reads the `model:` line.
+- Orchestrator families: `~/.agents/skills/ordo/agents/*.md`; `orq spawn`
+  reads the `model:` line from the role profile.
 - OpenCode V2 stores the model on the **session**: a primary agent's `model:` does not
   change it. The default comes from `~/.config/opencode/opencode.json` `"model"`.
 - Hermes runs on this machine; the loop runbook lives in the repo, and the repo is the

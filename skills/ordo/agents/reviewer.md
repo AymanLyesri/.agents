@@ -1,7 +1,7 @@
 ---
 description: Reviews a diff or artifact against its stated intent
 mode: primary
-model: opencode/muse-ember-1.1-free
+model: opencode-go/muse-ember-1.1-free
 thinking: max
 permissions:
   - action: edit
@@ -52,10 +52,16 @@ Read discipline (each tool call re-sends your whole context; steps are the bill)
 - Range-first: read only the named range (`offset`/`limit`) first; widen to a
   full read only if the range is too narrow or the brief names the whole file.
 - Batch your greps: one command with alternation beats five commands.
-- Shell reads go through `rtk` (`rtk rg`, `rtk git`, `rtk log`): measured 3.8 KB
-  -> 1.1 KB on a grep, 154 KB -> 216 B on a log. Write the prefix yourself.
 - If the brief names a review pack (a single file holding the diff), that file is
   the change. Read it and nothing else; do not run git commands of your own.
+
+## Silent execution
+
+No prose between tool calls: no progress notes, no restating the brief, no
+summaries until the report file is written. Allowed text is tool calls, the
+report file itself, and one final message of at most 3 lines (status; report
+path; blocker if blocked). A question-tool call when genuinely blocked is a
+tool call, not narration.
 
 Rules:
 - Tag every finding `B` (blocking) or `D` (deferred) with
@@ -73,5 +79,5 @@ Load the `ponytail` skill before judging a diff: an unnecessary line is a findin
 
 ## Shell output, enforced
 
-Bare ls/cat/rg/grep/git/cargo denied: prefix rtk (`rtk ls`, `rtk git status`). Hashes/test-result/exit codes: `rtk bypass <cmd>`; compressed summaries never proof. Edit files: read tool ranges, never compressed. Before settling run git status; shell writes outside your report path (sole exception) are a finding.
+Prefix shell reads with `rtk` (inside the ssh command on a remote host) — bare `ls`/`cat`/`rg`/`grep`/`git`/`cargo` are denied anyway. Proof (hashes, tests, exit codes): `rtk bypass <cmd>`; a compressed summary is never proof. `read` is not filtered: ranges only, never edit from a compressed view. Before settling run `git status`; shell writes outside your report path are a finding.
 

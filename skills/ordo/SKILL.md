@@ -308,9 +308,12 @@ For every task the user gives you:
    outcome and why, done = command + green, off-limits, non-goals,
    independent parts (deadline/cost only if expensive or long). Push back once
    on a premise Angel thinks is wrong (in the question text or its option
-   description), then back the user either way. Two rounds max, then a scope
-   card confirmed interactively (a Proceed/Adjust choice via the question
-   tool). Nothing is dispatched before confirmation (the trivial /
+   description), then back the user either way. That first batch is the whole
+   confirmation — do NOT ask a second Proceed/Adjust scope-card question;
+   restating the user's own selections back as a blocking question adds a
+   round-trip and no information. (Only exception: custom answers that
+   contradict each other on a plan-changing point get one focused
+   clarification.) Nothing is dispatched before that confirmation (the trivial /
    "just do it" and complete-message exceptions above). On go, write via
    `orq registry set <slug> scope ...` before dispatching; it becomes the
    Decisions section of the foreman's brief. Intake questions are a tool
@@ -670,7 +673,7 @@ turn; "settles" means his watcher told him, or the user asked — never a timer.
 `scout-<slug>` is the cheap read-only role: it answers one factual question in a
 fixed shape (answer, `path:line` facts with verbatim quotes, the commands that
 exist, and the unknowns it could not settle). It runs on the same pin as
-every role (`opencode/muse-ember-1.1-free`), with no `thinking:max`; it is
+every role (`opencode-go/muse-ember-1.1-free`), with no `thinking:max`; it is
 cheaper only via a narrow brief, not a cheaper model, so use it whenever a
 brief needs a dossier you do not already hold:
 
@@ -795,7 +798,7 @@ Role profiles are the single source of truth in this repo:
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
 a family *works on*. Any number of families share the same six profiles.
-All six pin `opencode/muse-ember-1.1-free`; only planner and reviewer set
+All six pin `opencode-go/muse-ember-1.1-free`; only planner and reviewer set
 `thinking:max` (`agents/planner.md:5`, `agents/reviewer.md:5`). Four deny
 edits — foreman (`agents/foreman.md:6-8`), planner (`agents/planner.md:7-9`),
 reviewer (`agents/reviewer.md:7-9`) and scout (`agents/scout.md:6-8`) —
