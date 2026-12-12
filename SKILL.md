@@ -482,7 +482,7 @@ the agent and adds the pane to this orchestrator's watch list. It is idempotent:
 an existing name prints `exists` and exits 0. `--dry-run` prints what it would do.
 `--model <provider/model>` overrides the role-file pin for that spawn only
 (empty refused; `fresh` has no override), leaving the planner/reviewer
-`thinking:max` policy unchanged.
+`#max` pin unchanged for every other spawn.
 
 `orq spawn` sets the name; the session title is only decoration.
 **Every role gets its own tab**, worker included: the orchestrator's tab holds the
@@ -673,7 +673,7 @@ turn; "settles" means his watcher told him, or the user asked — never a timer.
 `scout-<slug>` is the cheap read-only role: it answers one factual question in a
 fixed shape (answer, `path:line` facts with verbatim quotes, the commands that
 exist, and the unknowns it could not settle). It runs on the same pin as
-every role (`opencode-go/muse-ember-1.1-free`), with no `thinking:max`; it is
+every role (`opencode-go/muse-ember-1.1-free`), with no `#max` variant suffix; it is
 cheaper only via a narrow brief, not a cheaper model, so use it whenever a
 brief needs a dossier you do not already hold:
 
@@ -798,10 +798,10 @@ Role profiles are the single source of truth in this repo:
 They are symlinked into OpenCode's agent directory, so editing the repo file
 changes the agent OpenCode loads. Roles are what an agent *is*; the slug is what
 a family *works on*. Any number of families share the same six profiles.
-All six pin `opencode-go/muse-ember-1.1-free`; only planner and reviewer set
-`thinking:max` (`agents/planner.md:5`, `agents/reviewer.md:5`). Four deny
-edits — foreman (`agents/foreman.md:6-8`), planner (`agents/planner.md:7-9`),
-reviewer (`agents/reviewer.md:7-9`) and scout (`agents/scout.md:6-8`) —
+All six pin `opencode-go/muse-ember-1.1-free`; only planner and reviewer add the
+`#max` variant suffix (`agents/planner.md:4`, `agents/reviewer.md:4`). Four deny
+edits — foreman (`agents/foreman.md:6-8`), planner (`agents/planner.md:6-8`),
+reviewer (`agents/reviewer.md:6-8`) and scout (`agents/scout.md:6-8`) —
 and the reviewer is effectively read-only among them; `worker` executes and
 `angel` carries the orchestrator's soul and role. That edit-deny is
 tool-only and shell-bypassable: no profile denies shell writes

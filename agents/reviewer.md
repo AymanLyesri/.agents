@@ -1,8 +1,7 @@
 ---
 description: Reviews a diff or artifact against its stated intent
 mode: primary
-model: opencode-go/muse-ember-1.1-free
-thinking: max
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "*"
