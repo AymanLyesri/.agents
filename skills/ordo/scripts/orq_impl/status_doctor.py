@@ -159,7 +159,8 @@ def cmd_doctor(_args) -> int:
             print(f"model {role}: {model}")
         except paths.OrqError as error:
             check(False, f"{role}.md model line ({error})")
-    warn(len(set(models.values())) <= 1, "all role models identical" if len(set(models.values())) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
+    bases = set(m.partition("#")[0] for m in models.values())
+    warn(len(bases) <= 1, "all role models identical" if len(bases) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
     _shell_hashes, _shell_bad = _shell_block_state(paths.AGENTS)
     warn(not _shell_bad, "shell-block sha256 identical across six profiles"
          + (f": {', '.join(_shell_bad)} divergent/missing" if _shell_bad

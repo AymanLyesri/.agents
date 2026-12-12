@@ -1824,6 +1824,20 @@ def selftest() -> int:
               f"posts={mint_state['posts']} auth_ok={auth_ok} term={mint_state['terminated']} "
               f"killed={mint_state['killed']} kw={ {k: popen_kw.get(k) for k in ('stdin', 'stdout', 'stderr', 'cwd')} } "
               f"popen={popen_cmd}")
+        # Pin: a model bump must update these expected dicts.
+        posts_before = len(mint_state["posts"])
+        role_sids = []
+        for role_i in ("planner", "reviewer", "worker", "scout", "foreman"):
+            role_sids.append(spawn.create_session(role_i, spawn.role_model(role_i), role_i + "-thinkproof", cwd=Path("/tmp")))
+        check("cleanstart: planner/reviewer role_model pins variant max in mint POST; other roles unchanged",
+              all(sid == "ses_fake" for sid in role_sids)
+              and mint_state["posts"][posts_before:posts_before + 5] == [
+                  {"title": "planner-thinkproof", "agent": "planner", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go", "variant": "max"}},
+                  {"title": "reviewer-thinkproof", "agent": "reviewer", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go", "variant": "max"}},
+                  {"title": "worker-thinkproof", "agent": "worker", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
+                  {"title": "scout-thinkproof", "agent": "scout", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
+                  {"title": "foreman-thinkproof", "agent": "foreman", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}}],
+              f"posts={mint_state['posts'][posts_before:posts_before + 5]}")
         mint_state["fail_post"] = True
         mint_state["terminated"] = 0
         mint_state["killed"] = 0
