@@ -18,11 +18,16 @@ delivered/delivered/failed via _outcome_of.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 import time
 
 from . import lean, paths
+
+REPEAT = "repeat of an earlier wake; ignore if handled"
+_WAKE_ID_RE = re.compile(r"^wake-id: [0-9a-f]{12}$")
 
 class DeliveryMixin:
     # -- report files --------------------------------------------------------
@@ -73,6 +78,23 @@ class DeliveryMixin:
         if result in ("failed", False):
             return "failed"
         return "delivered" if result else "failed"
+
+    @staticmethod
+    def _wake_id_for(body, announced, enq_wall) -> str:
+        return hashlib.sha1(f"{','.join(name for name, _ in announced)}|{enq_wall:.6f}|{body}".encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _ensure_wake_id(message, announced, enq_wall) -> str:
+        first = message.split("\n", 1)[0] if isinstance(message, str) else ""
+        if _WAKE_ID_RE.match(first or ""):
+            return message
+        return f"wake-id: {DeliveryMixin._wake_id_for(message, announced, enq_wall)}\n{message}"
+
+    @staticmethod
+    def _body_of(message) -> str:
+        text = message if isinstance(message, str) else ""
+        first, sep, rest = text.partition("\n")
+        return rest if sep and _WAKE_ID_RE.match(first) else text
 
     def _dead_letter_path(self):
         return self.inbox_path.parent / f"wake-dead.{paths.pane_slug(self.pane)}.jsonl"
@@ -274,7 +296,11 @@ class DeliveryMixin:
                 structured = [{"message": message, "announced": [], "attempts": 0,
                                "next": paths.now(), "enq_wall": time.time()}]
         self.outbox = structured or []
+        for entry in self.outbox:
+            entry["message"] = self._ensure_wake_id(
+                entry["message"], entry.get("announced", []), entry.get("enq_wall", time.time()))
         if self.outbox:
+            self._save_outbox()
             paths.log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
 
     def _announce_preexisting_blocked(self) -> None:
@@ -296,51 +322,70 @@ class DeliveryMixin:
                 self.enqueue(entry["name"], "blocked")
 
     def drain_outbox(self) -> None:
-        while self.outbox and self.outbox[0]["next"] <= paths.now():
-            item = self.outbox.pop(0)
-            if not isinstance(item.get("enq_wall"), (int, float)):
-                item["enq_wall"] = time.time()
-            prior = item.get("attempts") if isinstance(item.get("attempts"), int) else 0
-            outcome = self._outcome_of(self.deliver(item["message"]))
+        while self.outbox and self.outbox[0].get("next", 0) <= paths.now():
+            included: list[dict] = []
+            parts: list[str] = []
+            priors: list[int] = []
+            for entry in self.outbox:
+                if entry.get("next", 0) > paths.now():
+                    break
+                if not isinstance(entry.get("enq_wall"), (int, float)):
+                    entry["enq_wall"] = time.time()
+                entry["message"] = self._ensure_wake_id(
+                    entry["message"], entry.get("announced", []), entry["enq_wall"])
+                prior = entry.get("attempts") if isinstance(entry.get("attempts"), int) else 0
+                seg = (REPEAT + "\n" if prior > 0 else "") + entry["message"]
+                if included and len("\n\n".join(parts + [seg])) > paths.BATCH_CAP:
+                    break
+                included.append(entry)
+                parts.append(seg)
+                priors.append(prior)
+            if not included:
+                break
+            joined = "\n\n".join(parts)
+            del self.outbox[:len(included)]
+            outcome = self._outcome_of(self.deliver(joined))
             if outcome == "delivered":
-                for name, mtime in item.get("announced", []):
-                    self.announced[name] = mtime
+                for entry in included:
+                    for name, mtime in entry.get("announced", []):
+                        self.announced[name] = mtime
                 self._save_state()
                 self._save_outbox()
-                paths.log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
-                self._meter_delivery(outcome, prior + 1)
+                paths.log(f"queued wake delivered on retry ({len(joined)}B)", self.pane)
+                self._meter_delivery(outcome, max(p + 1 for p in priors))
                 continue
             if outcome == "busy" and not paths.busy_counts():
-                # Busy does not count an attempt; retry on a later tick.
-                # A busy entry older than the ceiling dead-letters instead
-                # of blocking the queue forever.
-                if time.time() - item["enq_wall"] > paths.OUTBOX_BUSY_DEAD_AGE_S:
-                    item["attempts"] = prior
-                    self._dead_letter(item, "busy-age")
-                    paths.log(f"outbox head dead-lettered (busy >30min): "
-                        f"{item['message'][:80]!r}", self.pane)
-                    self._save_outbox()
-                    self._meter_delivery(outcome, prior)
-                    continue
-                item["attempts"] = prior
-                item["next"] = paths.now() + self._backoff_delay(max(1, prior))
-                self.outbox.insert(0, item)
+                survivors: list[dict] = []
+                for entry, prior in zip(included, priors):
+                    entry["attempts"] = prior
+                    if time.time() - entry["enq_wall"] > paths.OUTBOX_BUSY_DEAD_AGE_S:
+                        self._dead_letter(entry, "busy-age")
+                        paths.log(f"outbox head dead-lettered (busy >30min): "
+                            f"{self._body_of(entry['message'])[:80]!r}", self.pane)
+                    else:
+                        entry["next"] = paths.now() + self._backoff_delay(max(1, prior))
+                        survivors.append(entry)
+                self.outbox = survivors + self.outbox
                 self._save_outbox()
-                self._meter_delivery(outcome, prior)
-                break
-            item["attempts"] = prior + 1
-            if item["attempts"] >= paths.OUTBOX_MAX_ATTEMPTS:
-                # Policy: dead-letter at the cap — a poison head must not
-                # block the queue forever; entries behind it then proceed.
-                # Its settles stay unannounced, so they can be re-announced.
-                paths.log(f"outbox head skipped after {item['attempts']} attempts: "
-                    f"{item['message'][:80]!r}", self.pane)
-                self._dead_letter(item, "max-attempts")
-                self._save_outbox()
-                self._meter_delivery(outcome, item["attempts"])
+                self._meter_delivery(outcome, max(priors))
+                if survivors:
+                    break
                 continue
-            item["next"] = paths.now() + self._backoff_delay(item["attempts"])
-            self.outbox.insert(0, item)
+            survivors = []
+            new_attempts: list[int] = []
+            for entry, prior in zip(included, priors):
+                attempts = prior + 1
+                new_attempts.append(attempts)
+                entry["attempts"] = attempts
+                if attempts >= paths.OUTBOX_MAX_ATTEMPTS:
+                    paths.log(f"outbox head skipped after {attempts} attempts: "
+                        f"{self._body_of(entry['message'])[:80]!r}", self.pane)
+                    self._dead_letter(entry, "max-attempts")
+                else:
+                    entry["next"] = paths.now() + self._backoff_delay(attempts)
+                    survivors.append(entry)
+            self.outbox = survivors + self.outbox
             self._save_outbox()
-            self._meter_delivery(outcome, item["attempts"])
-            break
+            self._meter_delivery(outcome, max(new_attempts))
+            if survivors:
+                break

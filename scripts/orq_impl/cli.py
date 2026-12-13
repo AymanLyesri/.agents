@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     watch.set_defaults(func=watcher.cmd_watch)
 
     status = sub.add_parser("status", help="what is running, and where")
+    status.add_argument("slug", nargs="?", default=None)
     status.set_defaults(func=status_doctor.cmd_status)
 
     doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
