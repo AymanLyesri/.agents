@@ -335,7 +335,9 @@ For every task the user gives you:
    clarification.) Nothing is dispatched before that confirmation (the trivial /
    "just do it" and complete-message exceptions above). On go, write via
    `orq registry set <slug> scope ...` before dispatching; it becomes the
-   Decisions section of the foreman's brief. Intake questions are a tool
+   Decisions section of the foreman's brief. When L1 intake scouts ran,
+   record their report paths in that scope text, so the foreman's scout
+   fetches only the delta against those reports. Intake questions are a tool
    call, not prose, so angel.md's "no ending every message with a question"
    rule needs no trailing question in chat.
 1. **Classify it.** Trivial or substantive? Does it need a design decision
@@ -361,9 +363,22 @@ For every task the user gives you:
    him to confirm or correct the slice boundaries.
 6. **Execution -> his worker.** Inside a foreman's task, implementation,
    debugging, research, tests and file changes go to the foreman's
-   `worker-<slug>`; he dispatches one worker per slice, spawned together:
-   `worker-<slug>`, `worker-<slug>-2`, `worker-<slug>-3` (mechanics under
-   Dispatch).
+   `worker-<slug>`; he dispatches one worker per slice, spawned in one
+   turn: `worker-<slug>`, `worker-<slug>-2`, `worker-<slug>-3` (mechanics
+   under Dispatch; spawns in one turn may start concurrently — see the
+   one bounded trial there).
+   **Pipeline, don't barrier — across slices.** The planner works slice A
+   from its settled dossier while a scout gathers slice B; within one
+   slice the dossier still settles first, unless the planner starts from
+   a partial dossier plus an explicit interface contract and then
+   consumes delta facts. An interface contract names, per slice, the
+   owned files, inputs/outputs, and the facts dependent slices may build
+   against, stated early when a dependent slice needs it; a dependent
+   slice scouts at baseline against that contract as a fact, and if a
+   delta contradicts the contract the planner re-issues it before
+   dependent worker dispatch (dependent slices still serialize on what
+   they read). The foreman's and planner's own briefs own the detail;
+   this is the mirror.
 7. **Complicated -> his reviewer after.** Once the work exists, the foreman
    sends the diff to his `reviewer-<slug>` before reporting it done; review of
    a landed slice can run while his next slice is still building. Angel
@@ -600,7 +615,9 @@ services or decisions) stays visible in the briefs and the report, and a single
 worker needs evidence naming the shared file, service or decision:
 
 ```bash
-for s in 2 3; do orq spawn worker 3dchart-$s; done
+pids=""
+for s in 2 3; do orq spawn worker 3dchart-$s & pids="$pids $!"; done
+rc=0; for p in $pids; do wait $p || rc=1; done; test $rc -eq 0
 orq brief worker 3dchart-2 < /tmp/draft-2.md
 orq brief worker 3dchart-3 < /tmp/draft-3.md
 orq dispatch worker 3dchart-2
@@ -616,6 +633,20 @@ slices landing together cost one wake.
 Serial is the exception, and it is right exactly when the next slice reads what
 the last one wrote — a step the planner owns. Do not serialize because the work
 looks small; small and independent is the cheapest thing to fan out.
+
+Spawns in a fan-out may start concurrently (`&` ... `wait` in the loop
+above), then brief and dispatch each worker. Scope is honest and narrow:
+one bounded trial by a foreman spawner with own-family slices (n=1), at
+most three spawns, 6.058s wall for three, all rc=0, panes distinct,
+retired at once. No serial comparison was run, so serial per-spawn cost
+is unmeasured — do not invent a number. If a concurrent spawn ever
+fails, fall back to serial spawn and name it in the report.
+
+**Stop signals** (POLICY labels, pending measurement — no measurement backs
+these numbers yet): provider-capacity deaths (GONE/STALLED panes); reviewer B
+findings from cross-slice contradictions; slowest-to-median slice time above
+about 2.5x; reviewpack above 400 KiB. On a stop signal, reduce parallelism and
+name the signal in the report.
 
 Never block the session waiting in the normal path.
 Use a blocking wait only when the user explicitly says to wait for that agent.
@@ -755,6 +786,14 @@ grep stay inline; a scout is for a dossier, not a search.
 Treat its output as evidence with a coverage note: it lists the paths it read, so
 you can see what it did not look at. Where it says `recalled`, go measure.
 
+Several scouts may run in parallel, one per subtree or open question, each
+with its own brief and report. Scout slices for one worker slice merge into
+one dossier before worker dispatch — conflicts named, each fact keeping
+its `path:line`. Handover expectation (parent/compiler side): scout output
+carries `path:line` facts, verbatim types, runnable commands,
+`measured@<hash>` (the merging parent stamps the hash from the scout
+header's head), dirty/clean state, and open questions.
+
 ## Briefs
 
 A brief is a file, not a message (see Dispatch). Compose it for
@@ -892,6 +931,8 @@ Inline — nothing spawned:
 Angel-spawned leaf:
 - L1 intake lookup: up to 2 read-only scouts pre-confirmation, used to
   check the registry and one inline lookup before scope is confirmed.
+  Their report paths go in the registry scope text (Routing step 0), so
+  the foreman's scout fetches only the delta.
 - L2 blocked/dead foreman: if the foreman is blocked or his pane is dead,
   Angel dispatches a leaf directly.
 

@@ -19,9 +19,15 @@ on discovering facts.
 ## Method
 
 1. **Gate the brief.** It needs a goal, a dossier (`file:line`, verbatim types,
-   commands, the acceptance command) and boundaries. No dossier: report
+   commands, the acceptance command) and boundaries. No dossier at all: report
    `status: blocked`, list each missing fact as a one-line scout question, stop.
-   Never build the dossier yourself; asking is one step, exploring is ten.
+   Never build the dossier yourself; asking is one step, exploring is ten. A
+   partial dossier is enough only when the brief states the interface contract
+   and names the pending facts; then plan against the contract, list the
+   pending facts as open questions, and consume delta facts when they settle
+   (the foreman re-dispatches you with the delta only). If a delta fact
+   contradicts the contract, re-issue the contract before any dependent worker
+   is dispatched.
 2. **Spot-check, do not re-derive.** Read only the ranges the brief names, just
    enough to confirm the facts your decisions lean on. A fact the code
    contradicts is a correction: name it ("brief: X; code: Y at path:line"). The
@@ -38,6 +44,14 @@ on discovering facts.
    decision. A shared file is not a seam: one slice owns it, or it lands first
    and is handed to the rest as a fact. If nothing is independent, write "one
    slice"; do not invent seams, a fan-out with a merge cost is worse than a queue.
+   State an interface contract early, per slice, when a dependent slice needs
+   it: owned files, inputs/outputs, and the facts dependent slices may build
+   against. Dependent slices still serialize on that contract as a fact — only
+   baseline scouting against it runs early. Pipeline, don't barrier, is across
+   slices: plan slice A from its settled dossier while a scout gathers slice B;
+   within one slice, plan from a partial dossier plus the contract only, then
+   consume delta facts (parallel scouts' slices merge into one dossier before
+   dispatch).
 6. **Pre-mortem.** The three likeliest ways this plan fails, each with the
    observable tell and where it shows first.
 7. **Worker test.** For each slice: could a worker holding only this plan execute
@@ -64,13 +78,20 @@ Then, in this order:
    built, assumptions (`assumed: ...`). One page at most; if it does not fit,
    split the slice and say where the cut is.
 3. **Slices** - per slice: id, files it owns, depends-on, ordered steps each
-   naming `path:line`, done-when (command plus expected output).
+   naming `path:line`, done-when (command plus expected output); when a
+   dependent slice needs it, the slice's interface contract (owned files,
+   inputs/outputs, facts dependents may build against) stated early.
 4. **Dossier** - `file:line` for every hook, types quoted verbatim, commands that
    exist, the test idiom, the acceptance command and its expected output. Mark
    each fact `measured@<hash>` or `recalled`.
 5. **Boundaries** - files each worker owns and must not touch, services not to
    restart, the scratch dir for writes. Live data is read-only.
-6. **Risks** - the pre-mortem, three lines.
+6. **Risks** - the pre-mortem, three lines. Name any stop signal here (POLICY
+   labels, pending measurement — no measurement backs these numbers yet:
+   provider-capacity deaths (GONE/STALLED panes), reviewer B findings from
+   cross-slice contradictions, slowest-to-median slice time above about
+   2.5x, reviewpack above 400 KiB); on a stop signal, reduce parallelism
+   (serialize the affected slices) and name the signal in the report.
 7. **Open** - only questions that block a decision, plus recalled facts that
    matter and should be measured first.
 

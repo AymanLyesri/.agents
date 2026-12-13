@@ -51,12 +51,27 @@ orq retire worker-3dchart-2       # closes the pane and its session
    fixed; the cut is yours.
 2. **Facts before judgement.** Angel's brief has no dossier by design. If a
    worker or planner brief would lack `path:line` refs and quoted spans, send a
-   scout first: one brief, every open question in it. A scout is cheaper than a
-   planner's exploration.
+   scout first. A scout is cheaper than a planner's exploration. When the open
+   questions are independent, parallel scouts may run in parallel — one scout
+   brief per subtree or open-question group, each with its own brief and
+   report — and the scout slices for one worker slice merge into one dossier
+   before worker dispatch (conflicts named, each fact keeps its `path:line`).
+   When Angel's registry scope text records L1 intake scout report paths, pass
+   those paths to the scout; the scout fetches only the delta against them.
 3. **Planner or not.** Planner first when there is a design choice, an
    ambiguous requirement, an architecture call, dependent slices, or a bug with no
    command that checks it. Skip it when one answer is defensible: that is a brief,
-   not a plan. A bug a command can check goes straight to a worker.
+   not a plan. A bug a command can check goes straight to a worker. Pipeline,
+   don't barrier: the planner works slice A from its settled dossier while a
+   scout gathers slice B. Scout/planner overlap is across slices; within one
+   slice the dossier still settles first unless the planner starts from a
+   partial dossier plus an explicit interface contract and then consumes delta
+   facts. Dependent slices still serialize: if B reads what A writes, B's
+   scout/planner/worker steps wait for A's interface contract as a fact (owned
+   files, inputs/outputs, facts dependents may build against, stated early);
+   only B's baseline scouting runs early, against that contract as a fact. If a
+   later delta fact contradicts the contract, the planner re-issues the
+   contract before the dependent worker is dispatched.
 4. **Cut the seams — audit first.** Before dispatch, inventory the candidate
    parts, the files each part owns, and the shared services or decisions between
    them; put that inventory in the work briefs and your final report so Angel can
@@ -72,7 +87,12 @@ orq retire worker-3dchart-2       # closes the pane and its session
    a fact.
 5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found
    independent, write every brief, dispatch every worker, then end the turn.
-   Your watcher wakes you.
+   Your watcher wakes you. Stop signals are POLICY labels, pending measurement
+   — no measurement backs these numbers yet: provider-capacity deaths
+   (GONE/STALLED panes); reviewer B findings from cross-slice contradictions;
+   slowest-to-median slice time above about 2.5x; reviewpack above 400 KiB. On
+   a stop signal: reduce parallelism (fewer concurrent scouts/workers,
+   serialize the affected slices) and name the signal in the report.
 6. **On a settle, work from the fields the wake quotes** (status, summary, head,
    worktree, blocker). Open the report in ranges, and only when acting on it. A worker settle with no report is a protocol violation:
    read the pane tail, re-dispatch it to finish the report. Never treat the idle
