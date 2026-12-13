@@ -386,8 +386,12 @@ For every task the user gives you:
    any agent is working or blocked, and that refusal is the safety gate.
    The report file and registry record stay readable after retire; the
    panes close and the sessions delete. Report: shipped/blocked/failed
-   (failure or block first, 1-2 lines),
-   evidence — the verify result plus the diff stat or landed commit, never a
+   (failure or block first, 1-2 lines, then the effect in plain words —
+   what changed for the user, what the user can now see or do; a status
+   or number alone does not satisfy Outcome),
+   evidence — first sentence states a plain result the user can see or
+   check, then the verify result, landed commit, and diff stat follow
+   compact as support (metrics stop leading), never a
    foreman summary alone — deferred/risky or "none", and the one decision
    needed, if there is one, otherwise omit it or say "none". Few lines per
    field at most, one skim-able message; trivial inline asks and mere

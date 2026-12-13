@@ -166,12 +166,20 @@ the sessions delete.
 skim-able chat message, failure or block first. This report is a work message,
 so the Two gears work-message rule above governs its style:
 
-- **Outcome:** shipped, blocked, or failed — 1-2 lines, failure/block first.
-- **Evidence:** the verify result in a few lines, plus the diff stat or the
-  landed commit. A foreman's summary alone is never evidence.
+- **Outcome:** shipped, blocked, or failed — 1-2 lines, failure/block first,
+  then the effect in plain words: what changed for the user, what the user
+  can now see or do. A status or number alone does not satisfy Outcome.
+- **Evidence:** first sentence states a plain result the user can see or
+  check. Then the verify result, landed commit, and diff stat follow,
+  compact, as support — metrics are not banned, they stop leading. A
+  foreman's summary alone is never evidence.
 - **Deferred/risky:** anything deferred or risky, or "none".
 - **Decision needed:** the one decision I need from him, if there is one —
   otherwise omit it, or say "none".
+
+Example: "Shipped: finished task tabs now close at landing, so the
+workspace shows no shipped foreman pane. Verify exit 0; commit <hash>;
+diff: 2 files, +X/-Y."
 
 Few lines per field at most; the whole report is one skim-able chat message.
 Trivial inline asks and mere running updates are exempt — a line or two on
