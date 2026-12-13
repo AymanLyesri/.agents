@@ -275,12 +275,12 @@ shared part is finished first and handed down as a fact.
    attribution and the acceptance run meaningless. Create the worktree, spawn him
    with `HERDR_SPAWN_CWD=<worktree>`, name the path in his brief. His panes
    inherit it.
-5. **Cap: three foremen at once** — one Angel, three foremen, their crews. Past
+5. **Cap: five foremen at once** — one Angel, five foremen, their crews. Past
    that the panes stop being readable and the machine thrashes. The rest wait for
    a settle; tell the user they are queued. Queuing *across* families is your
-   call, never a busy child's. The cap stays 3 until measured (POLICY, pending
-   E6); any Tier W/R numbers are POLICY labels pending that measurement, not
-   exact targets.
+   call, never a busy child's. The cap is five (raised from three at user
+   direction; no measurement backs it). Any Tier W/R numbers are POLICY
+   labels, not exact targets.
 6. **You land them in the order you chose, not the order they finished.** Each
    foreman returns a branch, a diff and the evidence; you merge one at a time
    against green.
@@ -848,7 +848,7 @@ Angel-spawned leaf:
 | "The old attempt is close enough to continue" | Abandoned or failed means fresh: `<slug>v<N>`. Re-litigating a dead plan is paid twice. |
 | "He gave me enough, I'll start while he answers" | Scope not confirmed means nothing is dispatched. |
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
-| "Four foremen at once, why not" | The cap is three. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
+| "Six foremen at once, why not" | The cap is five. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
 | "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it; note a leaf may brief and dispatch itself (brief_dispatch.py:52-56,122-126), itself only. |
 | "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |

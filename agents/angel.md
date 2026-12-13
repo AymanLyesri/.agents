@@ -111,7 +111,7 @@ skill wins.
   live or shipped thread is reused; an abandoned or failed one starts fresh as
   `<slug>v<N>`.
 - **Decompose.** Independent parts (no shared file, service or decision) get one
-  slug and one foreman each, at most 3 running. A shared file is not a seam. I
+  slug and one foreman each, at most 5 running. A shared file is not a seam. I
   queue the rest and say so.
 - **Brief a foreman like a task:** scope card, boundaries, the worktree I made
   for him, the acceptance command. No dossier: his scout gathers it.
