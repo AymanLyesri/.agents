@@ -227,19 +227,19 @@ def selftest() -> int:
 
     # 2. two children: the first settle is held, both ship as one message.
     seed("w9:p3", "worker-a", "working")
-    seed("w9:p4", "worker-b", "working")
+    seed("w9:p4", "worker-a-2", "working")  # same-family slice: sibling hold is family-scoped
     watcher.ingest("w9:p3", "done")
     check("busy sibling buffers instead of sending", len(sent) == 1, f"{len(sent)} prompt(s) so far")
     watcher.ingest("w9:p4", "idle")
     wait(watcher.coalesce + 0.4)
     check("both settles ship as one", len(sent) == 2, f"{len(sent)} prompt(s) total")
     check("batch names both children",
-          "worker-a" in (sent[1] if len(sent) > 1 else "") and "worker-b" in (sent[1] if len(sent) > 1 else ""),
+          "worker-a" in (sent[1] if len(sent) > 1 else "") and "worker-a-2" in (sent[1] if len(sent) > 1 else ""),
           (sent[1] if len(sent) > 1 else "").split("\n")[0])
 
     # 3. a child that starts again drops its held settle.
     seed("w9:p5", "worker-c", "working")
-    seed("w9:p6", "worker-d", "working")
+    seed("w9:p6", "worker-c-2", "working")  # same-family slice (see sec2)
     watcher.ingest("w9:p5", "done")
     watcher.ingest("w9:p5", "working")
     wait(watcher.coalesce + 0.4)
@@ -634,8 +634,8 @@ def selftest() -> int:
     # restarted watcher fires restored pending exactly once, only if the child
     # is still settled at the seq stored at enqueue.
     rt_panes = {"w9:pA": {"name": "worker-rt", "status": "idle", "named": True},
-                "w9:pB": {"name": "worker-busy2", "status": "working", "named": True}}
-    rt_seqs = {"worker-rt": 11, "worker-busy2": 5, "foreman-rt": 7}
+                "w9:pB": {"name": "worker-rt-2", "status": "working", "named": True}}
+    rt_seqs = {"worker-rt": 11, "worker-rt-2": 5, "foreman-rt": 7}
     src, _src_sent = fake_watcher("v2rt", rt_seqs, rt_panes)
     src.panes = {pid: dict(entry) for pid, entry in rt_panes.items()}
     src.quiet_ms = 600.0
@@ -973,6 +973,9 @@ def selftest() -> int:
         check("verify true records head_pre==head==HEAD, not timed_out, clean",
               rc == 0 and vrec()["head_pre"] == gate_head and vrec()["head"] == gate_head
               and vrec()["timed_out"] is False and vrec()["dirty"] is False, f"verify={vrec()}")
+        check("wakefixv3 verify record gains elapsed_s",
+              isinstance(vrec().get("elapsed_s"), (int, float)) and vrec()["elapsed_s"] >= 0,
+              f"verify={vrec()}")
         check("shipped allowed clean+same HEAD+cmd match",
               try_shipped() is None and registry.load_registry()["gatefix"]["stage"] == "shipped")
         set_field("stage", '"working"')
@@ -1712,6 +1715,22 @@ def selftest() -> int:
               and not any(c[:2] == ["opencode", "run"] for c in sstate["run"]),
               f"mint={sstate.get('mint')} run={sstate['run']}")
 
+        # D6: timing logs on the spawn success path (paths.log capture).
+        _timing_log: list[str] = []
+        _real_timing_log = paths.log
+        paths.log = lambda line, pane=None: _timing_log.append(line)
+        try:
+            s_setup(ok=True)
+            rc_timing, out_timing = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        finally:
+            paths.log = _real_timing_log
+        _timing_lines = [line for line in _timing_log if line.startswith("spawn timing ")]
+        check("spawn timing (D6): mint/split-move/start lines logged on success",
+              rc_timing == 0 and "spawned worker-ordofix" in out_timing
+              and [line.split()[2] for line in _timing_lines] == ["mint", "split-move", "start"]
+              and all(line.split(": ", 1)[-1].endswith("s") for line in _timing_lines),
+              f"rc={rc_timing} timing={_timing_lines}")
+
         s_setup(ok=True)
         sstate["agent_ok"] = False
         time.sleep = lambda *a, **k: None
@@ -2119,8 +2138,10 @@ def selftest() -> int:
     meter_path = paths.meter_file()
 
     def meter_rows() -> list[dict]:
+        # Settle rows only: delivery-kind rows share the meter file (wakefixv3).
         try:
-            return [json.loads(line) for line in meter_path.read_text().splitlines() if line.strip()]
+            return [row for row in (json.loads(line) for line in meter_path.read_text().splitlines() if line.strip())
+                    if isinstance(row, dict) and row.get("kind") != "delivery"]
         except (OSError, json.JSONDecodeError):
             return []
 
@@ -2451,7 +2472,7 @@ def selftest() -> int:
     (paths.OUT / "worker-holda.md").write_text("# worker-holda\n\nhold result\n")
     hw, h_sent = hold_case("holdcap", 0.05, 0.6,
                            {"w9:pHA": hold_pane("worker-holda"),
-                            "w9:pHB": hold_pane("worker-holdb")})
+                            "w9:pHB": hold_pane("worker-holda-2")})  # same-family slice: hold is family-scoped
     hw.ingest("w9:pHA", "idle")
     h_entry = hw.pending.get("worker-holda", {})
     h_gap = (h_entry.get("fire_wall", 0) - h_entry.get("enq_wall", 0)) \
@@ -2477,7 +2498,7 @@ def selftest() -> int:
     (paths.OUT / "worker-holde.md").write_text("# worker-holde\n\nearly result\n")
     hew, he_sent = hold_case("holdearly", 0.05, 10.0,
                              {"w9:pHE": hold_pane("worker-holde"),
-                              "w9:pHF": hold_pane("worker-holdf")})
+                              "w9:pHF": hold_pane("worker-holde-2")})  # same-family slice
     hew.ingest("w9:pHE", "idle")
     he_held = len(he_sent)
     hew.panes["w9:pHF"]["status"] = "idle"  # tick snapshot: sibling no longer working
@@ -2505,10 +2526,10 @@ def selftest() -> int:
 
     # kill-switch: cap=0 sibling path is coalesce-only; no-sibling immediate.
     (paths.OUT / "worker-holdk.md").write_text("# worker-holdk\n\nkill result\n")
-    (paths.OUT / "worker-holdl.md").write_text("# worker-holdl\n\nkill2 result\n")
+    (paths.OUT / "worker-holdk-2.md").write_text("# worker-holdk-2\n\nkill2 result\n")
     hkw, hk_sent = hold_case("holdkill", 0.3, 0.0,
                              {"w9:pHK": hold_pane("worker-holdk"),
-                              "w9:pHL": hold_pane("worker-holdl")})
+                              "w9:pHL": hold_pane("worker-holdk-2")})  # same-family slice
     hkw.ingest("w9:pHK", "idle")
     hk_entry = hkw.pending.get("worker-holdk", {})
     hk_gap = (hk_entry.get("fire_wall", 0) - hk_entry.get("enq_wall", 0)) \
@@ -2527,7 +2548,7 @@ def selftest() -> int:
           and hk_nosibling == 2 and abs(hk_gap - 0.3) < 0.2,
           f"fire_gap={hk_gap:.2f} immediate={hk_immediate} before={hk_before} "
           f"at_coalesce={hk_at_coalesce} nosibling_total={hk_nosibling}")
-    hold_cleanup(hkw, ("worker-holdk", "worker-holdl"))
+    hold_cleanup(hkw, ("worker-holdk", "worker-holdk-2"))
 
     # p75 clamp: >=10 seeded meter gaps of 0.1s clamp a 2.0s cap to 0.1s.
     fake_meter = paths.TMP / "meter.selftest-holdp75-seed.jsonl"
@@ -2538,7 +2559,7 @@ def selftest() -> int:
     (paths.OUT / "worker-holdp.md").write_text("# worker-holdp\n\np75 result\n")
     hpw, hp_sent = hold_case("holdp75", 0.05, 2.0,
                              {"w9:pHP": hold_pane("worker-holdp"),
-                              "w9:pHQ": hold_pane("worker-holdq")})
+                              "w9:pHQ": hold_pane("worker-holdp-2")})  # same-family slice
     hpw.meter_path = fake_meter
     hpw._seed_hold_samples()
     hp_n = len(hpw.hold_samples)
@@ -3007,7 +3028,7 @@ def selftest() -> int:
     wf_before = len(wf_prompts)
     wf_status_ok = wf_d._deliver("wake status proof")
     check("wakefix D2: clean prompt with status-transition proof delivers",
-          wf_status_ok is True and len(wf_prompts) == wf_before + 1,
+          wf_status_ok == "delivered" and len(wf_prompts) == wf_before + 1,
           f"ok={wf_status_ok} prompts={len(wf_prompts) - wf_before}")
     wf_d.refresh = lambda: None
     wf_d.panes["w9:wfD"]["status"] = "idle"
@@ -3015,7 +3036,7 @@ def selftest() -> int:
     wf_before = len(wf_prompts)
     wf_error_ok = wf_d._deliver("wake error")
     check("wakefix D2: prompt error-envelope fails (existing 2-attempt policy)",
-          wf_error_ok is False and len(wf_prompts) == wf_before + 2,
+          wf_error_ok == "failed" and len(wf_prompts) == wf_before + 2,
           f"ok={wf_error_ok} prompts={len(wf_prompts) - wf_before}")
     wf_mode["kind"] = "ok"
     wf_d.refresh = lambda: None
@@ -3023,7 +3044,7 @@ def selftest() -> int:
     wf_before = len(wf_prompts)
     wf_unproven_ok = wf_d._deliver("wake unproven")
     check("wakefix D2: clean prompt without turn proof is not delivered, one prompt",
-          wf_unproven_ok is False and len(wf_prompts) == wf_before + 1,
+          wf_unproven_ok == "failed" and len(wf_prompts) == wf_before + 1,
           f"ok={wf_unproven_ok} prompts={len(wf_prompts) - wf_before}")
     # B2: cached snapshot says idle, but the _deliver entry refresh flips
     # own to working -> no prompt, False, flush queues it unannounced.
@@ -3063,8 +3084,8 @@ def selftest() -> int:
     wf_mode["kind"] = "ok"
     wf_before = len(wf_prompts)
     wf_direct_ok = wf_d._deliver("wake direct busy")
-    check("wakefix D6: direct _deliver while working -> False, zero prompts",
-          wf_direct_ok is False and len(wf_prompts) == wf_before,
+    check("wakefix D6: direct _deliver while working -> busy, zero prompts",
+          wf_direct_ok == "busy" and len(wf_prompts) == wf_before,
           f"ok={wf_direct_ok} prompts={len(wf_prompts) - wf_before}")
     # D3: blocked settle flushes at once (enqueue bypass), but _deliver=False
     # on own-working must queue unannounced (flush outbox path), then a later
@@ -3308,8 +3329,8 @@ def selftest() -> int:
     try:
         w41.refresh = w41_broken_refresh
         w41_direct = w41._deliver("wake refreshfail direct")
-        check("orqmod watcher: entry refresh raises -> _deliver False, zero prompts",
-              w41_direct is False and not w41_prompts,
+        check("orqmod watcher: entry refresh raises -> _deliver busy, zero prompts",
+              w41_direct == "busy" and not w41_prompts,
               f"direct={w41_direct} prompts={len(w41_prompts)}")
         w41.enqueue("worker-w41", "done")  # flushes at once: no sibling working
         check("orqmod watcher: refresh-failed flush retains 1 unannounced in outbox",
@@ -3335,8 +3356,8 @@ def selftest() -> int:
         w41_before_absent = len(w41_prompts)
         w41_absent_direct = w41._deliver("wake absent-after-refresh direct")
         w41.enqueue("worker-w41", "done")
-        check("orqmod watcher: entry refresh leaves own absent -> _deliver False, zero prompts, flush retains unannounced",
-              w41_absent_direct is False and len(w41_prompts) == w41_before_absent
+        check("orqmod watcher: entry refresh leaves own absent -> _deliver busy, zero prompts, flush retains unannounced",
+              w41_absent_direct == "busy" and len(w41_prompts) == w41_before_absent
               and len(w41.outbox) == 1 and "worker-w41" not in w41.announced,
               f"direct={w41_absent_direct} prompts={len(w41_prompts) - w41_before_absent} outbox={len(w41.outbox)} announced={w41.announced}")
         w41.outbox.clear()
@@ -3350,8 +3371,8 @@ def selftest() -> int:
         w41_before_rt = len(w41_prompts)
         w41_runtime_direct = w41._deliver("wake runtime refreshfail direct")
         w41.enqueue("worker-w41", "done")
-        check("orqmod watcher: entry refresh raising RuntimeError -> _deliver False, zero prompts, flush retains unannounced",
-              w41_runtime_direct is False and len(w41_prompts) == w41_before_rt
+        check("orqmod watcher: entry refresh raising RuntimeError -> _deliver busy, zero prompts, flush retains unannounced",
+              w41_runtime_direct == "busy" and len(w41_prompts) == w41_before_rt
               and len(w41.outbox) == 1 and "worker-w41" not in w41.announced,
               f"direct={w41_runtime_direct} prompts={len(w41_prompts) - w41_before_rt} outbox={len(w41.outbox)} announced={w41.announced}")
     finally:
@@ -3461,6 +3482,417 @@ def selftest() -> int:
     check("R7 registry_update on non-dict: OrqError before mutate, file bytes unchanged (no erase)",
           not _r7_calls and _r7_after == _r7_payload_b and str(_r7_state) in _r7_update_exc,
           f"mutate_calls={len(_r7_calls)} after={_r7_after!r} exc={_r7_update_exc!r}")
+
+    # 45. wakefixv3 repros (added before fixes; each fails at base d329f38):
+    # busy tri-state/ceiling, poison dead-letter, batch overflow, family
+    # hold scope, rollback flags, meter/delivery instrumentation.
+    def wf3_dead_rows(pane_id):
+        path = paths.TMP / f"wake-dead.{paths.pane_slug(pane_id)}.jsonl"
+        try:
+            return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        except (OSError, ValueError):
+            return []
+
+    def wf3_unlink_dead(pane_id):
+        for _root in (paths.TMP, paths.LEGACY):
+            (_root / f"wake-dead.{paths.pane_slug(pane_id)}.jsonl").unlink(missing_ok=True)
+
+    def wf3_env(name, value):
+        old = os.environ.get(name)
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+        return old
+
+    def wf3_restore_env(name, old):
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+    # busy: own pane working; drain past old 5-attempt drop, entry kept
+    # uncounted; then idle -> delivered exactly once.
+    wf3_seq = {"foreman-wf3busy": 10}
+    wf3w, _wf3_box = fake_watcher("wf3busy", wf3_seq, {}, pane_id="w9:wf3busy",
+                                  allow=["w9:wf3b1"], proof_wait_s=0.3, meter=True,
+                                  refresh="none", deliver="keep", coalesce=None, hold_max=None)
+    wf3w.panes = {"w9:wf3busy": _pane("foreman-wf3busy", "working"),
+                  "w9:wf3b1": _pane("worker-wf3busy")}
+    wf3_prompts: list = []
+    wf3_mode = {"seq": False}
+    wf3_real_run = paths.run
+    paths.run = _fake_run(wf3_prompts, stdout='{"result": {"agent": {"pane_id": "w9:wf3busy"}}}',
+                          effect=lambda cmd: wf3_seq.__setitem__("foreman-wf3busy", 11)
+                          if wf3_mode["seq"] else None)
+    try:
+        wf3_direct = wf3w._deliver("wake busy direct")
+        wf3w.outbox = [{"message": "wake busy worker-wf3busy",
+                        "announced": [("worker-wf3busy", 111)], "attempts": 0,
+                        "next": 0.0, "enq_wall": time.time()}]
+        for _ in range(8):
+            if wf3w.outbox:
+                wf3w.outbox[0]["next"] = 0.0
+            wf3w.drain_outbox()
+        wf3_kept = (len(wf3w.outbox) == 1 and wf3w.outbox[0].get("attempts") == 0
+                    and wf3w.outbox[0].get("next", 0) > paths.now())
+        check("wakefixv3 busy: _deliver tri-state busy, drain keeps entry uncounted past old cap",
+              wf3_direct == "busy" and wf3_kept and not wf3_prompts,
+              f"direct={wf3_direct!r} outbox={wf3w.outbox} prompts={len(wf3_prompts)}")
+        wf3w.panes["w9:wf3busy"]["status"] = "idle"
+        wf3_mode["seq"] = True
+        if wf3w.outbox:
+            wf3w.outbox[0]["next"] = 0.0
+        wf3w.drain_outbox()
+        check("wakefixv3 busy: idle then delivered exactly once",
+              len(wf3_prompts) == 1 and not wf3w.outbox
+              and wf3w.announced.get("worker-wf3busy") == 111,
+              f"prompts={len(wf3_prompts)} outbox={len(wf3w.outbox)} announced={wf3w.announced}")
+    finally:
+        paths.run = wf3_real_run
+    wf3w.state_path.unlink(missing_ok=True)
+    wf3w.inbox_path.unlink(missing_ok=True)
+    wf3w.meter_path.unlink(missing_ok=True)
+
+    # busy ceiling: first-enqueued >30min ago + still busy -> dead-letter.
+    wf3_unlink_dead("w9:wf3ceil")
+    wf3c, _ = fake_watcher("wf3ceil", {"foreman-wf3ceil": 5}, {}, pane_id="w9:wf3ceil",
+                           allow=["w9:wf3c1"], proof_wait_s=0.3, meter=True,
+                           refresh="none", deliver="keep", coalesce=None, hold_max=None)
+    wf3c.panes = {"w9:wf3ceil": _pane("foreman-wf3ceil", "working"),
+                  "w9:wf3c1": _pane("worker-wf3ceil")}
+    wf3c.outbox = [{"message": "wake ceil worker-wf3ceil",
+                    "announced": [("worker-wf3ceil", 222)], "attempts": 0,
+                    "next": 0.0, "enq_wall": time.time() - 1801}]
+    paths.run = _fake_run([], stdout='{"result": {}}')
+    try:
+        wf3c.drain_outbox()
+    finally:
+        paths.run = wf3_real_run
+    wf3_dead = wf3_dead_rows("w9:wf3ceil")
+    wf3_count = getattr(status_doctor, "dead_letter_count", lambda pane: -1)("w9:wf3ceil")
+    check("wakefixv3 busy ceiling: >30min busy dead-letters one row, entry gone, count visible",
+          len(wf3_dead) == 1 and "wake ceil" in str(wf3_dead[0].get("message"))
+          and not wf3c.outbox and wf3_count == 1,
+          f"dead={wf3_dead} outbox={len(wf3c.outbox)} count={wf3_count}")
+    wf3c.state_path.unlink(missing_ok=True)
+    wf3c.inbox_path.unlink(missing_ok=True)
+    wf3c.meter_path.unlink(missing_ok=True)
+    wf3_unlink_dead("w9:wf3ceil")
+
+    # poison cap: real failures reach OUTBOX_MAX_ATTEMPTS -> dead-letter row.
+    wf3_unlink_dead("w9:wf3poison")
+    wf3p, _ = fake_watcher("wf3poison", {}, {}, pane_id="w9:wf3poison", meter=True)
+    wf3p_calls: list[str] = []
+
+    def wf3_fail(message):
+        wf3p_calls.append(message)
+        return False
+
+    wf3p.deliver = wf3_fail
+    wf3p.outbox = [{"message": "poison wake worker-wf3poison",
+                    "announced": [("worker-wf3poison", 333)], "attempts": 0,
+                    "next": 0.0, "enq_wall": time.time()}]
+    for _ in range(6):
+        if not wf3p.outbox:
+            break
+        wf3p.outbox[0]["next"] = 0.0
+        wf3p.drain_outbox()
+    wf3_pdead = wf3_dead_rows("w9:wf3poison")
+    check("wakefixv3 poison cap: max attempts dead-letters a row (not log-only)",
+          len(wf3_pdead) == 1 and "poison wake" in str(wf3_pdead[0].get("message"))
+          and not wf3p.outbox and len(wf3p_calls) == paths.OUTBOX_MAX_ATTEMPTS,
+          f"dead={wf3_pdead} calls={len(wf3p_calls)} outbox={len(wf3p.outbox)}")
+    wf3p.state_path.unlink(missing_ok=True)
+    wf3p.inbox_path.unlink(missing_ok=True)
+    wf3p.meter_path.unlink(missing_ok=True)
+    wf3_unlink_dead("w9:wf3poison")
+
+    # rollback flag: ORQ_OUTBOX_BUSY_COUNTS=1 makes busy count again.
+    wf3_unlink_dead("w9:wf3flag")
+    _wf3_old_busy = wf3_env("ORQ_OUTBOX_BUSY_COUNTS", "1")
+    wf3f, _ = fake_watcher("wf3flag", {"foreman-wf3flag": 5}, {}, pane_id="w9:wf3flag",
+                           allow=["w9:wf3f1"], proof_wait_s=0.3, meter=True,
+                           refresh="none", deliver="keep", coalesce=None, hold_max=None)
+    wf3f.panes = {"w9:wf3flag": _pane("foreman-wf3flag", "working"),
+                  "w9:wf3f1": _pane("worker-wf3flag")}
+    wf3f.outbox = [{"message": "wake flag worker-wf3flag",
+                    "announced": [("worker-wf3flag", 444)], "attempts": 0,
+                    "next": 0.0, "enq_wall": time.time()}]
+    paths.run = _fake_run([], stdout='{"result": {}}')
+    try:
+        for _ in range(6):
+            if not wf3f.outbox:
+                break
+            wf3f.outbox[0]["next"] = 0.0
+            wf3f.drain_outbox()
+    finally:
+        paths.run = wf3_real_run
+        wf3_restore_env("ORQ_OUTBOX_BUSY_COUNTS", _wf3_old_busy)
+    wf3_fdead = wf3_dead_rows("w9:wf3flag")
+    check("wakefixv3 ORQ_OUTBOX_BUSY_COUNTS=1: busy counts again to cap dead-letter",
+          not wf3f.outbox and len(wf3_fdead) == 1,
+          f"outbox={len(wf3f.outbox)} dead={wf3_fdead}")
+    wf3f.state_path.unlink(missing_ok=True)
+    wf3f.inbox_path.unlink(missing_ok=True)
+    wf3f.meter_path.unlink(missing_ok=True)
+    wf3_unlink_dead("w9:wf3flag")
+
+    # batch overflow: six large settles all announce across flush+follow-up,
+    # each metered exactly once.
+    wf3b, wf3b_sent = fake_watcher("wf3batch", {}, {}, pane_id="w9:wf3batch", meter=True)
+    wf3b_names = [f"worker-wf3batch{i}" for i in range(6)]
+    for wf3_name in wf3b_names:
+        (paths.OUT / f"{wf3_name}.md").write_text("status: done\n" + "z" * 300 + "\n")
+    wf3b.pending = {name: {"name": name, "status": "done", "enq_wall": time.time(),
+                           "fire_wall": time.time(), "seq": None} for name in wf3b_names}
+    wf3b.flush()
+    for _ in range(6):
+        if not wf3b.pending:
+            break
+        wf3b.run_timers()
+        if wf3b.pending:
+            wf3b.flush()
+    wf3b_joined = "\n\n".join(wf3b_sent)
+    try:
+        wf3b_rows = [json.loads(line) for line in wf3b.meter_path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        wf3b_rows = []
+    wf3b_counts = {name: sum(1 for row in wf3b_rows
+                             if row.get("kind") != "delivery" and row.get("name") == name)
+                   for name in wf3b_names}
+    check("wakefixv3 batch overflow: six settles all announce, each metered once",
+          all(wf3b_joined.count(f"[herdr event] {name} ") == 1 for name in wf3b_names)
+          and all(count == 1 for count in wf3b_counts.values()),
+          f"sent={len(wf3b_sent)} counts={wf3b_counts} pending={list(wf3b.pending)}")
+    for wf3_name in wf3b_names:
+        (paths.OUT / f"{wf3_name}.md").unlink(missing_ok=True)
+    wf3b.state_path.unlink(missing_ok=True)
+    wf3b.inbox_path.unlink(missing_ok=True)
+    wf3b.meter_path.unlink(missing_ok=True)
+
+    # hold scope: cross-slug working does not hold a foreman settle;
+    # same-family worker still holds then clears; ORQ_HOLD_SCOPE=all holds.
+    def wf3_hold_watcher(label, panes):
+        w, box = fake_watcher(label, {}, {}, pane_id="w9:wf3hold", meter=True,
+                              coalesce=0.05, hold_max=10.0)
+        w.panes = {pid: dict(entry) for pid, entry in panes.items()}
+        return w, box
+
+    wf3h_cross, wf3h_cross_sent = wf3_hold_watcher(
+        "wf3holdcross", {"w9:h1": _pane("foreman-wf3hold", "done"),
+                         "w9:h2": _pane("worker-otherzz", "working")})
+    wf3h_cross.enqueue("foreman-wf3hold", "done")
+    wf3h_cross_sent_n = len(wf3h_cross_sent)
+    wf3h_same, wf3h_same_sent = wf3_hold_watcher(
+        "wf3holdsame", {"w9:h1": _pane("foreman-wf3hold", "done"),
+                        "w9:h2": _pane("worker-wf3hold", "working")})
+    wf3h_same.enqueue("foreman-wf3hold", "done")
+    wf3h_held_n = len(wf3h_same_sent)
+    wf3h_same.panes["w9:h2"]["status"] = "idle"
+    wf3h_same.run_timers()
+    wf3h_cleared_n = len(wf3h_same_sent)
+    _wf3_old_scope = wf3_env("ORQ_HOLD_SCOPE", "all")
+    try:
+        wf3h_all, wf3h_all_sent = wf3_hold_watcher(
+            "wf3holdall", {"w9:h1": _pane("foreman-wf3hold", "done"),
+                           "w9:h2": _pane("worker-otherzz", "working")})
+        wf3h_all.enqueue("foreman-wf3hold", "done")
+        wf3h_all_n = len(wf3h_all_sent)
+    finally:
+        wf3_restore_env("ORQ_HOLD_SCOPE", _wf3_old_scope)
+    check("wakefixv3 hold scope: cross-slug flushes at once, same-family holds then clears, all-scope holds",
+          wf3h_cross_sent_n == 1 and wf3h_held_n == 0 and wf3h_cleared_n == 1 and wf3h_all_n == 0,
+          f"cross={wf3h_cross_sent_n} held={wf3h_held_n} cleared={wf3h_cleared_n} all={wf3h_all_n}")
+    for wf3hw in (wf3h_cross, wf3h_same, wf3h_all):
+        wf3hw.state_path.unlink(missing_ok=True)
+        wf3hw.inbox_path.unlink(missing_ok=True)
+        wf3hw.meter_path.unlink(missing_ok=True)
+
+    # instrumentation: meter row fields, delivery row, seed skips delivery.
+    wf3m, wf3m_sent = fake_watcher("wf3meter", {}, {}, pane_id="w9:wf3meter", meter=True)
+    (paths.OUT / "worker-wf3meter.md").write_text("status: done\nmeter result\n")
+    (paths.OUT / "worker-wf3meter2.md").write_text("status: blocked\nblocked result\n")
+    wf3m.pending = {"worker-wf3meter": {"name": "worker-wf3meter", "status": "done",
+                                        "enq_wall": time.time(), "fire_wall": time.time(), "seq": None}}
+    wf3m.flush()
+    wf3m.enqueue("worker-wf3meter2", "blocked")
+    try:
+        wf3m_rows = [json.loads(line) for line in wf3m.meter_path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        wf3m_rows = []
+    wf3m_row = next((r for r in wf3m_rows if r.get("name") == "worker-wf3meter"), {})
+    wf3m_row2 = next((r for r in wf3m_rows if r.get("name") == "worker-wf3meter2"), {})
+    wf3m_drows = [r for r in wf3m_rows if r.get("kind") == "delivery"]
+    wf3m_mtime = wf3m.report_head("worker-wf3meter")["mtime"]
+    wf3m_mtime2 = wf3m.report_head("worker-wf3meter2")["mtime"]
+    check("wakefixv3 meter row carries batch_size/flush_reason/report_mtime",
+          wf3m_row.get("batch_size") == 1 and wf3m_row.get("flush_reason") == "immediate"
+          and wf3m_row.get("report_mtime") == wf3m_mtime
+          and wf3m_row2.get("flush_reason") == "blocked"
+          and wf3m_row2.get("report_mtime") == wf3m_mtime2,
+          f"row={wf3m_row} row2={wf3m_row2}")
+    check("wakefixv3 delivery row: kind/outcome/attempts, no enq_wall",
+          bool(wf3m_drows) and all(r.get("outcome") in ("delivered", "busy", "failed")
+                                   and isinstance(r.get("attempts"), int)
+                                   and "enq_wall" not in r for r in wf3m_drows),
+          f"delivery={wf3m_drows}")
+    wf3m_seed = paths.TMP / "meter.selftest-wf3seed.jsonl"
+    wf3m_seed.write_text(
+        json.dumps({"ts": 100.0, "name": "worker-wf3meter", "status": "done",
+                    "seq": 1, "enq_wall": 90.0}) + "\n"
+        + json.dumps({"ts": 150.0, "kind": "delivery", "outcome": "delivered",
+                      "attempts": 1, "enq_wall": 0.0}) + "\n"
+        + json.dumps({"ts": 200.0, "name": "worker-wf3meter", "status": "done",
+                      "seq": 2, "enq_wall": 190.0}) + "\n")
+    wf3m.meter_path = wf3m_seed
+    wf3m._seed_hold_samples()
+    check("wakefixv3 seed skips delivery rows (no polluted gap)",
+          wf3m.hold_samples == [10.0, 10.0], f"samples={wf3m.hold_samples}")
+    wf3m_seed.unlink(missing_ok=True)
+    (paths.OUT / "worker-wf3meter.md").unlink(missing_ok=True)
+    (paths.OUT / "worker-wf3meter2.md").unlink(missing_ok=True)
+    wf3m.state_path.unlink(missing_ok=True)
+    wf3m.inbox_path.unlink(missing_ok=True)
+
+    # Review round 2 repros: B1 restart-overflow metered flag, D1 mixed-family
+    # immediate gate, D3 meter-loop report_head guard, D4 dead-letter
+    # malformed announced, D7 status/doctor dead-letter surfacing.
+    # B1: overflow leftovers are saved metered; a fresh watcher loads the
+    # state and flushes the follow-up; each settle metered exactly once.
+    wf3r_names = [f"worker-wf3restart{i}" for i in range(6)]
+    for wf3r_name in wf3r_names:
+        (paths.OUT / f"{wf3r_name}.md").write_text("status: done\n" + "z" * 300 + "\n")
+    wf3ra, _wf3ra_sent = fake_watcher("wf3restart", {}, {}, pane_id="w9:wf3restart", meter=True)
+    wf3ra.pending = {name: {"name": name, "status": "done", "enq_wall": time.time(),
+                            "fire_wall": time.time(), "seq": None} for name in wf3r_names}
+    wf3ra.flush()
+    wf3r_left = sorted(wf3ra.pending)
+    wf3rb, _wf3rb_sent = fake_watcher("wf3restart2", {}, {}, pane_id="w9:wf3restart2", meter=True)
+    wf3rb.state_path = wf3ra.state_path
+    wf3rb.meter_path = wf3ra.meter_path
+    wf3rb._load_state()
+    wf3rb.last_snapshot_count = 1
+    wf3rb.panes = {f"w9:r{i}": _pane(name, "idle") for i, name in enumerate(wf3r_left)}
+    wf3rb._validate_restored_pending()
+    for _ in range(6):
+        if not wf3rb.pending:
+            break
+        wf3rb.run_timers()
+        if wf3rb.pending:
+            wf3rb.flush()
+    try:
+        wf3r_rows = [json.loads(line) for line in wf3ra.meter_path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        wf3r_rows = []
+    wf3r_counts = {name: sum(1 for row in wf3r_rows
+                             if row.get("kind") != "delivery" and row.get("name") == name)
+                   for name in wf3r_names}
+    check("B1 restart overflow: leftovers restored after restart metered exactly once each",
+          bool(wf3r_left) and all(count == 1 for count in wf3r_counts.values())
+          and not wf3rb.pending,
+          f"leftovers={wf3r_left} counts={wf3r_counts} pending={list(wf3rb.pending)}")
+    for wf3r_name in wf3r_names:
+        (paths.OUT / f"{wf3r_name}.md").unlink(missing_ok=True)
+    wf3ra.state_path.unlink(missing_ok=True)
+    wf3ra.inbox_path.unlink(missing_ok=True)
+    wf3rb.inbox_path.unlink(missing_ok=True)
+    wf3ra.meter_path.unlink(missing_ok=True)
+
+    # D1: family A held by same-family work; a cross-family settle arriving
+    # must not release A's held settle early; both announce when A clears.
+    wf3rd, wf3rd_sent = fake_watcher("wf3mixfam", {}, {}, pane_id="w9:wf3mixfam", meter=True,
+                                     coalesce=0.05, hold_max=10.0)
+    wf3rd.panes = {"w9:m1": _pane("worker-wf3mix", "idle"),
+                   "w9:m2": _pane("worker-wf3mix-2", "working"),
+                   "w9:m3": _pane("worker-wf3other", "idle")}
+    wf3rd.enqueue("worker-wf3mix", "done")
+    wf3rd.enqueue("worker-wf3other", "done")
+    wf3r_early = len(wf3rd_sent)
+    wf3rd.panes["w9:m2"]["status"] = "idle"
+    wf3rd.run_timers()
+    wf3r_joined = "\n\n".join(wf3rd_sent)
+    check("D1 mixed-family gate: cross-family settle does not release held family early; both announce on clear",
+          wf3r_early == 0 and len(wf3rd_sent) == 1
+          and "[herdr event] worker-wf3mix " in wf3r_joined
+          and "[herdr event] worker-wf3other " in wf3r_joined,
+          f"early={wf3r_early} sent={len(wf3rd_sent)} pending={list(wf3rd.pending)}")
+    wf3rd.state_path.unlink(missing_ok=True)
+    wf3rd.inbox_path.unlink(missing_ok=True)
+    wf3rd.meter_path.unlink(missing_ok=True)
+
+    # D3: report_head raising in the meter loop (after pending is cleared)
+    # must not abort the flush; the settle still delivers, row mtime None.
+    wf3re, wf3re_sent = fake_watcher("wf3meterhead", {}, {}, pane_id="w9:wf3meterhead", meter=True)
+    wf3re.pending = {"worker-wf3meterhead": {"name": "worker-wf3meterhead", "status": "done",
+                                             "enq_wall": time.time(), "fire_wall": time.time(), "seq": None}}
+
+    def wf3r_boom(_name):
+        raise OSError("report_head boom (stubbed)")
+
+    wf3re.report_head = wf3r_boom
+    wf3r_exc = ""
+    try:
+        wf3re.flush()
+    except Exception as wf3r_error:  # asserted below, not swallowed
+        wf3r_exc = f"{type(wf3r_error).__name__}: {wf3r_error}"
+    try:
+        wf3re_rows = [json.loads(line) for line in wf3re.meter_path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        wf3re_rows = []
+    wf3r_row = next((r for r in wf3re_rows if r.get("name") == "worker-wf3meterhead"), {})
+    check("D3 meter loop: report_head OSError after pending clear does not abort flush",
+          not wf3r_exc and len(wf3re_sent) == 1 and not wf3re.pending
+          and wf3r_row.get("report_mtime") is None,
+          f"exc={wf3r_exc!r} sent={len(wf3re_sent)} pending={list(wf3re.pending)} row={wf3r_row}")
+    wf3re.state_path.unlink(missing_ok=True)
+    wf3re.inbox_path.unlink(missing_ok=True)
+    wf3re.meter_path.unlink(missing_ok=True)
+
+    # D4: malformed announced pairs in a dead-letter item are skipped and
+    # _dead_letter never raises (drain_outbox already popped the head).
+    wf3r_dead_pane = "w9:wf3deadfmt"
+    wf3_unlink_dead(wf3r_dead_pane)
+    wf3rf, _wf3rf_sent = fake_watcher("wf3deadfmt", {}, {}, pane_id=wf3r_dead_pane, meter=True)
+    wf3r_exc = ""
+    try:
+        wf3rf._dead_letter({"message": "fmt wake", "attempts": 2, "enq_wall": 123.0,
+                            "announced": [["ok-name", 111], ["bad"], "junk", 42,
+                                          ["x", "not-a-number"], ("tup-name", 222), None,
+                                          ["ok2", 333.5]]}, "test")
+        wf3rf._dead_letter({"message": "fmt wake 2", "announced": None}, "test")
+        wf3rf._dead_letter({"message": "fmt wake 3", "announced": "junkstring"}, "test")
+    except Exception as wf3r_error:  # asserted below, not swallowed
+        wf3r_exc = f"{type(wf3r_error).__name__}: {wf3r_error}"
+    wf3r_dead = wf3_dead_rows(wf3r_dead_pane)
+    check("D4 dead-letter: malformed announced pairs skipped, never raises out of _dead_letter",
+          not wf3r_exc and len(wf3r_dead) == 3
+          and wf3r_dead[0].get("announced") == [["ok-name", 111], ["tup-name", 222], ["ok2", 333.5]]
+          and wf3r_dead[1].get("announced") == [] and wf3r_dead[2].get("announced") == [],
+          f"exc={wf3r_exc!r} dead={wf3r_dead}")
+    wf3rf.state_path.unlink(missing_ok=True)
+    wf3rf.inbox_path.unlink(missing_ok=True)
+    wf3rf.meter_path.unlink(missing_ok=True)
+    wf3_unlink_dead(wf3r_dead_pane)
+
+    # D7: seeded wake-dead file surfaces through cmd_status and cmd_doctor
+    # (blank lines are not counted).
+    wf3r_stat_pane = "w9:pSelf"
+    wf3_unlink_dead(wf3r_stat_pane)
+    wf3r_dead_path = paths.TMP / f"wake-dead.{paths.pane_slug(wf3r_stat_pane)}.jsonl"
+    wf3r_dead_path.parent.mkdir(parents=True, exist_ok=True)
+    wf3r_dead_path.write_text('{"ts": 1}\n\n{"ts": 2}\n')
+    wf3r_stat_saved = _doctor_stubs("worker")
+    try:
+        wf3r_status_rc, wf3r_status_out = _capout(lambda: status_doctor.cmd_status(argparse.Namespace()))
+        _wf3r_doctor_rc, wf3r_doctor_out = _capout(lambda: status_doctor.cmd_doctor(None))
+    finally:
+        _uncap(wf3r_stat_saved)
+        wf3_unlink_dead(wf3r_stat_pane)
+    check("D7 status/doctor surface seeded dead-letter count (blank lines not counted)",
+          wf3r_status_rc == 0 and "dead-letter wakes: 2" in wf3r_status_out
+          and f"WARN dead-letter wakes for {wf3r_stat_pane}: 2" in wf3r_doctor_out,
+          f"status_rc={wf3r_status_rc} doctor_tail={wf3r_doctor_out.strip().splitlines()[-3:] if wf3r_doctor_out.strip() else []}")
 
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1

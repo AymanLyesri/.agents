@@ -11,8 +11,31 @@ from . import paths, registry
 class WatchMachineMixin:
     # -- state machine -------------------------------------------------------
 
-    def others_working(self) -> bool:
-        return any(entry["named"] and entry["status"] == "working" for entry in self.panes.values())
+    @staticmethod
+    def _family_key(name: str) -> str:
+        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name or "")
+        return re.sub(r"-\d+$", "", stem)
+
+    def others_working(self, names=None) -> bool:
+        # Sibling hold is family-scoped: a settle holds only for a working
+        # same-family sibling (slug after role/-N strip; N slices of one
+        # slug are one family). ORQ_HOLD_SCOPE=all restores the old
+        # all-pane hold. The watcher own pane and the settling panes
+        # themselves never count as the sibling.
+        if paths.hold_scope_all():
+            return any(entry["named"] and entry["status"] == "working"
+                       for entry in self.panes.values())
+        targets = list(names) if names is not None else list(self.pending)
+        if not targets:
+            return any(entry["named"] and entry["status"] == "working"
+                       for entry in self.panes.values())
+        families = {self._family_key(name) for name in targets}
+        settling = set(targets)
+        return any(
+            pid != self.pane and entry["named"] and entry["status"] == "working"
+            and entry.get("name") not in settling
+            and self._family_key(entry.get("name") or "") in families
+            for pid, entry in self.panes.items())
 
     def _seed_hold_samples(self) -> None:
         # Bounded tail seed: last 64KiB of meter.jsonl, last 200 settle gaps
@@ -30,7 +53,8 @@ class WatchMachineMixin:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)) \
+            if isinstance(row, dict) and row.get("kind") != "delivery" \
+                    and isinstance(row.get("ts"), (int, float)) \
                     and isinstance(row.get("enq_wall"), (int, float)):
                 gap = row["ts"] - row["enq_wall"]
                 if gap >= 0:
@@ -52,13 +76,16 @@ class WatchMachineMixin:
             return min(self.hold_max, max(self.coalesce, self._p75(self.hold_samples)))
         return self.hold_max
 
-    def meter_row(self, item: dict) -> None:
+    def meter_row(self, item: dict, batch_size=None, flush_reason=None,
+                  report_mtime=None) -> None:
         # No token/step field exists in any herdr row payload this code reads
         # (agent_rows pass-through, snapshot agents, agent get): the only numeric
         # source is state_change_seq, logged as seq — never relabelled as steps.
         ts = time.time()
         row = {"ts": ts, "name": item["name"], "status": item["status"],
-               "seq": item.get("seq"), "enq_wall": item.get("enq_wall")}
+               "seq": item.get("seq"), "enq_wall": item.get("enq_wall"),
+               "batch_size": batch_size, "flush_reason": flush_reason,
+               "report_mtime": report_mtime}
         enq_wall = item.get("enq_wall")
         if isinstance(enq_wall, (int, float)) and ts - enq_wall >= 0:
             self.hold_samples.append(ts - enq_wall)
@@ -69,44 +96,83 @@ class WatchMachineMixin:
         except OSError as error:
             paths.log(f"meter append failed for {item['name']}: {error}", self.pane)
 
-    def flush(self) -> None:
+    def flush(self, reason: str = "immediate") -> None:
         self.flush_at = None
         if not self.pending:
             return
+        originals = [dict(entry) if isinstance(entry, dict) else
+                     {"name": name, "status": entry, "enq_wall": None}
+                     for name, entry in self.pending.items()]
         items = []
-        for name, entry in self.pending.items():
-            if isinstance(entry, dict):
-                items.append({"name": entry["name"], "status": entry["status"],
-                              "seq": entry.get("seq") if isinstance(entry.get("seq"), int) else None,
-                              "enq_wall": entry.get("enq_wall")
-                              if isinstance(entry.get("enq_wall"), (int, float)) else None})
-            else:
-                items.append({"name": name, "status": entry, "seq": None, "enq_wall": None})
+        for orig in originals:
+            items.append({"name": orig["name"], "status": orig["status"],
+                          "seq": orig.get("seq") if isinstance(orig.get("seq"), int) else None,
+                          "enq_wall": orig.get("enq_wall")
+                          if isinstance(orig.get("enq_wall"), (int, float)) else None,
+                          "metered": bool(orig.get("metered"))})
         # Cleared before delivery, so metering here fires exactly once per settle:
         # immediate, held/coalesced, stall and restored pending all pass through.
+        # Overflow leftovers re-enter pending below flagged metered, so their
+        # follow-up flush does not meter a second time.
         self.pending = {}
         for item in items:
-            self.meter_row(item)
+            if not item["metered"]:
+                try:
+                    report = self.report_head(item["name"])
+                except OSError:
+                    report = None  # pending already cleared: never abort flush here
+                self.meter_row(item, batch_size=len(items), flush_reason=reason,
+                               report_mtime=report["mtime"] if report else None)
         if len(items) == 1:
             message, announced = self.compose_wake(items[0]["name"], items[0]["status"])
         else:
             message, announced = self.compose_batch(items)
         summary = ",".join(f"{item['name']}:{item['status']}" for item in items)
         paths.log(f"flush {summary} ({len(message)}B)", self.pane)
-        if self.deliver(message) is not False:
+        # Settles whose block did not fit the composed message (batch
+        # overflow) are not in it: re-queue them as follow-up pending.
+        # Header inclusion, not announced, decides: a delivered block with
+        # no report file is in the message but never in announced.
+        included = {item["name"] for item in items
+                    if f"[herdr event] {item['name']} " in message}
+        leftovers = [orig for orig in originals if orig["name"] not in included]
+        outcome = self._outcome_of(self.deliver(message))
+        if outcome == "delivered":
             for name, mtime in announced:
                 self.announced[name] = mtime
             self._save_state()
+            self._meter_delivery(outcome, 1)
         else:
             # Not delivered, not announced: marking it announced here is what
             # swallowed scout-exec-clmm - the settle was recorded as told, the
             # inbox copy was never re-sent, and reconciliation stayed silent.
-            # attempts=1: the delivery that just failed in this flush counts.
-            self.outbox.append({"message": message, "announced": announced, "attempts": 1,
-                                "next": paths.now() + self._backoff_delay(1)})
+            # Busy does not count an attempt (rollback flag restores counting);
+            # a real failure here counts 1, the delivery that just failed.
+            busy_uncounted = outcome == "busy" and not paths.busy_counts()
+            attempts = 0 if busy_uncounted else 1
+            included_enqs = [item["enq_wall"] for item in items
+                             if item["name"] in included
+                             and isinstance(item["enq_wall"], (int, float))]
+            self.outbox.append({"message": message, "announced": announced,
+                                "attempts": attempts,
+                                "enq_wall": min(included_enqs) if included_enqs else time.time(),
+                                "next": paths.now() + self._backoff_delay(max(1, attempts))})
             self._save_outbox()
             self._save_state()  # pending/flush change persists even when delivery failed
+            self._meter_delivery(outcome, attempts)
             paths.log(f"wake queued for retry ({summary})", self.pane)
+        if leftovers:
+            for orig in leftovers:
+                entry = dict(orig)
+                entry.setdefault("name", orig.get("name"))
+                if not isinstance(entry.get("enq_wall"), (int, float)):
+                    entry["enq_wall"] = time.time()
+                entry["fire_wall"] = time.time()
+                entry["metered"] = True
+                self.pending[entry["name"]] = entry
+            self.flush_at = paths.now()  # due on the next timers tick, no spin here
+            self._save_state()
+            paths.log(f"overflow re-queued {','.join(e['name'] for e in leftovers)}", self.pane)
 
     def enqueue(self, name: str, status: str) -> None:
         enq_wall = time.time()
@@ -116,9 +182,14 @@ class WatchMachineMixin:
         # Blocked and GONE bypass the hold (immediate); no sibling working is
         # immediate, as before. Sibling-working holds to the adaptive cap
         # (fire_wall = enq + cap); cap 0 is the kill-switch (coalesce only).
-        if status in ("blocked", "gone") or not self.others_working() \
-                or len(self.pending) > paths.MAX_PENDING:
-            self.flush()
+        # The immediate gate covers ALL pending (others_working() default):
+        # flush() ships every pending settle, so a new-settle-only check
+        # would release another family's held settle early.
+        if status in ("blocked", "gone"):
+            self.flush("blocked")
+            return
+        if not self.others_working() or len(self.pending) > paths.MAX_PENDING:
+            self.flush("immediate")
             return
         delay = self.coalesce if self.hold_max <= 0 else self._effective_hold()
         entry["fire_wall"] = enq_wall + delay

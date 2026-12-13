@@ -234,7 +234,10 @@ and never the grandchildren underneath him.
 ends his turn, and his own watcher wakes him; his `idle` without a report is a
 turn boundary, not a result. Angel's watcher therefore holds every `foreman-*`
 settle — `idle` or `done` — that has no `out/<name>.md`, and speaks on exactly
-three things:
+three things: The sibling-working batching hold (below) is family-scoped —
+the slug after stripping the role prefix and a trailing `-N` slice suffix —
+so only a working same-family sibling holds a settle, never work from other
+slugs; `ORQ_HOLD_SCOPE=all` restores the old all-pane hold.
 
 1. **the report exists** — the task's result, once, because the deliverable path
    is written at close and never before;
@@ -704,17 +707,28 @@ honest.
   instead of re-baselining them away. (All three rules exist because the opposite logic
   lost a scout settle on 2026-12-05: list rewrite without the own pane, a
   subset snapshot, then a restart.)
-- **Settles are batched.** With no sibling `working`, a settle flushes
-  immediately; with a sibling still `working`, it is held up to the cap
+- **Settles are batched.** With no same-family sibling `working`, a settle flushes
+  immediately; with a same-family sibling still `working`, it is held up to the cap
   (policy default 120 s, `HERDR_WATCH_HOLD_MAX_MS`; `0` = kill-switch, old
   coalesce only — `COALESCE` (3 s default, env `HERDR_WATCH_COALESCE_MS`) is
   now only the adaptive-hold floor and the cap-0 delay) and shipped with
-  anything that lands behind it, flushing early when siblings clear. A
+  anything that lands behind it, flushing early when siblings clear. Family is
+  the slug after stripping the role prefix and a trailing `-N` slice suffix
+  (`worker-<slug>-2` is family `<slug>`); `ORQ_HOLD_SCOPE=all` restores the
+  old all-pane hold. A
   `blocked`/`gone` never waits, and a child that starts `working` again
-  drops its held settle. A wake
+  drops its held settle. Settles whose block does not fit the batch cap are
+  re-enqueued as follow-up pending (metered once, at the first flush) and
+  ship in the next message, never dropped. A wake
   that cannot be delivered (the pane is blocked on a question prompt) is kept
   in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
+  Delivery is tri-state: a busy deferral (own pane working/unknown, refresh
+  failed) does not count an attempt and retries on later ticks
+  (`ORQ_OUTBOX_BUSY_COUNTS=1` restores counting it); a busy entry older than
+  30 minutes, and a real-failure head at the attempt cap, dead-letter to
+  `wake-dead.<pane>.jsonl` in the state dir (count surfaced by `orq status`
+  and `orq doctor`) instead of vanishing.
   `orq watch --restart` reloads the outbox, so a settle queued before a
   restart is delivered after it. `orq watch --selftest` (checks in
   `orq_impl/selftest.py`) proves the batching, hold, quiet-net,

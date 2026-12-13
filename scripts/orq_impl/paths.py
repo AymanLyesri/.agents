@@ -72,7 +72,19 @@ LOG_ROTATE_BYTES = 10 * 1024 * 1024  # policy: rotate LOG past 10MB to a single 
 BATCH_CAP = 1800
 OUTBOX_BACKOFF_BASE_S = 5.0  # policy: first outbox retry delay, doubles per failed attempt
 OUTBOX_BACKOFF_CAP_S = 60.0  # policy: outbox retry delay cap
-OUTBOX_MAX_ATTEMPTS = 5  # policy: drop the outbox head after this many failed deliveries
+OUTBOX_MAX_ATTEMPTS = 5  # policy: dead-letter the outbox head after this many failed deliveries
+OUTBOX_BUSY_DEAD_AGE_S = 30 * 60  # policy: a busy outbox entry older than this dead-letters
+
+
+def busy_counts() -> bool:
+    # Rollback (wakefixv3): ORQ_OUTBOX_BUSY_COUNTS=1 restores counting busy
+    # deferrals as attempts. Read dynamically so tests can toggle it.
+    return os.environ.get("ORQ_OUTBOX_BUSY_COUNTS") == "1"
+
+
+def hold_scope_all() -> bool:
+    # Rollback (wakefixv3): ORQ_HOLD_SCOPE=all restores the all-pane hold.
+    return os.environ.get("ORQ_HOLD_SCOPE") == "all"
 TICK = _envnum("ORQ_TICK_S", 10.0)
 # Own-pane absence in a snapshot is not death: snapshots arrive as subsets
 # (2026-12-05 10:57Z and 11:00Z dropped whole panes and both watchers in the

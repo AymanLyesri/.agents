@@ -1,22 +1,20 @@
-"""Extracted from watcher.py group B (delivery/outbox/compose). Semantics frozen; Watcher inherits via DeliveryMixin.
-Delivery outcomes (the _deliver state machine; flush queues and
-drain_outbox retains-with-backoff, both unannounced, on False):
-- defer-busy: own pane working -> log + False (queued/retained unannounced).
-- defer-unknown: own pane status unknown -> log + False (same).
-- defer-refresh-exception: entry refresh raises -> log
-  "delivery deferred: refresh failed: ..." + False BEFORE any prompt or
-  before-snapshots (queued/retained unannounced, no prompt, no announce).
-  A refresh exception inside turn_observed likewise returns False: no
-  proof from the stale cache this poll.
-- drain-drop-after-max-attempts: an outbox head that reaches
-  OUTBOX_MAX_ATTEMPTS failed deliveries is popped and logged as skipped,
-  its settles left unannounced, and the next entry behind it proceeds.
-- prompt-envelope-error -> retry unannounced: error envelope or prompt
-  failure -> False after the 2-attempt policy (queued/retained).
-- proof-timeout -> retry unannounced: clean prompt but no turn observed
-  before the deadline -> False, no second prompt in this call.
-- announced ONLY on envelope-clean + observed seq/status proof: the sole
-  True path; flush/drain_outbox announce only on non-False.
+"""Extracted from watcher.py group B (delivery/outbox/compose). Watcher inherits via DeliveryMixin.
+Delivery outcomes (the _deliver state machine returns tri-state
+"delivered" / "busy" / "failed"; flush queues and drain_outbox retains
+unannounced except on delivered):
+- busy: own pane working, own status unknown, or entry refresh raises ->
+  log + "busy" BEFORE any prompt (queued/retained unannounced, attempt NOT
+  counted unless ORQ_OUTBOX_BUSY_COUNTS=1; a busy entry older than
+  OUTBOX_BUSY_DEAD_AGE_S dead-letters in drain_outbox). A refresh exception
+  inside turn_observed likewise yields no proof from the stale cache.
+- failed: prompt-envelope-error (after the 2-attempt policy) or
+  proof-timeout (clean prompt, no turn observed, no second prompt) ->
+  "failed", counted with backoff; at OUTBOX_MAX_ATTEMPTS the head
+  dead-letters (wake-dead.<pane>.jsonl) instead of a log-only drop.
+- delivered: envelope-clean + observed seq/status proof, the sole
+  delivered path; flush/drain_outbox announce only on delivered.
+Legacy deliver seams returning True/None/False normalise to
+delivered/delivered/failed via _outcome_of.
 """
 from __future__ import annotations
 
@@ -66,7 +64,54 @@ class DeliveryMixin:
         except (paths.OrqError, KeyError, TypeError):
             return None
 
-    def _deliver(self, message: str) -> bool:
+    @staticmethod
+    def _outcome_of(result) -> str:
+        if result == "busy":
+            return "busy"
+        if result in ("delivered", True, None):
+            return "delivered"
+        if result in ("failed", False):
+            return "failed"
+        return "delivered" if result else "failed"
+
+    def _dead_letter_path(self):
+        return self.inbox_path.parent / f"wake-dead.{paths.pane_slug(self.pane)}.jsonl"
+
+    def _dead_letter(self, item: dict, reason: str) -> None:
+        # Row construction stays inside the try and announced pairs are
+        # validated: drain_outbox has already popped the head, so a raise
+        # here would lose the entry and abort the drain. Same pair shape
+        # _load_outbox restores (str name, numeric mtime); skip the rest.
+        try:
+            announced = []
+            raw = item.get("announced") if isinstance(item, dict) else None
+            for pair in raw if isinstance(raw, list) else []:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 \
+                        and isinstance(pair[0], str) and isinstance(pair[1], (int, float)):
+                    announced.append([pair[0], pair[1]])
+            row = {"ts": time.time(), "pane": self.pane, "reason": reason,
+                   "attempts": item.get("attempts") if isinstance(item.get("attempts"), int) else 0,
+                   "enq_wall": item.get("enq_wall") if isinstance(item.get("enq_wall"), (int, float)) else None,
+                   "message": item.get("message", ""),
+                   "announced": announced}
+            path = self._dead_letter_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except (OSError, TypeError, ValueError, AttributeError) as error:
+            paths.log(f"dead-letter append failed: {error}", self.pane)
+
+    def _meter_delivery(self, outcome: str, attempts: int) -> None:
+        row = {"ts": time.time(), "kind": "delivery", "outcome": outcome,
+               "attempts": attempts if isinstance(attempts, int) else 0,
+               "pane": self.pane}
+        try:
+            with self.meter_path.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except OSError as error:
+            paths.log(f"meter delivery append failed: {error}", self.pane)
+
+    def _deliver(self, message: str) -> str:
         # Deferral is delivery, not holding: a working own pane cannot take
         # this as a new turn yet, so return False and let flush/outbox retry
         # it when the pane next idles. Blocked settles still flush at once.
@@ -76,14 +121,14 @@ class DeliveryMixin:
             self.refresh()
         except Exception as error:
             paths.log(f"delivery deferred: refresh failed: {error}", self.pane)
-            return False
+            return "busy"
         own = self.panes.get(self.pane) or {}
         if not own.get("status"):
             paths.log(f"delivery deferred: own pane {self.pane} status unknown", self.pane)
-            return False
+            return "busy"
         if own.get("status") == "working":
             paths.log(f"delivery deferred: own pane {self.pane} working", self.pane)
-            return False
+            return "busy"
         before_status = own.get("status")
         own_name = own.get("name") or None
         before_seq = self._read_seq_or_none(own_name)
@@ -121,7 +166,7 @@ class DeliveryMixin:
                     while True:
                         if turn_observed():
                             paths.log(f"prompted {self.pane} ({len(message)}B)", self.pane)
-                            return True
+                            return "delivered"
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
@@ -129,7 +174,7 @@ class DeliveryMixin:
                     # Unproven: no second prompt here; the outbox retry may
                     # re-prompt later (at-least-once, see report).
                     paths.log(f"prompt unproven: no turn observed for {self.pane}", self.pane)
-                    return False
+                    return "failed"
                 detail = envelope_error.get("message") if isinstance(envelope_error, dict) else envelope_error
                 error = str(detail or (proc.stderr or proc.stdout).strip())[:300]
             except (paths.OrqError, subprocess.SubprocessError, OSError) as caught:
@@ -139,7 +184,7 @@ class DeliveryMixin:
         # Queueing is the caller's job (flush/drain_outbox persist the outbox);
         # this seam only reports the outcome.
         paths.log(f"prompt failed: {error}", self.pane)
-        return False
+        return "failed"
 
     @staticmethod
     def _backoff_delay(attempts: int) -> float:
@@ -160,12 +205,14 @@ class DeliveryMixin:
                     continue
                 attempts = entry.get("attempts")
                 next_mono = entry.get("next")
+                enq_wall = entry.get("enq_wall")
                 lines.append(json.dumps({
                     "message": entry["message"],
                     "announced": [[name, mtime] for name, mtime in entry.get("announced", [])],
                     "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
                     "next_wall": next_mono + offset if isinstance(next_mono, (int, float))
                     else time.time(),
+                    "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else time.time(),
                 }))
             if not lines:
                 self.inbox_path.unlink(missing_ok=True)
@@ -211,18 +258,21 @@ class DeliveryMixin:
                     announced.append((pair[0], pair[1]))
             next_wall = entry.get("next_wall")
             due = paths.now() + (next_wall - time.time()) if isinstance(next_wall, (int, float)) else paths.now()
+            enq_wall = entry.get("enq_wall")
             structured.append({
                 "message": entry["message"],
                 "announced": announced,
                 "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
                 "next": due,
+                "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else time.time(),
             })
         if structured is None:
             message = text.strip("\n")
             if message.startswith("---\n"):
                 message = message[4:]
             if message.strip():
-                structured = [{"message": message, "announced": [], "attempts": 0, "next": paths.now()}]
+                structured = [{"message": message, "announced": [], "attempts": 0,
+                               "next": paths.now(), "enq_wall": time.time()}]
         self.outbox = structured or []
         if self.outbox:
             paths.log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
@@ -248,24 +298,49 @@ class DeliveryMixin:
     def drain_outbox(self) -> None:
         while self.outbox and self.outbox[0]["next"] <= paths.now():
             item = self.outbox.pop(0)
-            if self.deliver(item["message"]) is not False:
+            if not isinstance(item.get("enq_wall"), (int, float)):
+                item["enq_wall"] = time.time()
+            prior = item.get("attempts") if isinstance(item.get("attempts"), int) else 0
+            outcome = self._outcome_of(self.deliver(item["message"]))
+            if outcome == "delivered":
                 for name, mtime in item.get("announced", []):
                     self.announced[name] = mtime
                 self._save_state()
                 self._save_outbox()
                 paths.log(f"queued wake delivered on retry ({len(item['message'])}B)", self.pane)
-            else:
-                attempts = item.get("attempts")
-                item["attempts"] = (attempts if isinstance(attempts, int) else 0) + 1
-                if item["attempts"] >= paths.OUTBOX_MAX_ATTEMPTS:
-                    # Policy: skip-after-N — a poison head must not block the
-                    # queue forever; entries behind it then proceed. Its
-                    # settles stay unannounced, so they can be re-announced.
-                    paths.log(f"outbox head skipped after {item['attempts']} attempts: "
+                self._meter_delivery(outcome, prior + 1)
+                continue
+            if outcome == "busy" and not paths.busy_counts():
+                # Busy does not count an attempt; retry on a later tick.
+                # A busy entry older than the ceiling dead-letters instead
+                # of blocking the queue forever.
+                if time.time() - item["enq_wall"] > paths.OUTBOX_BUSY_DEAD_AGE_S:
+                    item["attempts"] = prior
+                    self._dead_letter(item, "busy-age")
+                    paths.log(f"outbox head dead-lettered (busy >30min): "
                         f"{item['message'][:80]!r}", self.pane)
                     self._save_outbox()
+                    self._meter_delivery(outcome, prior)
                     continue
-                item["next"] = paths.now() + self._backoff_delay(item["attempts"])
+                item["attempts"] = prior
+                item["next"] = paths.now() + self._backoff_delay(max(1, prior))
                 self.outbox.insert(0, item)
                 self._save_outbox()
+                self._meter_delivery(outcome, prior)
                 break
+            item["attempts"] = prior + 1
+            if item["attempts"] >= paths.OUTBOX_MAX_ATTEMPTS:
+                # Policy: dead-letter at the cap — a poison head must not
+                # block the queue forever; entries behind it then proceed.
+                # Its settles stay unannounced, so they can be re-announced.
+                paths.log(f"outbox head skipped after {item['attempts']} attempts: "
+                    f"{item['message'][:80]!r}", self.pane)
+                self._dead_letter(item, "max-attempts")
+                self._save_outbox()
+                self._meter_delivery(outcome, item["attempts"])
+                continue
+            item["next"] = paths.now() + self._backoff_delay(item["attempts"])
+            self.outbox.insert(0, item)
+            self._save_outbox()
+            self._meter_delivery(outcome, item["attempts"])
+            break

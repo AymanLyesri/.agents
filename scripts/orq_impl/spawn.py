@@ -291,15 +291,20 @@ def cmd_spawn(args) -> int:
     paths.require_pane()
     check_spawn_ownership(paths.caller_name(), role, slug)
 
+    _spawn_t0 = time.monotonic()
     sid = create_session(role, model, name, cwd=workdir)
+    paths.log(f"spawn timing mint {name}: {time.monotonic() - _spawn_t0:.3f}s", paths.self_pane() or None)
 
     pane_id = None
     try:
+        _split_t0 = time.monotonic()
         pane = paths.herdr_json("pane", "split", "--current", "--direction", "down", "--cwd", str(workdir), "--no-focus")
         pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
         moved = paths.herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
         pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
+        paths.log(f"spawn timing split-move {name}: {time.monotonic() - _split_t0:.3f}s", paths.self_pane() or None)
 
+        _start_t0 = time.monotonic()
         last = ""
         for _ in range(5):
             started = paths.run(
@@ -316,6 +321,7 @@ def cmd_spawn(args) -> int:
             time.sleep(1)
         else:
             raise paths.OrqError(f"start failed: {last[:300]}")
+        paths.log(f"spawn timing start {name}: {time.monotonic() - _start_t0:.3f}s", paths.self_pane() or None)
 
         existing = paths.read_allow(paths.require_pane())
         if pane_id not in existing:

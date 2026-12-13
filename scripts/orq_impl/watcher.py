@@ -101,10 +101,11 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         self.drain_outbox()
         # Tick check in the loop path: a held settle flushes early once no
         # sibling remains working, else at cap expiry (flush_at).
-        if self.pending and self.flush_at is not None and not self.others_working():
-            self.flush()
+        if self.pending and self.flush_at is not None \
+                and not self.others_working(list(self.pending)):
+            self.flush("sibling-cleared")
         elif self.flush_at is not None and paths.now() >= self.flush_at:
-            self.flush()
+            self.flush("cap")
         if self.sweep_at <= paths.now():
             self.sweep_at = paths.now() + paths.SWEEP
             try:

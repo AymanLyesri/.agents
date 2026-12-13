@@ -16,6 +16,32 @@ from pathlib import Path
 from . import paths, registry, spawn
 
 
+def dead_letter_count(pane: str | None = None) -> int:
+    """Rows across wake-dead.<pane>.jsonl files (one pane, or all panes)."""
+    seen: set[Path] = set()
+    total = 0
+    if pane:
+        candidates = [paths.TMP / f"wake-dead.{paths.pane_slug(pane)}.jsonl",
+                      paths.LEGACY / f"wake-dead.{paths.pane_slug(pane)}.jsonl"]
+    else:
+        candidates = list(paths.TMP.glob("wake-dead.*.jsonl")) \
+            + list(paths.LEGACY.glob("wake-dead.*.jsonl"))
+    for path in candidates:
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            with path.open(errors="replace") as handle:
+                total += sum(1 for line in handle if line.strip())
+        except OSError:
+            continue
+    return total
+
+
 def cmd_status(_args) -> int:
     pane = paths.self_pane()
     ws = paths.self_ws()
@@ -69,6 +95,7 @@ def cmd_status(_args) -> int:
     dead = listed - {row["pane_id"] for row in rows if row.get("pane_id")}
     if dead:
         print(f"\nstale watch entries: {len(dead)} (orq retire <slug>, or they are ignored)")
+    print(f"dead-letter wakes: {dead_letter_count(pane or None)}")
     print(f"\nregistry: {len(reg)} record(s) in {paths.STATE}")
     return 0
 
@@ -210,6 +237,8 @@ def cmd_doctor(_args) -> int:
         except OSError:
             subscribed = False
         warn(subscribed, f"watcher log has a subscription for {pane} ({paths.LOG})")
+        _dead_n = dead_letter_count(pane)
+        warn(_dead_n == 0, f"dead-letter wakes for {pane}: {_dead_n} (wake-dead.{paths.pane_slug(pane)}.jsonl)")
     check(os.access(paths.TMP, os.W_OK), f"{paths.TMP} writable")
 
     failures = [label for ok, label in checks if not ok]

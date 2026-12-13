@@ -187,6 +187,7 @@ class WatchStateMixin:
                     "enq_wall": entry.get("enq_wall") if isinstance(entry.get("enq_wall"), (int, float)) else 0.0,
                     "fire_wall": entry.get("fire_wall") if isinstance(entry.get("fire_wall"), (int, float)) else None,
                     "seq": seq if isinstance(seq, int) else None,
+                    "metered": bool(entry.get("metered")),
                 })
         self._restored_pending = restored
         flush_wall = payload.get("flush_wall")

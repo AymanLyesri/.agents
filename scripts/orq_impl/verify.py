@@ -104,6 +104,7 @@ def cmd_verify(args) -> int:
         timeout_s = VERIFY_DEFAULT_TIMEOUT_S
     head_pre = registry.git_head(wt)
     dirty_pre = registry.git_dirty(wt)
+    _verify_t0 = time.monotonic()
     proc = subprocess.Popen(
         ["/bin/sh", "-c", cmd], cwd=Path(wt),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -133,6 +134,7 @@ def cmd_verify(args) -> int:
     # selftest gate check, so base name is kept alongside the per-run copy.
     (paths.OUT / f"{args.slug}.verify.log").write_text(output)
     digest = hashlib.sha256(output.encode()).hexdigest()
+    elapsed_s = round(time.monotonic() - _verify_t0, 3)
     exit_code = 124 if timed_out else proc.returncode
     head = registry.git_head(wt)
     dirty = dirty_pre or registry.git_dirty(wt)
@@ -149,6 +151,7 @@ def cmd_verify(args) -> int:
             "timed_out": timed_out,
             "timeout_s": timeout_s,
             "sha256": digest,
+            "elapsed_s": elapsed_s,
             "ts": paths.iso(),
         }
 
