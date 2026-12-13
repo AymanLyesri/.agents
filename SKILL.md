@@ -349,7 +349,14 @@ For every task the user gives you:
    sends the diff to his `reviewer-<slug>` before reporting it done; review of
    a landed slice can run while his next slice is still building. Angel
    verifies the evidence, not the chain.
-8. **You verify the evidence and report to the user.**
+8. **You verify the evidence and report to the user.** On every substantive
+   settle, give the short chat report per `agents/angel.md` "Telling him the
+   result": shipped/blocked/failed (failure or block first, 1-2 lines),
+   evidence — the verify result plus the diff stat or landed commit, never a
+   foreman summary alone — deferred/risky or "none", and the one decision
+   needed, if there is one, otherwise omit it or say "none". Few lines per
+   field at most, one skim-able message; trivial inline asks and mere
+   running updates exempt.
 
 Angel routes to a foreman by default; the foreman-internal column is his crew,
 dispatched by him. Angel's only direct-to-leaf routes are the closed list in
