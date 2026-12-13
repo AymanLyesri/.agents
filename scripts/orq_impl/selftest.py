@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -521,7 +522,10 @@ def selftest() -> int:
                                      "enq_wall": time.time(), "fire_wall": time.time(), "seq": None}}
     watcher.flush()
     paths.run = real_run
-    kept = watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
+    kept = (watcher.inbox_path.exists() and "worker-a" in watcher.inbox_path.read_text()
+            and bool(re.search(r"wake-id: [0-9a-f]{12}", watcher.inbox_path.read_text()))
+            and bool(watcher.outbox)
+            and bool(re.match(r"^wake-id: [0-9a-f]{12}$", watcher.outbox[0]["message"].split("\n")[0])))
     check("an undelivered wake lands in the inbox", kept, str(watcher.inbox_path))
     check("an undelivered wake stays queued for retry", len(watcher.outbox) == 1,
           f"{len(watcher.outbox)} queued")
@@ -534,7 +538,8 @@ def selftest() -> int:
     before_retry = len(sent)
     watcher.run_timers()
     check("a queued wake is delivered on retry",
-          len(sent) == before_retry + 1 and "worker-a" in sent[-1],
+          len(sent) == before_retry + 1 and "worker-a" in sent[-1]
+          and bool(re.search(r"wake-id: [0-9a-f]{12}", sent[-1])),
           f"{len(sent) - before_retry} prompt(s)")
     check("a delivered retry leaves the outbox and the inbox",
           not watcher.outbox
@@ -851,11 +856,13 @@ def selftest() -> int:
 
     pw, _pw_sent = fake_watcher("fpoison", {}, {})
     pw.deliver = picky_deliver
+    # Oversize poison (>BATCH_CAP) is sent alone under the first-entry rule,
+    # so the good entry behind it is not merged into its prompts.
     pw.outbox = [
-        {"message": "poison wake worker-poison", "announced": [("worker-poison", 111)],
-         "attempts": 0, "next": paths.now()},
+        {"message": "poison wake worker-poison " + "x" * 1900, "announced": [("worker-poison", 111)],
+         "attempts": 0, "next": paths.now(), "enq_wall": time.time()},
         {"message": "good wake worker-good", "announced": [("worker-good", 222)],
-         "attempts": 0, "next": paths.now()},
+         "attempts": 0, "next": paths.now(), "enq_wall": time.time()},
     ]
     pw._save_outbox()
     delays: list[float] = []
@@ -867,8 +874,8 @@ def selftest() -> int:
         pw.drain_outbox()
         if pw.outbox and "poison" in pw.outbox[0]["message"]:
             delays.append(pw.outbox[0]["next"] - attempt_at)
-    poison_tried = poison_calls.count("poison wake worker-poison")
-    good_tried = poison_calls.count("good wake worker-good")
+    poison_tried = sum(1 for call in poison_calls if "poison wake worker-poison" in call)
+    good_tried = sum(1 for call in poison_calls if "good wake worker-good" in call)
     try:
         selftest_log = paths.LOG.read_text(errors="replace")[len(log_before):]
     except OSError:
@@ -897,6 +904,12 @@ def selftest() -> int:
         bdst.outbox[0]["next"] = 0.0
     bdst.drain_outbox()
     bdst.drain_outbox()
+    _reload_msg = reloaded.get("message", "")
+    _reload_lines = _reload_msg.split("\n")
+    _reload_ok = (len(_reload_lines) == 2
+                  and bool(re.match(r"^wake-id: [0-9a-f]{12}$", _reload_lines[0]))
+                  and _reload_lines[1] == "queued wake worker-queued")
+    _expected_sent = ["repeat of an earlier wake; ignore if handled\n" + _reload_msg]
     check("announced survives reload (no duplicate); backoff grows, skip-after-N",
           len(delays) == 4
           and all(abs(d - expected) < 1.5 for d, expected in zip(delays, (5.0, 10.0, 20.0, 40.0)))
@@ -908,10 +921,10 @@ def selftest() -> int:
           and "worker-poison" not in pw.announced
           and not pw.outbox and not pw.inbox_path.exists()
           and bdst.announced.get("worker-done") == 999 and no_duplicate
-          and reloaded.get("message") == "queued wake worker-queued"
+          and _reload_ok
           and reloaded.get("announced") == [("worker-queued", 555)]
           and reloaded.get("attempts") == 2 and 5 < remaining <= 10.5
-          and bdst_sent == ["queued wake worker-queued"]
+          and bdst_sent == _expected_sent
           and bdst.announced.get("worker-queued") == 555
           and not bdst.outbox and not bdst.inbox_path.exists(),
           f"delays={delays} poison={poison_tried} good={good_tried} "
@@ -3142,20 +3155,25 @@ def selftest() -> int:
           wf_blocked_queued and len(wf_prompts) == wf_before + 1 and not wf_d.outbox
           and wf_d.announced.get("worker-wfd") == wf_d.report_head("worker-wfd")["mtime"],
           f"queued={wf_blocked_queued} prompts={len(wf_prompts) - wf_before} announced={wf_d.announced}")
-    # D4: drain_outbox breaks after the first False (existing loop), so one
-    # pass pays at most one proof poll; the second due entry is untouched.
+    # D4 (merged): two due entries join one prompt; an unproven False counts
+    # both entries ([1,1]) in a single proof poll, order preserved.
     wf_d.announced.pop("worker-wfd", None)
     wf_d.refresh = lambda: None
     wf_d.panes["w9:wfD"] = {"name": "foreman-wfd", "status": "idle", "named": True}
     wf_mode["kind"] = "ok"
-    wf_d.outbox = [{"message": "wake drain first", "announced": [], "attempts": 0, "next": 0.0},
-                   {"message": "wake drain second", "announced": [], "attempts": 0, "next": 0.0}]
+    wf_d.outbox = [{"message": "wake drain first", "announced": [], "attempts": 0, "next": 0.0,
+                    "enq_wall": time.time()},
+                   {"message": "wake drain second", "announced": [], "attempts": 0, "next": 0.0,
+                    "enq_wall": time.time()}]
     wf_before = len(wf_prompts)
     wf_d.drain_outbox()
-    check("wakefix D4: drain stops after first unproven False (one proof poll per pass)",
+    _d4_prompt = wf_prompts[-1][-1] if len(wf_prompts) > wf_before else ""
+    check("wakefix D4: merged drain sends one prompt, both due entries counted [1,1]",
           len(wf_prompts) == wf_before + 1 and len(wf_d.outbox) == 2
-          and wf_d.outbox[0]["attempts"] == 1 and wf_d.outbox[1]["attempts"] == 0,
-          f"prompts={len(wf_prompts) - wf_before} outbox={[(e['attempts']) for e in wf_d.outbox]}")
+          and wf_d.outbox[0]["attempts"] == 1 and wf_d.outbox[1]["attempts"] == 1
+          and 0 <= _d4_prompt.find("wake drain first") < _d4_prompt.find("wake drain second"),
+          f"prompts={len(wf_prompts) - wf_before} prompt={_d4_prompt!r} "
+          f"outbox={[(e['attempts']) for e in wf_d.outbox]}")
     wf_d.outbox.clear()
     paths.run = wf_real_run
     (paths.OUT / "worker-wfd.md").unlink(missing_ok=True)
@@ -3633,6 +3651,8 @@ def selftest() -> int:
     wf3_pdead = wf3_dead_rows("w9:wf3poison")
     check("wakefixv3 poison cap: max attempts dead-letters a row (not log-only)",
           len(wf3_pdead) == 1 and "poison wake" in str(wf3_pdead[0].get("message"))
+          and bool(re.match(r"^wake-id: [0-9a-f]{12}$",
+                            str(wf3_pdead[0].get("message", "")).split("\n")[0]))
           and not wf3p.outbox and len(wf3p_calls) == paths.OUTBOX_MAX_ATTEMPTS,
           f"dead={wf3_pdead} calls={len(wf3p_calls)} outbox={len(wf3p.outbox)}")
     wf3p.state_path.unlink(missing_ok=True)
@@ -4319,6 +4339,475 @@ def selftest() -> int:
               f"rc={rc} calls={cli_calls} out={out.strip()!r}")
     finally:
         _uncap(land_real)
+
+    # 46. wakemerge: merged drain, text-carried wake-id, status <slug>.
+    def s46_rows(path):
+        try:
+            return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        except (OSError, ValueError):
+            return []
+
+    def s46_delivery(w):
+        return [row for row in s46_rows(w.meter_path) if row.get("kind") == "delivery"]
+
+    def s46_dead(pane_id):
+        return s46_rows(paths.TMP / f"wake-dead.{paths.pane_slug(pane_id)}.jsonl")
+
+    def s46_clean(w, pane_id=None):
+        w.state_path.unlink(missing_ok=True)
+        w.inbox_path.unlink(missing_ok=True)
+        w.meter_path.unlink(missing_ok=True)
+        if pane_id:
+            (paths.TMP / f"wake-dead.{paths.pane_slug(pane_id)}.jsonl").unlink(missing_ok=True)
+
+    def s46_entry(message, announced=None, attempts=0, nxt=0.0, enq=None):
+        return {"message": message, "announced": announced or [], "attempts": attempts,
+                "next": nxt, "enq_wall": time.time() if enq is None else enq}
+
+    # (a) merged delivered.
+    s46a_pane = "w9:s46a"
+    s46a, s46a_box = fake_watcher("s46a", {}, {}, pane_id=s46a_pane, meter=True)
+    s46a.outbox = [s46_entry("alpha wake one", [("worker-alpha", 111)]),
+                   s46_entry("beta wake two", [("worker-beta", 222)])]
+    s46a.drain_outbox()
+    s46a_del = s46_delivery(s46a)
+    check("wakemerge 46a merged delivered: one prompt in order, announced union, one meter row attempts=1",
+          len(s46a_box) == 1
+          and 0 <= s46a_box[0].find("alpha wake one") < s46a_box[0].find("beta wake two")
+          and "repeat of an earlier wake" not in s46a_box[0]
+          and s46a.announced.get("worker-alpha") == 111 and s46a.announced.get("worker-beta") == 222
+          and not s46a.outbox and len(s46a_del) == 1 and s46a_del[0].get("attempts") == 1
+          and s46a_del[0].get("outcome") == "delivered",
+          f"prompts={len(s46a_box)} announced={s46a.announced} meter={s46a_del}")
+    s46_clean(s46a, s46a_pane)
+
+    # (b) cap: joined length decides; first entry always in, even oversize.
+    s46b_pane = "w9:s46b"
+    s46b, _s46b_box0 = fake_watcher("s46b", {}, {}, pane_id=s46b_pane, meter=True)
+    s46b_box: list = []
+    s46b_snap: list = []
+
+    def s46b_deliver(message):
+        s46b_box.append(message)
+        s46b_snap.append([(e["message"], e.get("attempts")) for e in s46b.outbox])
+        return True
+
+    s46b.deliver = s46b_deliver
+    s46b.outbox = [s46_entry("A" * 1000, [("worker-capone", 1)]),
+                   s46_entry("B" * 1000, [("worker-captwo", 2)])]
+    s46b.drain_outbox()
+    s46bo, s46bo_box = fake_watcher("s46bo", {}, {}, pane_id="w9:s46bo", meter=True)
+    s46bo.outbox = [s46_entry("C" * 1900, [("worker-oversize", 3)])]
+    s46bo.drain_outbox()
+    check("wakemerge 46b cap: 1000+1000 sends first alone (second untouched at first call), 1900 alone",
+          len(s46b_box) == 2 and "A" * 1000 in s46b_box[0] and "B" * 1000 not in s46b_box[0]
+          and "B" * 1000 in s46b_box[1]
+          and bool(s46b_snap) and len(s46b_snap[0]) == 1 and s46b_snap[0][0][1] == 0
+          and "B" * 1000 in s46b_snap[0][0][0]
+          and len(s46bo_box) == 1 and "C" * 1900 in s46bo_box[0] and not s46bo.outbox,
+          f"prompts={len(s46b_box)},{len(s46bo_box)} snap_attempts="
+          f"{s46b_snap[0][0][1] if s46b_snap else None}")
+    s46_clean(s46b, s46b_pane)
+    s46_clean(s46bo, "w9:s46bo")
+
+    # (c) non-due stops collection.
+    s46c_pane = "w9:s46c"
+    s46c, s46c_box = fake_watcher("s46c", {}, {}, pane_id=s46c_pane, meter=True)
+    s46c.outbox = [s46_entry("nonduestop first", [("worker-ns1", 1)]),
+                   s46_entry("nonduestop middle", [("worker-ns2", 2)], nxt=paths.now() + 60),
+                   s46_entry("nonduestop third", [("worker-ns3", 3)])]
+    s46c.drain_outbox()
+    check("wakemerge 46c non-due stops collection: only first sent, rest untouched in order",
+          len(s46c_box) == 1 and "nonduestop first" in s46c_box[0]
+          and "nonduestop middle" not in s46c_box[0] and "nonduestop third" not in s46c_box[0]
+          and len(s46c.outbox) == 2
+          and "nonduestop middle" in s46c.outbox[0]["message"]
+          and "nonduestop third" in s46c.outbox[1]["message"]
+          and [e.get("attempts") for e in s46c.outbox] == [0, 0],
+          f"prompts={len(s46c_box)} remaining={[e['message'][:40] for e in s46c.outbox]}")
+    s46_clean(s46c, s46c_pane)
+
+    # (d) merged failed: [0,4] -> [1, dead at 5], one meter row attempts=5.
+    s46d_pane = "w9:s46d"
+    s46d, _s46d0 = fake_watcher("s46d", {}, {}, pane_id=s46d_pane, meter=True)
+    s46d_box: list = []
+
+    def s46d_deliver(message):
+        s46d_box.append(message)
+        return False
+
+    s46d.deliver = s46d_deliver
+    s46d.outbox = [s46_entry("failed first wake", [("worker-failone", 1)], attempts=0),
+                   s46_entry("failed second wake", [("worker-failtwo", 2)], attempts=4)]
+    s46d.drain_outbox()
+    s46d_del = s46_delivery(s46d)
+    s46d_dead = s46_dead(s46d_pane)
+    s46d_delay = s46d.outbox[0]["next"] - paths.now() if s46d.outbox else -1
+    check("wakemerge 46d merged failed [0,4]: second dead-letters attempts=5, first survivor, meter attempts=5",
+          len(s46d_box) == 1
+          and 0 <= s46d_box[0].find("failed first wake") < s46d_box[0].find("failed second wake")
+          and len(s46d.outbox) == 1 and s46d.outbox[0].get("attempts") == 1
+          and 3.5 < s46d_delay < 6.5
+          and len(s46d_dead) == 1 and s46d_dead[0].get("attempts") == 5
+          and s46d_dead[0].get("reason") == "max-attempts"
+          and "failed second wake" in str(s46d_dead[0].get("message"))
+          and len(s46d_del) == 1 and s46d_del[0].get("attempts") == 5
+          and s46d_del[0].get("outcome") == "failed",
+          f"box={len(s46d_box)} outbox={[(e.get('attempts')) for e in s46d.outbox]} "
+          f"delay={s46d_delay:.2f} dead={s46d_dead} meter={s46d_del}")
+    s46_clean(s46d, s46d_pane)
+
+    # (e) merged busy, uncounted then counted via env flag.
+    s46e_pane = "w9:s46e"
+    s46e, _s46e0 = fake_watcher("s46e", {}, {}, pane_id=s46e_pane, meter=True)
+    s46e_box: list = []
+
+    def s46e_deliver(message):
+        s46e_box.append(message)
+        return "busy"
+
+    s46e.deliver = s46e_deliver
+    s46e.outbox = [s46_entry("busyunc first", [("worker-bu1", 1)], attempts=0),
+                   s46_entry("busyunc second", [("worker-bu2", 2)], attempts=2)]
+    s46e.drain_outbox()
+    s46e_del = s46_delivery(s46e)
+    s46e_delays = [e["next"] - paths.now() for e in s46e.outbox]
+    check("wakemerge 46e merged busy uncounted [0,2]: attempts unchanged, nexts +5/+10, meter attempts=2",
+          len(s46e_box) == 1 and "busyunc first" in s46e_box[0] and "busyunc second" in s46e_box[0]
+          and [e.get("attempts") for e in s46e.outbox] == [0, 2]
+          and len(s46e_delays) == 2 and 3.5 < s46e_delays[0] < 6.5 and 8 < s46e_delays[1] < 12
+          and len(s46e_del) == 1 and s46e_del[0].get("attempts") == 2
+          and s46e_del[0].get("outcome") == "busy",
+          f"attempts={[e.get('attempts') for e in s46e.outbox]} delays={s46e_delays} meter={s46e_del}")
+    s46_clean(s46e, s46e_pane)
+    s46e2_pane = "w9:s46e2"
+    s46e2, _s46e20 = fake_watcher("s46e2", {}, {}, pane_id=s46e2_pane, meter=True)
+    s46e2.deliver = s46e_deliver
+    s46e2.outbox = [s46_entry("busycnt first", [("worker-bc1", 1)], attempts=0),
+                    s46_entry("busycnt second", [("worker-bc2", 2)], attempts=2)]
+    _s46_old_busy = os.environ.get("ORQ_OUTBOX_BUSY_COUNTS")
+    os.environ["ORQ_OUTBOX_BUSY_COUNTS"] = "1"
+    try:
+        s46e2.drain_outbox()
+    finally:
+        if _s46_old_busy is None:
+            os.environ.pop("ORQ_OUTBOX_BUSY_COUNTS", None)
+        else:
+            os.environ["ORQ_OUTBOX_BUSY_COUNTS"] = _s46_old_busy
+    s46e2_del = s46_delivery(s46e2)
+    check("wakemerge 46e merged busy counted (ORQ_OUTBOX_BUSY_COUNTS=1) [0,2] -> [1,3], meter attempts=3",
+          [e.get("attempts") for e in s46e2.outbox] == [1, 3]
+          and len(s46e2_del) == 1 and s46e2_del[0].get("attempts") == 3
+          and s46e2_del[0].get("outcome") == "busy",
+          f"attempts={[e.get('attempts') for e in s46e2.outbox]} meter={s46e2_del}")
+    s46_clean(s46e2, s46e2_pane)
+
+    # (f) busy-age inside a merged busy set.
+    s46f_pane = "w9:s46f"
+    s46f, _s46f0 = fake_watcher("s46f", {}, {}, pane_id=s46f_pane, meter=True)
+    s46f_box: list = []
+
+    def s46f_busy(message):
+        s46f_box.append(message)
+        return "busy"
+
+    s46f.deliver = s46f_busy
+    s46f.outbox = [s46_entry("busyage young", [("worker-young", 1)], attempts=0),
+                   s46_entry("busyage old", [("worker-old", 2)], attempts=1, enq=time.time() - 1801)]
+    s46f.drain_outbox()
+    s46f_dead = s46_dead(s46f_pane)
+    check("wakemerge 46f busy-age in merged set: old dead-letters busy-age (attempts=prior), young survivor head",
+          len(s46f_box) == 1 and "busyage young" in s46f_box[0] and "busyage old" in s46f_box[0]
+          and len(s46f.outbox) == 1 and "busyage young" in s46f.outbox[0]["message"]
+          and s46f.outbox[0].get("attempts") == 0
+          and len(s46f_dead) == 1 and s46f_dead[0].get("reason") == "busy-age"
+          and s46f_dead[0].get("attempts") == 1 and "busyage old" in str(s46f_dead[0].get("message")),
+          f"outbox={[e['message'][:40] for e in s46f.outbox]} dead={s46f_dead}")
+    s46_clean(s46f, s46f_pane)
+    s46f2_pane = "w9:s46f2"
+    s46f2, _s46f20 = fake_watcher("s46f2", {}, {}, pane_id=s46f2_pane, meter=True)
+    s46f2_box: list = []
+    s46f2_calls = {"n": 0}
+
+    def s46f2_deliver(message):
+        s46f2_box.append(message)
+        s46f2_calls["n"] += 1
+        return "busy" if s46f2_calls["n"] == 1 else True
+
+    s46f2.deliver = s46f2_deliver
+    # Cap separates the third entry from the old pair's prompt (800+800 fit,
+    # +300 would exceed BATCH_CAP), so it is collected on the continue pass.
+    s46f2.outbox = [s46_entry("busyall oldone " + "x" * 800, [("worker-bo1", 1)], enq=time.time() - 1801),
+                    s46_entry("busyall oldtwo " + "x" * 800, [("worker-bo2", 2)], enq=time.time() - 1801),
+                    s46_entry("busyall third " + "y" * 300, [("worker-bthird", 9)])]
+    s46f2.drain_outbox()
+    s46f2_dead = s46_dead(s46f2_pane)
+    check("wakemerge 46f all-old busy pair dead-letters, third due entry delivered in same drain call",
+          len(s46f2_box) == 2 and "busyall third" not in s46f2_box[0] and "busyall third" in s46f2_box[1]
+          and len(s46f2_dead) == 2 and all(r.get("reason") == "busy-age" for r in s46f2_dead)
+          and s46f2.announced.get("worker-bthird") == 9 and not s46f2.outbox,
+          f"prompts={len(s46f2_box)} dead={len(s46f2_dead)} announced={s46f2.announced}")
+    s46_clean(s46f2, s46f2_pane)
+
+    # (g) wake-id stability, formula pin, retry segment.
+    s46g_pane = "w9:s46g"
+    s46g, _s46g0 = fake_watcher("s46g", {}, {}, pane_id=s46g_pane, meter=True)
+    s46g_box: list = []
+
+    def s46g_fail(message):
+        # Failed (not busy): the fixed 2023 enq_wall pinned below would
+        # busy-age dead-letter; a failure survivor keeps the literal pin.
+        s46g_box.append(message)
+        return False
+
+    s46g.deliver = s46g_fail
+    s46g.outbox = [s46_entry("stable wake body", [("worker-stable", 777)], attempts=0, enq=1700000000.25)]
+    s46g.drain_outbox()
+    s46g_msg = s46g.outbox[0]["message"] if s46g.outbox else ""
+    s46g_expected = ("wake-id: " + hashlib.sha1(
+        f"worker-stable|{1700000000.25:.6f}|stable wake body".encode()).hexdigest()[:12])
+    s46g._save_outbox()
+    s46g2, s46g2_box = fake_watcher("s46g", {}, {}, pane_id=s46g_pane, fresh=False, fresh_inbox=False)
+    s46g2._load_outbox()
+    s46g_msg2 = s46g2.outbox[0]["message"] if s46g2.outbox else ""
+    check("wakemerge 46g wake-id: formula pin, stable across save/load, attempts=0 prompt has no repeat",
+          s46g_msg.split("\n") == [s46g_expected, "stable wake body"]
+          and bool(re.match(r"^wake-id: [0-9a-f]{12}$", s46g_expected))
+          and s46g_msg2 == s46g_msg
+          and s46g_box == [s46g_msg] and "repeat of an earlier wake" not in (s46g_box[0] if s46g_box else ""),
+          f"msg={s46g_msg!r} reloaded={s46g_msg2!r} prompt={s46g_box}")
+    if s46g2.outbox:
+        s46g2.outbox[0]["attempts"] = 1
+        s46g2.outbox[0]["next"] = 0.0
+    s46g2.drain_outbox()
+    check("wakemerge 46g retry segment is repeat line + same wake-id + body",
+          s46g2_box == ["repeat of an earlier wake; ignore if handled\n" + s46g_msg],
+          f"sent={s46g2_box}")
+    s46_clean(s46g2, s46g_pane)
+
+    # (h) flush direct / failing carries the wake-id line.
+    s46h, s46h_box = fake_watcher("s46h", {}, {}, pane_id="w9:s46h", meter=True)
+    s46h.pending = {"worker-s46flush": {"name": "worker-s46flush", "status": "done",
+                                        "enq_wall": 1700000001.0, "fire_wall": 1700000001.0, "seq": None}}
+    s46h.flush()
+    s46hf, _s46hf0 = fake_watcher("s46hf", {}, {}, pane_id="w9:s46hf", meter=True)
+    s46hf_box: list = []
+
+    def s46hf_deliver(message):
+        s46hf_box.append(message)
+        return False
+
+    s46hf.deliver = s46hf_deliver
+    s46hf.pending = {"worker-s46flushfail": {"name": "worker-s46flushfail", "status": "done",
+                                             "enq_wall": 1700000001.0, "fire_wall": 1700000001.0, "seq": None}}
+    s46hf.flush()
+    s46hf_inbox = s46hf.inbox_path.read_text(errors="replace") if s46hf.inbox_path.exists() else ""
+    s46hf_line = s46hf_box[0].split("\n")[0] if s46hf_box else ""
+    check("wakemerge 46h flush: direct prompt line1 wake-id no repeat; failing flush same id in inbox",
+          len(s46h_box) == 1
+          and bool(re.match(r"^wake-id: [0-9a-f]{12}$", s46h_box[0].split("\n")[0]))
+          and "repeat of an earlier wake" not in s46h_box[0]
+          and len(s46hf_box) == 1 and bool(re.match(r"^wake-id: [0-9a-f]{12}$", s46hf_line))
+          and bool(s46hf.outbox) and s46hf.outbox[0]["message"].split("\n")[0] == s46hf_line
+          and s46hf_line in s46hf_inbox and "worker-s46flushfail" in s46hf_inbox,
+          f"direct={s46h_box[:1]} failing_line={s46hf_line!r} inbox_head={s46hf_inbox[:120]!r}")
+    s46_clean(s46h, "w9:s46h")
+    s46_clean(s46hf, "w9:s46hf")
+
+    # (i) legacy markdown inbox gains a stable id on load.
+    s46i, _s46i0 = fake_watcher("s46legacy", {}, {}, pane_id="w9:s46i", meter=True)
+    s46i.inbox_path.write_text("\n---\nlegacy stable wake\n")
+    s46i._load_outbox()
+    s46i_msg = s46i.outbox[0]["message"] if s46i.outbox else ""
+    s46i_attempts = s46i.outbox[0].get("attempts") if s46i.outbox else None
+    s46i2, s46i2_box = fake_watcher("s46legacy", {}, {}, pane_id="w9:s46i", fresh=False, fresh_inbox=False)
+    s46i2._load_outbox()
+    s46i_msg2 = s46i2.outbox[0]["message"] if s46i2.outbox else ""
+    if s46i2.outbox:
+        s46i2.outbox[0]["next"] = 0.0
+    s46i2.drain_outbox()
+    s46i_lines = s46i_msg.split("\n")
+    check("wakemerge 46i legacy load: id assigned, identical after reload, drain prompt carries it with no repeat",
+          s46i_attempts == 0 and s46i_msg2 == s46i_msg and len(s46i_lines) == 2
+          and bool(re.match(r"^wake-id: [0-9a-f]{12}$", s46i_lines[0])) and s46i_lines[1] == "legacy stable wake"
+          and s46i2_box == [s46i_msg],
+          f"msg={s46i_msg!r} reloaded={s46i_msg2!r} sent={s46i2_box}")
+    s46_clean(s46i2, "w9:s46i")
+
+    # (j)-(l) status <slug>: verdict table, queue seed/read-only, unknown/invalid.
+    s46st = {"rows": [], "reg": {}}
+
+    def s46_status_call(slug, stage, pane_status, has_report):
+        s46st["rows"] = ([] if pane_status is None else [
+            {"name": f"foreman-{slug}", "pane_id": "w9:s46p", "workspace_id": "w9",
+             "agent_status": pane_status}])
+        s46st["reg"] = {slug: {"stage": stage, "agents": {f"foreman-{slug}": {}}}}
+        report_path = paths.OUT / f"foreman-{slug}.md"
+        report_path.unlink(missing_ok=True)
+        (paths.LEGACY / "out" / f"foreman-{slug}.md").unlink(missing_ok=True)
+        if has_report:
+            report_path.write_text("status: done\nqueued-case report\n")
+        try:
+            return _capout(lambda: status_doctor.cmd_status(argparse.Namespace(slug=slug)))
+        finally:
+            report_path.unlink(missing_ok=True)
+
+    s46st_saved = _set([
+        (paths, "agent_rows", lambda *a, **k: list(s46st["rows"])),
+        (registry, "load_registry", lambda: dict(s46st["reg"])),
+    ])
+    try:
+        for _s46_slug, _s46_stage, _s46_pstatus, _s46_report, _s46_expected in (
+                ("s46aa1", "working", None, True, "finished"),
+                ("s46bb2", "review", "idle", False, "finished"),
+                ("s46cc3", "shipped", "working", False, "not finished"),
+                ("s46dd4", "working", "idle", False, "not finished"),
+                ("s46ee5", "shipped", None, False, "unknown")):
+            _s46_rc, _s46_out = s46_status_call(_s46_slug, _s46_stage, _s46_pstatus, _s46_report)
+            check(f"wakemerge 46j status verdict {_s46_slug} -> {_s46_expected}",
+                  _s46_rc == 0 and f"status for {_s46_slug}:" in _s46_out
+                  and f"verdict: {_s46_expected}" in _s46_out and f"stage: {_s46_stage}" in _s46_out,
+                  f"out={_s46_out!r}")
+        # (k) queue seed: fresh, then stale; both read-only.
+        s46q_slug = "s46queue"
+        s46q_target = f"foreman-{s46q_slug}"
+        s46q_state = paths.TMP / "herdr-watch-state.w9-angelx.json"
+        s46q_inbox = paths.TMP / "wake-inbox.w9-angelx.md"
+        (paths.LEGACY / s46q_state.name).unlink(missing_ok=True)
+        (paths.LEGACY / s46q_inbox.name).unlink(missing_ok=True)
+
+        def s46q_write(saved_wall):
+            payload = {"saved_wall": saved_wall,
+                       "panes": {"w9:q1": {"name": s46q_target, "status": "idle", "named": True},
+                                 "w9:q2": {"name": "worker-other", "status": "working", "named": True}},
+                       "pending": [{"name": s46q_target, "status": "idle"},
+                                   {"name": "worker-other", "status": "done"}],
+                       "announced": {s46q_target: 123}}
+            s46q_state.write_text(json.dumps(payload))
+            s46q_inbox.write_text(json.dumps({
+                "message": "queued wake for status test", "announced": [[s46q_target, 123]],
+                "attempts": 1, "next_wall": time.time(), "enq_wall": time.time()}) + "\n")
+
+        def s46q_snapshot():
+            return ((s46q_state.read_bytes(), s46q_state.stat().st_mtime_ns),
+                    (s46q_inbox.read_bytes(), s46q_inbox.stat().st_mtime_ns))
+
+        s46st["rows"] = []
+        s46st["reg"] = {s46q_slug: {"stage": "working", "agents": {s46q_target: {}}}}
+        s46q_write(time.time())
+        _s46q_before = s46q_snapshot()
+        _s46q_rc, _s46q_out = _capout(
+            lambda: status_doctor.cmd_status(argparse.Namespace(slug=s46q_slug)))
+        _s46q_after = s46q_snapshot()
+        _s46q_line = next((ln for ln in _s46q_out.splitlines() if ln.startswith("watcher-state:")), "")
+        check("wakemerge 46k status queue: pending yes (2 total), outbox 1 in=yes, announced yes, fresh, read-only",
+              _s46q_rc == 0 and str(s46q_state) in _s46q_line and "fresh" in _s46q_line
+              and f"pending: yes ({s46q_target} in persisted pending, 2 total)" in _s46q_out
+              and f"outbox: 1 queued, {s46q_target} in outbox: yes" in _s46q_out
+              and "announced: yes" in _s46q_out and _s46q_after == _s46q_before,
+              f"out={_s46q_out!r} unchanged={_s46q_after == _s46q_before}")
+        s46q_write(time.time() - 7 * 3600)
+        _s46q_before2 = s46q_snapshot()
+        _s46q_rc2, _s46q_out2 = _capout(
+            lambda: status_doctor.cmd_status(argparse.Namespace(slug=s46q_slug)))
+        _s46q_after2 = s46q_snapshot()
+        _s46q_line2 = next((ln for ln in _s46q_out2.splitlines() if ln.startswith("watcher-state:")), "")
+        check("wakemerge 46k status queue stale variant: saved_wall 7h old flagged stale, still read-only",
+              _s46q_rc2 == 0 and "stale" in _s46q_line2 and _s46q_after2 == _s46q_before2,
+              f"line={_s46q_line2!r} unchanged={_s46q_after2 == _s46q_before2}")
+        s46q_state.unlink(missing_ok=True)
+        s46q_inbox.unlink(missing_ok=True)
+        # (j) none-found watcher block: the four dash lines.
+        s46st["rows"] = []
+        s46st["reg"] = {"s46none1": {"stage": "working", "agents": {"foreman-s46none1": {}}}}
+        _s46n_rc, _s46n_out = _capout(
+            lambda: status_doctor.cmd_status(argparse.Namespace(slug="s46none1")))
+        _s46n_lines = _s46n_out.splitlines()
+        check("wakemerge 46j none-found watcher block prints the 4 dash lines",
+              _s46n_rc == 0
+              and "watcher-state: none found" in _s46n_lines
+              and "pending: - (no watcher state)" in _s46n_lines
+              and "outbox: - (no watcher state)" in _s46n_lines
+              and "announced: - (no watcher state)" in _s46n_lines,
+              f"out={_s46n_out!r}")
+        # (k) malformed watcher candidate skipped in favour of the next valid winner.
+        s46m_slug = "s46mal1"
+        s46m_target = f"foreman-{s46m_slug}"
+        s46m_bad = paths.TMP / "herdr-watch-state.w9-s46bad.json"
+        s46m_state = paths.TMP / "herdr-watch-state.w9-s46mal.json"
+        s46m_inbox = paths.TMP / "wake-inbox.w9-s46mal.md"
+        for _s46m_path in (s46m_bad, s46m_state, s46m_inbox):
+            _s46m_path.unlink(missing_ok=True)
+            (paths.LEGACY / _s46m_path.name).unlink(missing_ok=True)
+        s46m_bad.write_text("{not json\n")
+        s46m_state.write_text(json.dumps({
+            "saved_wall": time.time(),
+            "panes": {"w9:m1": {"name": s46m_target, "status": "idle", "named": True}},
+            "pending": [{"name": s46m_target, "status": "idle"},
+                        {"name": "worker-other", "status": "done"}],
+            "announced": {s46m_target: 321}}))
+        s46m_inbox.write_text(json.dumps({
+            "message": "queued wake for malformed-skip test", "announced": [[s46m_target, 321]],
+            "attempts": 1, "next_wall": time.time(), "enq_wall": time.time()}) + "\n")
+        s46st["rows"] = []
+        s46st["reg"] = {s46m_slug: {"stage": "working", "agents": {s46m_target: {}}}}
+        _s46m_rc, _s46m_out = _capout(
+            lambda: status_doctor.cmd_status(argparse.Namespace(slug=s46m_slug)))
+        _s46m_line = next((ln for ln in _s46m_out.splitlines() if ln.startswith("watcher-state:")), "")
+        check("wakemerge 46k malformed watcher candidate skipped for next valid winner",
+              _s46m_rc == 0 and str(s46m_state) in _s46m_line and "fresh" in _s46m_line
+              and str(s46m_bad) not in _s46m_out
+              and f"pending: yes ({s46m_target} in persisted pending, 2 total)" in _s46m_out
+              and f"outbox: 1 queued, {s46m_target} in outbox: yes" in _s46m_out
+              and "announced: yes" in _s46m_out,
+              f"line={_s46m_line!r} out={_s46m_out!r}")
+        for _s46m_path in (s46m_bad, s46m_state, s46m_inbox):
+            _s46m_path.unlink(missing_ok=True)
+        # (j) de-numbered slug: pane/report/stage all describe the effective (base) task.
+        s46d_slug = "s46den1-2"
+        s46d_effective = "s46den1"
+        for _s46d_name in (s46d_effective, s46d_slug):
+            (paths.OUT / f"foreman-{_s46d_name}.md").unlink(missing_ok=True)
+            (paths.LEGACY / "out" / f"foreman-{_s46d_name}.md").unlink(missing_ok=True)
+        s46st["rows"] = [
+            {"name": f"foreman-{s46d_effective}", "pane_id": "w9:s46den", "workspace_id": "w9",
+             "agent_status": "idle"},
+            {"name": f"foreman-{s46d_slug}", "pane_id": "w9:s46den2", "workspace_id": "w9",
+             "agent_status": "working"},
+        ]
+        s46st["reg"] = {s46d_effective: {"stage": "review",
+                                         "agents": {f"foreman-{s46d_effective}": {}}}}
+        _s46d_rc, _s46d_out = _capout(
+            lambda: status_doctor.cmd_status(argparse.Namespace(slug=s46d_slug)))
+        check("wakemerge 46j de-numbered slug: effective slug for pane/report/stage (base task)",
+              _s46d_rc == 0 and f"status for {s46d_slug}:" in _s46d_out
+              and "verdict: finished" in _s46d_out
+              and f"pane: foreman-{s46d_effective} idle" in _s46d_out
+              and "stage: review" in _s46d_out
+              and f"foreman-{s46d_effective}.md (missing)" in _s46d_out
+              and f"foreman-{s46d_slug}" not in _s46d_out,
+              f"out={_s46d_out!r}")
+        # (l) unknown / invalid slug raise OrqError, print no block.
+        s46st["rows"] = []
+        s46st["reg"] = {}
+
+        def s46_try_status(slug):
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    status_doctor.cmd_status(argparse.Namespace(slug=slug))
+                return buf.getvalue(), None
+            except paths.OrqError as error:
+                return buf.getvalue(), str(error)
+
+        _s46_out_u, _s46_err_u = s46_try_status("zzunknown")
+        _s46_out_i, _s46_err_i = s46_try_status("BAD SLUG!")
+        check("wakemerge 46l status unknown/invalid slug: OrqError, no block printed",
+              _s46_out_u == "" and _s46_err_u == "unknown slug: zzunknown"
+              and _s46_out_i == "" and _s46_err_i is not None and "invalid slug" in _s46_err_i,
+              f"unknown_out={_s46_out_u!r} err={_s46_err_u!r} invalid_out={_s46_out_i!r} err={_s46_err_i!r}")
+    finally:
+        _uncap(s46st_saved)
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

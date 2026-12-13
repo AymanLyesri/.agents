@@ -549,7 +549,7 @@ orq prune [--apply]           # dead sessions, orphan panes, stale watch lists
                               # (the watcher runs this every 30 minutes (SWEEP, paths.py:74), see above)
 orq watch --restart           # arm this pane's watcher
 orq watch --selftest          # the rules in orq_impl/selftest.py, proved without a socket or a model
-orq status                    # what is running, and where
+orq status [<slug>]           # what is running, and where; with a slug, one read-only finished verdict block (report/pane/stage/watcher-state/pending/outbox/announced as separate lines)
 orq doctor                    # check the wiring; role-aware watcher check (FAIL angel/foreman, WARN leaf)
 ```
 
@@ -750,12 +750,27 @@ honest.
   that cannot be delivered (the pane is blocked on a question prompt) is kept
   in an outbox persisted at `wake-inbox.<pane>.md` in the state dir (the legacy `/tmp/opencode` copy while one exists — `control_file`) and retried
   until the prompt lands; a report is marked announced only after delivery.
+  The merged drain joins consecutive due outbox entries (queue order; a
+  non-due entry stops collection) into one prompt per collection pass up to
+  `BATCH_CAP` (first entry always in, even oversize), with one meter row
+  per prompt: per-entry busy/failed/dead-letter accounting still applies
+  (attempts counted or not per the tri-state below, dead-lettered entries
+  leave the merged set individually). Every sent/queued wake prompt carries a stable
+  `wake-id: <12hex>` first line, derived once and kept across save/load
+  and retries (never recomputed once present); a retry segment is
+  prefixed, send-time only, with `repeat of an earlier wake; ignore if
+  handled` before its wake-id line.
   Delivery is tri-state: a busy deferral (own pane working/unknown, refresh
   failed) does not count an attempt and retries on later ticks
   (`ORQ_OUTBOX_BUSY_COUNTS=1` restores counting it); a busy entry older than
   30 minutes, and a real-failure head at the attempt cap, dead-letter to
   `wake-dead.<pane>.jsonl` in the state dir (count surfaced by `orq status`
-  and `orq doctor`) instead of vanishing.
+  and `orq doctor`) instead of vanishing. `orq status <slug>` is read-only:
+  it prints each source separately (report existence, live pane, registry
+  stage, newest mentioning watcher-state with fresh/stale age, persisted
+  pending, outbox queue, announced); verdict line printed second, derived
+  from the sources listed after it — finished
+  iff a report exists or the pane is done/idle at stage shipped/review.
   `orq watch --restart` reloads the outbox, so a settle queued before a
   restart is delivered after it. `orq watch --selftest` (checks in
   `orq_impl/selftest.py`) proves the batching, hold, quiet-net,

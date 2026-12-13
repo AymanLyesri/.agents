@@ -136,6 +136,11 @@ class WatchMachineMixin:
         included = {item["name"] for item in items
                     if f"[herdr event] {item['name']} " in message}
         leftovers = [orig for orig in originals if orig["name"] not in included]
+        included_enqs = [item["enq_wall"] for item in items
+                         if item["name"] in included
+                         and isinstance(item["enq_wall"], (int, float))]
+        enq_min = min(included_enqs) if included_enqs else time.time()
+        message = self._ensure_wake_id(message, announced, enq_min)
         outcome = self._outcome_of(self.deliver(message))
         if outcome == "delivered":
             for name, mtime in announced:
@@ -150,12 +155,9 @@ class WatchMachineMixin:
             # a real failure here counts 1, the delivery that just failed.
             busy_uncounted = outcome == "busy" and not paths.busy_counts()
             attempts = 0 if busy_uncounted else 1
-            included_enqs = [item["enq_wall"] for item in items
-                             if item["name"] in included
-                             and isinstance(item["enq_wall"], (int, float))]
             self.outbox.append({"message": message, "announced": announced,
                                 "attempts": attempts,
-                                "enq_wall": min(included_enqs) if included_enqs else time.time(),
+                                "enq_wall": enq_min,
                                 "next": paths.now() + self._backoff_delay(max(1, attempts))})
             self._save_outbox()
             self._save_state()  # pending/flush change persists even when delivery failed

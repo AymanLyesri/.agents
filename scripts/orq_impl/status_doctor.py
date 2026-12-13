@@ -6,11 +6,13 @@ defining module (paths./registry./spawn.) at call time.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import paths, registry, spawn
@@ -42,7 +44,148 @@ def dead_letter_count(pane: str | None = None) -> int:
     return total
 
 
+def _cmd_status_slug(slug: str) -> int:
+    registry.validate_slug(slug)
+    reg = registry.load_registry()
+    record = reg.get(slug) if isinstance(reg, dict) else None
+    effective = slug
+    if record is None and isinstance(reg, dict):
+        denumbered = re.sub(r"-\d+$", "", slug)
+        record = reg.get(denumbered)
+        if record is not None:
+            effective = denumbered
+    if not isinstance(record, dict):
+        raise paths.OrqError(f"unknown slug: {slug}")
+    stage = record.get("stage")
+    target = f"foreman-{effective}"
+    row = None
+    for cand in paths.agent_rows():
+        if isinstance(cand, dict) and cand.get("name") == target:
+            row = cand
+            break
+    pane_status = None
+    if row is not None:
+        pane_status = row.get("agent_status") or row.get("status") or "-"
+    report_path = paths.input_file(paths.OUT, f"foreman-{effective}.md")
+    report_exists = report_path.exists()
+    if report_exists or (pane_status in ("done", "idle") and stage in ("shipped", "review")):
+        verdict = "finished"
+    elif row is not None:
+        verdict = "not finished"
+    else:
+        verdict = "unknown"
+    print(f"status for {slug}:")
+    print(f"verdict: {verdict}")
+    if row is not None:
+        print(f"pane: {target} {pane_status} ({row.get('pane_id') or '-'}, {row.get('workspace_id') or '-'})")
+    else:
+        print(f"pane: {target} gone (-, -)")
+    print(f"stage: {stage or '-'}")
+    print(f"report: {report_path} ({'exists' if report_exists else 'missing'})")
+    # Watcher resolution: tolerant glob over TMP+LEGACY, winner newest mention.
+    def _mentions(payload, section):
+        if section == "panes":
+            panes = payload.get("panes") if isinstance(payload, dict) else None
+            if isinstance(panes, dict):
+                return any(isinstance(v, dict) and v.get("name") == target for v in panes.values())
+            return False
+        if section == "pending":
+            pending = payload.get("pending") if isinstance(payload, dict) else None
+            if isinstance(pending, list):
+                return any((isinstance(e, dict) and e.get("name") == target) or e == target for e in pending)
+            return False
+        announced = payload.get("announced") if isinstance(payload, dict) else None
+        if isinstance(announced, dict):
+            return target in announced
+        if isinstance(announced, list):
+            return any((isinstance(e, (list, tuple)) and e and e[0] == target)
+                       or (isinstance(e, dict) and e.get("name") == target) or e == target for e in announced)
+        return False
+
+    kept = []
+    seen = set()
+    candidates = []
+    for root in (paths.TMP, paths.LEGACY):
+        try:
+            candidates.extend(root.glob("herdr-watch-state.*.json"))
+        except OSError:
+            continue
+    for path in sorted(set(candidates), key=lambda p: str(p)):
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            payload = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if not (_mentions(payload, "panes") or _mentions(payload, "pending") or _mentions(payload, "announced")):
+            continue
+        saved = payload.get("saved_wall")
+        saved_num = saved if isinstance(saved, (int, float)) and not isinstance(saved, bool) else 0
+        kept.append((path, payload, saved_num))
+    if not kept:
+        print("watcher-state: none found")
+        print("pending: - (no watcher state)")
+        print("outbox: - (no watcher state)")
+        print("announced: - (no watcher state)")
+        return 0
+    kept.sort(key=lambda item: (-item[2], str(item[0])))
+    path, payload, saved_num = kept[0]
+    printable_saved = saved_num if isinstance(payload.get("saved_wall"), (int, float)) else None
+    saved_disp = str(int(printable_saved)) if printable_saved is not None else "-"
+    fresh = printable_saved is not None and (time.time() - printable_saved) <= paths.STATE_MAX_AGE_S
+    print(f"watcher-state: {path} saved_wall={saved_disp} {'fresh' if fresh else 'stale'}")
+    pending = payload.get("pending") if isinstance(payload.get("pending"), list) else []
+    print(f"pending: {'yes' if _mentions(payload, 'pending') else 'no'} ({target} in persisted pending, {len(pending)} total)")
+    matched_slug = path.name
+    if matched_slug.startswith("herdr-watch-state.") and matched_slug.endswith(".json"):
+        matched_slug = matched_slug[len("herdr-watch-state."):-len(".json")]
+    inbox_path = paths.control_file(f"wake-inbox.{matched_slug}.md")
+    count = 0
+    in_outbox = False
+    try:
+        text = inbox_path.read_text(errors="replace")
+    except OSError:
+        text = ""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if lines:
+        entries = []
+        structured_ok = True
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                structured_ok = False
+                break
+            if not isinstance(entry, dict) or not isinstance(entry.get("message"), str):
+                structured_ok = False
+                break
+            entries.append(entry)
+        if structured_ok:
+            count = len(entries)
+            for entry in entries:
+                announced = entry.get("announced") if isinstance(entry.get("announced"), list) else []
+                if any(isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] == target for pair in announced):
+                    in_outbox = True
+                    break
+        else:
+            count = 1
+            in_outbox = target in text
+    print(f"outbox: {count} queued, {target} in outbox: {'yes' if in_outbox else 'no'}")
+    print(f"announced: {'yes' if _mentions(payload, 'announced') else 'no'}")
+    return 0
+
+
 def cmd_status(_args) -> int:
+    slug = getattr(_args, "slug", None)
+    if slug is not None:
+        return _cmd_status_slug(slug)
     pane = paths.self_pane()
     ws = paths.self_ws()
     print(f"pane {pane or '-'}  workspace {ws or '-'}")
