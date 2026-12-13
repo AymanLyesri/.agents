@@ -328,11 +328,14 @@ For every task the user gives you:
    spawn, create whatever is missing — for a substantive task that includes
    `foreman-<slug>`, and he creates his own crew.
 4. **Find the seams you dispatch yourself.** Inside a foreman's task they are his
-   to settle, not yours. When you send a role directly, name the parts that share
-   no file, no service and no decision: that is the slice count, settled before
-   anything is dispatched, one slice one worker. If the next part reads what the
-   last one writes, the seam is not there — say so and run one, because a fan-out
-   with a merge cost is worse than a queue of one.
+   to settle, not yours. When you send a role directly, audit first: inventory
+   the candidate parts, the files each owns, and any shared service or decision,
+   and leave that inventory visible in the briefs and your report so the cut can
+   be seen. Name the parts that share no file, no service and no decision: that
+   is the slice count, settled before anything is dispatched, one slice one
+   worker. If the next part reads what the last one writes, the seam is not
+   there — say so with evidence naming the shared file, service or decision and
+   run one, because a fan-out with a merge cost is worse than a queue of one.
 5. **Complicated -> his planner first.** Inside a foreman's task, any design
    choice, ambiguous requirement, architecture call, or multi-step plan goes
    to the foreman's `planner-<slug>` before work starts; the foreman dispatches
@@ -535,7 +538,10 @@ file, appends the report convention, prints the line above and meters the brief,
 so the composition step and the check are one turn instead of three.
 
 **Fan-out is one turn, not a chain.** When step 3 found real seams, spawn every
-slice, write every brief, and prompt every worker before you return:
+slice the audit found independent, write every brief, and prompt every worker
+before you return; the audit inventory (candidate parts, files owned, shared
+services or decisions) stays visible in the briefs and the report, and a single
+worker needs evidence naming the shared file, service or decision:
 
 ```bash
 for s in 2 3; do orq spawn worker 3dchart-$s; done

@@ -57,11 +57,22 @@ orq retire worker-3dchart-2       # closes the pane and its session
    ambiguous requirement, an architecture call, dependent slices, or a bug with no
    command that checks it. Skip it when one answer is defensible: that is a brief,
    not a plan. A bug a command can check goes straight to a worker.
-4. **Cut the seams.** Slices share no file, no service, no decision. A shared file
-   is not a seam: one slice owns it, or it lands first and goes down as a fact. If
-   nothing is independent, say so and run one worker.
-5. **Brief, dispatch, arm, end the turn.** Spawn every slice, write every brief,
-   dispatch every worker, then end the turn. Your watcher wakes you.
+4. **Cut the seams — audit first.** Before dispatch, inventory the candidate
+   parts, the files each part owns, and the shared services or decisions between
+   them; put that inventory in the work briefs and your final report so Angel can
+   see the cut. Slices share no file, no service, no decision: one worker per
+   independent slice, spawned as `worker-<slug>`, `worker-<slug>-2`, ... A shared
+   file is not a seam: one slice owns it, or it lands first and goes down as a
+   fact. A single worker is correct only when the audit proves nothing is
+   independent, stated with evidence naming the shared file, service, or
+   decision — silence is the bug. On a web page: separately owned component
+   files or CSS modules, with shared tokens or decisions settled or owned first,
+   are independent slices; sections sharing one stylesheet, cascade, or unsettled
+   visual decision are not — one slice owns the shared part or it lands first as
+   a fact.
+5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found
+   independent, write every brief, dispatch every worker, then end the turn.
+   Your watcher wakes you.
 6. **On a settle, work from the fields the wake quotes** (status, summary, head,
    worktree, blocker). Open the report in ranges, and only when acting on it. A worker settle with no report is a protocol violation:
    read the pane tail, re-dispatch it to finish the report. Never treat the idle
