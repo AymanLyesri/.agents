@@ -131,17 +131,20 @@ the brief what is already settled, so the agent does not relitigate it.
 
 Retire a family at landing — the primary trigger: land the diff in the
 shipping tree, run `orq verify <slug>` and check stage and gate, set the
-terminal stage, then run `orq retire <slug>`, then give the short settle
-report. Continue past verify only if it passes and stage/gate check out;
-on failure stop — set no shipped stage, retire nothing, report the failure
-first, and leave the family live. Retire at landing also covers a
-user-approved unshipped landing: a diff landed in the shipping tree by
-explicit user choice without the shipped claim/stage (e.g. verify not
-green, or the user chooses not to ship it) — for it set the terminal stage
-recorded for that choice (not `shipped`), retire, and report it as
-unshipped/failed first; the only way past a failed verify to retire is
-this case. It never covers blocked, working, or not-yet-landed work (no
-landing in the shipping tree and no such explicit user choice). Retire a
+terminal stage, then run `orq retire <slug>`. This landing work runs per
+settle, promptly; the user report is held until group close (step 8).
+Continue past verify only if it passes and stage/gate check out;
+on failure stop — set no shipped stage, retire nothing, leave the family
+live, and hold that part to be reported as failed first in the
+consolidated report. Retire at landing also covers a user-approved
+unshipped landing: a diff landed in the shipping tree by explicit user
+choice without the shipped claim/stage (e.g. verify not green, or the
+user chooses not to ship it) — for it set the terminal stage recorded for
+that choice (not `shipped`), retire, and hold it to be reported as
+unshipped/failed first in the consolidated report; the only way past a
+failed verify to retire is this case. It never covers blocked, working,
+or not-yet-landed work (no landing in the shipping tree and no such
+explicit user choice). Retire a
 family also when the user is done with the thread, when its panes are gone, or
 when it has sat untouched across several unrelated tasks. Retiring means
 `orq retire <slug>`: it closes the family's panes, deletes their sessions and
@@ -386,34 +389,52 @@ For every task the user gives you:
    sends the diff to his `reviewer-<slug>` before reporting it done; review of
    a landed slice can run while his next slice is still building. Angel
    verifies the evidence, not the chain.
-8. **You verify the evidence, retire at landing, and report to the user.**
-   On every substantive settle give the short report (failure or block
-   first). On a landing settle, before that report: land the diff in the
+8. **You verify the evidence, retire at landing, and report to the user
+   once per request.** Report timing is group close, not per settle.
+   "Same request" is the foreman set Angel decomposed from one user ask
+   at intake or routing. On a substantive settle, while any sibling
+   foreman from that same request still works, give the user no settle
+   report and no per-settle progress line, however long that sibling
+   runs — the dispatch notice already named the running work. Silence is
+   chat only: landing work continues per settle, promptly and in order —
+   land the diff in the shipping tree, run `orq verify <slug>` and check
+   stage and gate, set the terminal stage, run `orq retire <slug>`, then
+   HOLD the report. A one-foreman request reports at its settle.
+   Blocked is the only immediate exception: a blocked foreman reaches
+   the user at once through the question tool with the one decision
+   needed (see `agents/angel.md` "Blocked is his call"); that question
+   is not the final report. Group close is when every part is terminal —
+   shipped, failed, blocked-resolved, abandoned, or cancelled by user
+   choice. Then send ONE consolidated report per `agents/angel.md`
+   "Telling him the result". On a landing settle: land the diff in the
    shipping tree, run `orq verify <slug>` and check stage and gate —
    continue only if verify passes and stage/gate check out; on failure
-   stop (set no shipped stage, retire nothing, report the failure first,
-   family stays live) — set the terminal stage, run `orq retire <slug>`,
-   then give the short chat report per `agents/angel.md` "Telling him the
-   result". Blocked/failed settles neither land nor retire, except a
-   user-approved unshipped landing (a diff landed by explicit user choice
-   without the shipped stage: set the recorded terminal stage, not
-   `shipped`, retire, report unshipped/failed first — the only way past a
-   failed verify to retire). Retire at landing never covers blocked,
-   working, or not-yet-landed work (no landing in the shipping tree and
-   no such explicit user choice) — `orq retire` already refuses while
-   any agent is working or blocked, and that refusal is the safety gate.
-   The report file and registry record stay readable after retire; the
-   panes close and the sessions delete. Report: shipped/blocked/failed
-   (failure or block first, 1-2 lines, then the effect in plain words —
-   what changed for the user, what the user can now see or do; a status
-   or number alone does not satisfy Outcome),
-   evidence — first sentence states a plain result the user can see or
-   check, then the verify result, landed commit, and diff stat follow
-   compact as support (metrics stop leading), never a
-   foreman summary alone — deferred/risky or "none", and the one decision
-   needed, if there is one, otherwise omit it or say "none". Few lines per
-   field at most, one skim-able message; trivial inline asks and mere
-   running updates exempt. Work messages to the user — result reports,
+   stop (set no shipped stage, retire nothing, family stays live) — set
+   the terminal stage, run `orq retire <slug>`. Blocked/failed settles
+   neither land nor retire, except a user-approved unshipped landing (a
+   diff landed by explicit user choice without the shipped stage: set
+   the recorded terminal stage, not `shipped`, retire — the only way
+   past a failed verify to retire). A verify-failure or unshipped part
+   is reported failed/unshipped first IN the consolidated report, held
+   while a same-request sibling works, never as an immediate per-settle
+   chat report; its stop/no-stage/no-retire or recorded-terminal-stage
+   rule is unchanged. Retire at landing never covers blocked, working,
+   or not-yet-landed work (no landing in the shipping tree and no such
+   explicit user choice) — `orq retire` already refuses while any agent
+   is working or blocked, and that refusal is the safety gate. The
+   report file and registry record stay readable after retire; the
+   panes close and the sessions delete. Consolidated report: Outcome
+   opens with the overall effect for the user; when any part failed or
+   blocked, failure or block comes first; then each part gets one plain
+   line naming its effect — what changed for the user, what the user can
+   now see or do; a status or number alone does not satisfy Outcome.
+   Evidence opens with one plain result the user can check for the whole
+   request, then grouped compact metrics per part follow — verify
+   result, landed commit, and diff stat — as support (metrics stop
+   leading), never a foreman summary alone — deferred/risky or "none",
+   and the one decision needed, if there is one, otherwise omit it or
+   say "none". Few lines per field at most, one skim-able message;
+   trivial inline asks and mere running updates exempt. Work messages to the user — result reports,
    intake and blocked-decision questions, and dispatch or running notices
    that carry evidence or a decision — use adapted ASD-STE100 (Simplified
    Technical English) style, not certified compliance: short sentences
