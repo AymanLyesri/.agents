@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -118,7 +119,21 @@ def selftest() -> int:
     quiet net, the `-2` slice suffix, snapshot reconciliation, and one announce
     per report. Port them before changing the daemon.
     """
+    # Isolate every fake from live Angel state: rebind the roots before any
+    # construction-time read (meter seed, read_allow) or call-time derivation.
+    _real_paths = _cap((paths, "TMP"), (paths, "LEGACY"), (paths, "OUT"), (paths, "LOG"),
+                         (paths, "BRIEFS"), (paths, "REVIEWS"), (paths, "STATE"))
+    _iso_tmp = Path(tempfile.mkdtemp(prefix="orq-selftest-"))
+    paths.TMP = _iso_tmp
+    paths.LEGACY = _iso_tmp / "legacy"
+    paths.LEGACY.mkdir(parents=True, exist_ok=True)
+    paths.OUT = _iso_tmp / "out"
     paths.OUT.mkdir(parents=True, exist_ok=True)
+    paths.BRIEFS = _iso_tmp / "briefs"
+    paths.BRIEFS.mkdir(parents=True, exist_ok=True)
+    paths.REVIEWS = _iso_tmp / "review"
+    paths.REVIEWS.mkdir(parents=True, exist_ok=True)
+    paths.STATE = _iso_tmp / "tasks.json"
     for name in ("foreman-solo", "foreman-stall", "foreman-report", "foreman-stale",
                  "foreman-quiet", "foreman-busy", "foreman-sliced", "foreman-report2",
                  "worker-solo", "worker-a", "worker-b", "worker-c", "worker-d",
@@ -137,7 +152,7 @@ def selftest() -> int:
     assert prune.idle_hours([{"agent_session": {"value": "t"}}], aged) < 0.1
     assert prune.idle_hours([{}], {}) == float("inf")
 
-    pane = os.environ.get("HERDR_PANE_ID") or "w9:p1"
+    pane = "w9:selftest"  # fixed fake identity: never the caller's live pane
     paths.LOG = paths.TMP / "herdr-watch.selftest.log"  # keep fake events out of the real log
     def fake_watcher(label, seq_map=None, snap_panes=None, fresh=True, *, pane_id=None,
                      allow=None, proof_wait_s=None, meter=False, refresh="snap", fresh_inbox=True,
@@ -159,8 +174,8 @@ def selftest() -> int:
             w.hold_max = hold_max  # fixture scale: legacy coalesce timings (P2-1 tests set their own)
         if proof_wait_s is not None:
             w.proof_wait_s = proof_wait_s
-        if meter:
-            w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
+        w.meter_path = paths.TMP / f"meter.selftest-{label}.jsonl"
+        if meter or fresh:
             w.meter_path.unlink(missing_ok=True)
         box: list[str] = []
         if deliver != "keep":  # "keep": leave Watcher.__init__'s real _deliver bound
@@ -2919,12 +2934,20 @@ def selftest() -> int:
     try:
         wf_a = watcher_mod.Watcher("w9:wfA", "w9", allow=["w9:wfA1"])
         wf_a.state_path = paths.TMP / "herdr-watch-state.selftest-wakefix-a.json"
+        wf_a.inbox_path = paths.TMP / "wake-inbox.selftest-wakefix-a.md"
+        wf_a.inbox_path.unlink(missing_ok=True)
+        wf_a.meter_path = paths.TMP / "meter.selftest-wakefix-a.jsonl"
+        wf_a.meter_path.unlink(missing_ok=True)
         wf_a.refresh()
         check("wakefix D1: non-empty allow admits only listed child + self",
               sorted(wf_a.panes) == ["w9:wfA", "w9:wfA1"] and wf_a.watched_ids() == ["w9:wfA1"],
               f"panes={sorted(wf_a.panes)} watched={wf_a.watched_ids()}")
         wf_b = watcher_mod.Watcher("w9:wfB", "w9", allow=[])
         wf_b.state_path = paths.TMP / "herdr-watch-state.selftest-wakefix-b.json"
+        wf_b.inbox_path = paths.TMP / "wake-inbox.selftest-wakefix-b.md"
+        wf_b.inbox_path.unlink(missing_ok=True)
+        wf_b.meter_path = paths.TMP / "meter.selftest-wakefix-b.jsonl"
+        wf_b.meter_path.unlink(missing_ok=True)
         wf_b.refresh()
         check("wakefix D1: empty allow admits/subscribes to no sibling panes",
               sorted(wf_b.panes) == ["w9:wfB"] and wf_b.watched_ids() == [],
@@ -2965,6 +2988,10 @@ def selftest() -> int:
         paths.list_file("w9:wfB").write_text("")
         wf_live = watcher_mod.Watcher("w9:wfB", "w9")
         wf_live.state_path = paths.TMP / "herdr-watch-state.selftest-wakefix-live.json"
+        wf_live.inbox_path = paths.TMP / "wake-inbox.selftest-wakefix-live.md"
+        wf_live.inbox_path.unlink(missing_ok=True)
+        wf_live.meter_path = paths.TMP / "meter.selftest-wakefix-live.jsonl"
+        wf_live.meter_path.unlink(missing_ok=True)
         wf_live.refresh()
         check("wakefix D2: watcher from empty list file admits self only (no hand-set allow)",
               wf_live.allow == [] and sorted(wf_live.panes) == ["w9:wfB"]
@@ -3894,5 +3921,7 @@ def selftest() -> int:
           and f"WARN dead-letter wakes for {wf3r_stat_pane}: 2" in wf3r_doctor_out,
           f"status_rc={wf3r_status_rc} doctor_tail={wf3r_doctor_out.strip().splitlines()[-3:] if wf3r_doctor_out.strip() else []}")
 
+    _uncap(_real_paths)
+    shutil.rmtree(_iso_tmp, ignore_errors=True)
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")
     return 0 if failures == 0 else 1
