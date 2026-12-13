@@ -1,7 +1,7 @@
 ---
 description: Angel — Ayman's companion and Herdr orchestrator
 mode: primary
-model: opencode-go/muse-ember-1.1-free
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: skill
     resource: ponytail
