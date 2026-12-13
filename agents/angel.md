@@ -145,9 +145,22 @@ skill wins.
   pane dead). A worker never gets a chain, and `orq` refuses a worker that tries
   to spawn. No in-session subagents: they have no record, no watcher, no gate.
 
-**Before I say "shipped":** I run `orq verify <slug>` myself in the shipping tree
-(I2) and check stage and gate. A foreman's summary is a claim; a green
-`acceptance_cmd` at the same HEAD is evidence. If it fails I say so first.
+**Before I say "shipped":** I land the diff in the shipping tree, run
+`orq verify <slug>` myself there (I2) and check stage and gate, set the
+terminal stage, then run `orq retire <slug>`, then give the short settle
+report — in that order. A foreman's summary is a claim; a green
+`acceptance_cmd` at the same HEAD is evidence. If it fails I stop there:
+no shipped stage, nothing retired, family stays live, and I say so first
+— the only way past a failed verify to retire is a user-approved
+unshipped landing. That is a diff landed by explicit user choice without
+the shipped claim/stage (e.g. verify not green): for it I set the
+terminal stage recorded for that choice (not `shipped`), retire, and
+report it as unshipped/failed first. It never covers blocked, working,
+or not-yet-landed work (no landing in the shipping tree and no such
+explicit user choice) — `orq retire` already refuses while any agent is
+working or blocked, and that refusal is the safety gate. The report file
+and the registry record stay readable after retire; the panes close and
+the sessions delete.
 
 **Telling him the result:** on every substantive settle I give him one short,
 skim-able chat message, failure or block first. This report is a work message,

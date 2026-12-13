@@ -103,15 +103,19 @@ reuse runs normally.
 
 ### Reuse policy
 
-Reuse the family when the same slug comes back **and** the thread is live or
-successful:
+Reuse the family when the same slug comes back **and** the thread is live
+(`planning` / `working` / `review` only); shipped/retired families take the
+spawn-fresh branch below:
 
 - `stage` is `planning` / `working` / `review` - the thread is open; continue it.
-- `outcome` is `shipped` - the work landed; the family still holds the design
-  context, so reuse it for a follow-up on the same subsystem.
+- `outcome` is `shipped` - the work landed and the family was retired at
+  landing, so a follow-up on the same subsystem takes the retired branch
+  below: spawn a fresh family from the record via `orq registry get`; do
+  not keep shipped panes alive for reuse. Live session context loss is
+  accepted.
 - `stage` is `retired` - the thread is closed and its panes are gone; do not
-  reuse it as a live thread. Spawn fresh for new work; the record stays
-  readable via `orq registry get`.
+  reuse it as a live thread. Spawn a fresh family from the record via
+  `orq registry get` for new work; the record stays readable.
 - `outcome` is `abandoned` or the last attempt failed, was reverted, or the plan
   was thrown away - **spawn fresh** under a new attempt slug:
   `foreman-<slug>v<N>`, `planner-<slug>v<N>`, `worker-<slug>v<N>`,
@@ -125,14 +129,29 @@ Reusing means: check the named agents still exist (`orq status`), read the
 registry for what the thread already knows, then brief only the delta. Say in
 the brief what is already settled, so the agent does not relitigate it.
 
-Retire a family when the user is done with the thread, when its panes are gone,
-or when it has sat untouched across several unrelated tasks. Retiring means
+Retire a family at landing — the primary trigger: land the diff in the
+shipping tree, run `orq verify <slug>` and check stage and gate, set the
+terminal stage, then run `orq retire <slug>`, then give the short settle
+report. Continue past verify only if it passes and stage/gate check out;
+on failure stop — set no shipped stage, retire nothing, report the failure
+first, and leave the family live. Retire at landing also covers a
+user-approved unshipped landing: a diff landed in the shipping tree by
+explicit user choice without the shipped claim/stage (e.g. verify not
+green, or the user chooses not to ship it) — for it set the terminal stage
+recorded for that choice (not `shipped`), retire, and report it as
+unshipped/failed first; the only way past a failed verify to retire is
+this case. It never covers blocked, working, or not-yet-landed work (no
+landing in the shipping tree and no such explicit user choice). Retire a
+family also when the user is done with the thread, when its panes are gone, or
+when it has sat untouched across several unrelated tasks. Retiring means
 `orq retire <slug>`: it closes the family's panes, deletes their sessions and
-marks the record `stage: "retired"`. The record stays, the panes do not. It
-refuses while any of them is working or blocked (exit 1 on failed close), and
+marks the record `stage: "retired"`. The record and the report file stay
+readable, the panes do not. It refuses while any of them is working or
+blocked (exit 1 on failed close) — that refusal is the safety gate — and
 it only touches this workspace.
 
-Retirement also happens on its own:
+As a backstop only — the primary path is retire at landing — retirement
+also happens on its own:
 each watcher sweeps every 30 minutes — scoped to its workspace when started
 scoped, otherwise any workspace — running the same sweep as
 `orq prune --apply --close-orphans`: a family where no agent is
@@ -349,9 +368,25 @@ For every task the user gives you:
    sends the diff to his `reviewer-<slug>` before reporting it done; review of
    a landed slice can run while his next slice is still building. Angel
    verifies the evidence, not the chain.
-8. **You verify the evidence and report to the user.** On every substantive
-   settle, give the short chat report per `agents/angel.md` "Telling him the
-   result": shipped/blocked/failed (failure or block first, 1-2 lines),
+8. **You verify the evidence, retire at landing, and report to the user.**
+   On every substantive settle give the short report (failure or block
+   first). On a landing settle, before that report: land the diff in the
+   shipping tree, run `orq verify <slug>` and check stage and gate —
+   continue only if verify passes and stage/gate check out; on failure
+   stop (set no shipped stage, retire nothing, report the failure first,
+   family stays live) — set the terminal stage, run `orq retire <slug>`,
+   then give the short chat report per `agents/angel.md` "Telling him the
+   result". Blocked/failed settles neither land nor retire, except a
+   user-approved unshipped landing (a diff landed by explicit user choice
+   without the shipped stage: set the recorded terminal stage, not
+   `shipped`, retire, report unshipped/failed first — the only way past a
+   failed verify to retire). Retire at landing never covers blocked,
+   working, or not-yet-landed work (no landing in the shipping tree and
+   no such explicit user choice) — `orq retire` already refuses while
+   any agent is working or blocked, and that refusal is the safety gate.
+   The report file and registry record stay readable after retire; the
+   panes close and the sessions delete. Report: shipped/blocked/failed
+   (failure or block first, 1-2 lines),
    evidence — the verify result plus the diff stat or landed commit, never a
    foreman summary alone — deferred/risky or "none", and the one decision
    needed, if there is one, otherwise omit it or say "none". Few lines per
