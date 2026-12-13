@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import brief_dispatch, cli, lean, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher as watcher_mod
+from . import brief_dispatch, cli, land, lean, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher as watcher_mod
 
 
 def _cap(*pairs):
@@ -1038,8 +1038,12 @@ def selftest() -> int:
               and "re-run" in _r_nopre and _r_notout is not None and "re-run" in _r_notout,
               f"both={_r_both!r} nopre={_r_nopre!r} notout={_r_notout!r}")
         verify_now()
-        edit_verify(head_pre="0" * 40)
-        check("shipped refused when head_pre != head", try_shipped() is not None)
+        # Single-fault: head_pre==head stays correct, only tree is wrong, so
+        # this refusal pins the tree rule alone (head_pre!=head by itself is
+        # superseded by tree equality for land records).
+        edit_verify(tree="0" * 40)
+        check("shipped refused when verify tree != current HEAD tree (single-fault, head_pre==head)",
+              try_shipped() is not None)
         edit_verify(head_pre=gate_head, head="0" * 40)
         check("shipped refused when verify head != current HEAD", try_shipped() is not None)
         verify_now()
@@ -1103,7 +1107,8 @@ def selftest() -> int:
         _n_after_moved = marker_lines()
         _sleep_cmd = f"echo slept >> {reuse_marker}; sleep 30"
         set_field("acceptance_cmd", json.dumps(_sleep_cmd))
-        edit_verify(cmd=_sleep_cmd, exit=0, timed_out=False, head=_new_head, head_pre=_new_head)
+        edit_verify(cmd=_sleep_cmd, exit=0, timed_out=False, head=_new_head, head_pre=_new_head,
+                    tree=registry.git_tree(gate_repo))
         _rc_sleep, _out_sleep = reuse_now(timeout=1, capture=True)
         _n_after_sleep = marker_lines()
         check("reuse refused on dirty-now/head-moved; allowed only all-conditions-now",
@@ -3920,6 +3925,400 @@ def selftest() -> int:
           wf3r_status_rc == 0 and "dead-letter wakes: 2" in wf3r_status_out
           and f"WARN dead-letter wakes for {wf3r_stat_pane}: 2" in wf3r_doctor_out,
           f"status_rc={wf3r_status_rc} doctor_tail={wf3r_doctor_out.strip().splitlines()[-3:] if wf3r_doctor_out.strip() else []}")
+
+    # 38. land: green-ref serial landing against real temp git repos. Retire is
+    #     an injected stub (or a patched lifecycle.cmd_retire for the CLI case);
+    #     no live pane is ever closed. STATE/refuse_leaf rebind like sec 21.
+    land_state = paths.TMP / "tasks.land.json"
+    land_real = _cap((paths, "STATE"), (paths, "refuse_leaf"), (paths, "agent_rows"))
+    try:
+        paths.STATE = land_state
+        paths.refuse_leaf = lambda *_a, **_k: None
+        paths.agent_rows = lambda *a, **k: []  # default busy seam stays hermetic; B1 test injects busy_fn
+        land_state.unlink(missing_ok=True)
+
+        def _land_git(repo, *args):
+            return paths.run(["git", "-C", str(repo), *args], timeout=30)
+
+        def _land_head(repo, ref="HEAD"):
+            return _land_git(repo, "rev-parse", ref).stdout.strip()
+
+        def _land_make(name, slug, acceptance, *, conflict=False, advance_main=False):
+            repo = paths.TMP / name
+            shutil.rmtree(repo, ignore_errors=True)
+            repo.mkdir(parents=True)
+            _git_repo(repo, {"f.txt": "base\n"})
+            branch = _land_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            _land_git(repo, "checkout", "-q", "-b", "feature")
+            if conflict:
+                (repo / "f.txt").write_text("feature line\n")
+            else:
+                (repo / "feature.txt").write_text("feature\n")
+            _land_git(repo, "add", "-A")
+            _land_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feature")
+            feat = _land_head(repo)
+            _land_git(repo, "checkout", "-q", branch)
+            if advance_main:
+                if conflict:
+                    (repo / "f.txt").write_text("main line\n")
+                else:
+                    (repo / "main.txt").write_text("main advance\n")
+                _land_git(repo, "add", "-A")
+                _land_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main advance")
+
+            def mut(data, repo=repo, slug=slug, acceptance=acceptance):
+                data[slug] = {"task": "land selftest", "stage": "working",
+                              "worktree": str(repo), "acceptance_cmd": acceptance}
+            registry.registry_update(mut)
+            assert feat and feat != _land_head(repo) or advance_main
+            return repo, feat
+
+        def _land_set_green(repo):
+            _land_git(repo, "update-ref", "refs/ordo/green", "HEAD")
+
+        def _land_green(repo):
+            proc = _land_git(repo, "rev-parse", "--verify", "-q", "refs/ordo/green^{commit}")
+            return proc.stdout.strip() if proc.returncode == 0 else None
+
+        def _land_retire_stub(calls, rc=0, stage_at=None):
+            def stub(slug):
+                calls.append(slug)
+                if stage_at is not None:
+                    stage_at.append(registry.load_registry()[slug].get("stage"))
+                return rc
+            return stub
+
+        def _land_refuse(fn):
+            try:
+                fn()
+                return None
+            except paths.OrqError as error:
+                return str(error)
+
+        def _land_worktrees(repo):
+            return len([line for line in _land_git(repo, "worktree", "list", "--porcelain")
+                        .stdout.splitlines() if line.startswith("worktree ")])
+
+        # Green path.
+        repo, feat = _land_make("land-green-repo", "landfix", "test -f feature.txt")
+        _land_set_green(repo)
+        old_green = _land_green(repo)
+        calls, stages = [], []
+        rc, out = _capout(lambda: land.land_slug(
+            "landfix", feat, retire_fn=_land_retire_stub(calls, 0, stages)))
+        new_head = _land_head(repo)
+        rec = registry.load_registry()["landfix"]
+        vrec_land = rec.get("verify") or {}
+        logline = _land_git(repo, "log", "-1", "--format=%B").stdout
+        check("land: green path ref==new HEAD, trailer, verify.tree/head_pre, shipped-then-retire once",
+              rc == 0 and _land_green(repo) == new_head and new_head != old_green
+              and "Orq-Slug: landfix" in logline and f"Orq-Source-Commit: {feat}" in logline
+              and vrec_land.get("tree") == registry.git_tree(repo)
+              and vrec_land.get("head") == new_head and vrec_land.get("head_pre") == old_green
+              and vrec_land.get("dirty") is False and vrec_land.get("timed_out") is False
+              and rec.get("stage") == "shipped" and calls == ["landfix"] and stages == ["shipped"],
+              f"rc={rc} green={_land_green(repo)} head={new_head} verify={vrec_land} calls={calls} stages={stages} out={out.strip()!r}")
+        check("land: candidate worktree removed after green", _land_worktrees(repo) == 1,
+              f"worktrees={_land_worktrees(repo)}")
+
+        # Red attribution: acceptance fails in candidate, shipping untouched.
+        repo, feat = _land_make("land-red-repo", "landredx", "echo oops-red-tail; false")
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        before_stage = registry.load_registry()["landredx"].get("stage")
+        before_bytes = land_state.read_bytes()
+        calls = []
+        rc, out = _capout(lambda: land.land_slug(
+            "landredx", feat, retire_fn=_land_retire_stub(calls)))
+        check("land: red acceptance names slug+tail, shipping HEAD/ref/stage bytes untouched, retire 0",
+              rc == 1 and "landredx" in out and "oops-red-tail" in out and "RED" in out
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landredx"].get("stage") == before_stage
+              and land_state.read_bytes() == before_bytes and calls == []
+              and _land_worktrees(repo) == 1,
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # Moved-tip refusal.
+        repo, feat = _land_make("land-move-repo", "landmove", "true")
+        _land_set_green(repo)
+        (repo / "moved.txt").write_text("moved\n")
+        _land_git(repo, "add", "moved.txt")
+        _land_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "moved")
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        calls = []
+        reason = _land_refuse(lambda: land.land_slug("landmove", feat, retire_fn=_land_retire_stub(calls)))
+        check("land: moved-tip refusal (HEAD != green) before any change",
+              reason is not None and "moved tip" in reason and calls == []
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landmove"].get("stage") == "working",
+              f"reason={reason!r} calls={calls}")
+
+        # Dirty-tree refusal.
+        repo, feat = _land_make("land-dirty-repo", "landdirty", "true")
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        (repo / "dirty.txt").write_text("d\n")
+        calls = []
+        reason = _land_refuse(lambda: land.land_slug("landdirty", feat, retire_fn=_land_retire_stub(calls)))
+        (repo / "dirty.txt").unlink(missing_ok=True)
+        check("land: dirty shipping tree refusal before any change",
+              reason is not None and "dirty" in reason and calls == []
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landdirty"].get("stage") == "working",
+              f"reason={reason!r} calls={calls}")
+
+        # Merge-conflict red.
+        repo, feat = _land_make("land-conflict-repo", "landconflict", "true",
+                                conflict=True, advance_main=True)
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        calls = []
+        rc, out = _capout(lambda: land.land_slug(
+            "landconflict", feat, retire_fn=_land_retire_stub(calls)))
+        check("land: merge-conflict red names slug, shipping untouched, retire 0, candidate removed",
+              rc == 1 and "landconflict" in out and "RED" in out
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landconflict"].get("stage") == "working"
+              and calls == [] and _land_worktrees(repo) == 1,
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # Tree-mismatch stop via the merge_fn seam (land._default_merge wrapper).
+        repo, feat = _land_make("land-tamper-repo", "landtamper", "true")
+        _land_set_green(repo)
+        old_green = _land_green(repo)
+        real_merge = land._default_merge
+
+        def tamper_merge(tree, commit_sha, message):
+            proc = real_merge(tree, commit_sha, message)
+            if proc.returncode == 0 and Path(tree).resolve() == repo.resolve():
+                (repo / "tamper.txt").write_text("tamper\n")
+                _land_git(repo, "add", "tamper.txt")
+                _land_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tamper")
+            return proc
+
+        calls = []
+        rc, out = _capout(lambda: land.land_slug(
+            "landtamper", feat, retire_fn=_land_retire_stub(calls), merge_fn=tamper_merge))
+        trec = registry.load_registry()["landtamper"]
+        check("land: tree-mismatch stop leaves ref/stage/retire untouched (HEAD moved by design)",
+              rc == 1 and "TREE MISMATCH" in out and calls == []
+              and _land_green(repo) == old_green and trec.get("stage") == "working"
+              and "verify" not in trec and _land_head(repo) != old_green,
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # B1: blocked/working family refused before candidate creation (busy_fn seam).
+        repo, feat = _land_make("land-block-repo", "landblock", "true")
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        busy_calls, merge_calls, calls = [], [], []
+
+        def busy_stub(slug):
+            busy_calls.append(slug)
+            return ["worker-landblock"]
+
+        def counting_merge(tree, commit_sha, message):
+            merge_calls.append(str(tree))
+            return land._default_merge(tree, commit_sha, message)
+
+        reason = _land_refuse(lambda: land.land_slug(
+            "landblock", feat, retire_fn=_land_retire_stub(calls),
+            merge_fn=counting_merge, busy_fn=busy_stub))
+        check("land B1: blocked family refused before any change (candidate never created, retire 0)",
+              reason is not None and "working/blocked" in reason and "worker-landblock" in reason
+              and busy_calls == ["landblock"] and merge_calls == [] and calls == []
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landblock"].get("stage") == "working"
+              and _land_worktrees(repo) == 1,
+              f"reason={reason!r} busy={busy_calls} merges={merge_calls} calls={calls}")
+
+        # B1/D1: retire raising becomes loud PARTIAL return 1, never an escaping error.
+        repo, feat = _land_make("land-raise-repo", "landraise", "true")
+        _land_set_green(repo)
+        calls = []
+
+        def raising_retire(slug):
+            calls.append(slug)
+            raise paths.OrqError("boom retire")
+
+        rc, out = _capout(lambda: land.land_slug(
+            "landraise", feat, retire_fn=raising_retire))
+        check("land B1/D1: retire exception becomes PARTIAL return 1 (landed+green, stage shipped)",
+              rc == 1 and "PARTIAL" in out and "boom retire" in out and calls == ["landraise"]
+              and _land_green(repo) == _land_head(repo)
+              and registry.load_registry()["landraise"].get("stage") == "shipped",
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # D1: post-shipping-merge failure (write_verify_record) is loud PARTIAL, rc 1.
+        repo, feat = _land_make("land-post-repo", "landpost", "true")
+        _land_set_green(repo)
+        old_green = _land_green(repo)
+        calls = []
+
+        def boom_write(slug, **fields):
+            raise paths.OrqError("boom write verify")
+
+        saved_write = _set([(verify, "write_verify_record", boom_write)])
+        try:
+            rc, out = _capout(lambda: land.land_slug(
+                "landpost", feat, retire_fn=_land_retire_stub(calls)))
+        finally:
+            _uncap(saved_write)
+        check("land D1: post-merge write failure is PARTIAL naming new HEAD+ref state, return 1",
+              rc == 1 and "PARTIAL" in out and _land_head(repo) in out
+              and "refs/ordo/green" in out and "manual recovery" in out and calls == []
+              and _land_green(repo) == _land_head(repo) and _land_head(repo) != old_green
+              and registry.load_registry()["landpost"].get("stage") == "working",
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # D4: shipping-merge failure message names the MERGING state (merge_fn seam fails shipping only).
+        repo, feat = _land_make("land-mergefail-repo", "landmergefail", "true")
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        calls = []
+        real_merge_d4 = land._default_merge
+
+        def flaky_merge(tree, commit_sha, message):
+            if Path(tree).resolve() == repo.resolve():
+                return subprocess.CompletedProcess([], 1, "fake shipping conflict\n", "")
+            return real_merge_d4(tree, commit_sha, message)
+
+        rc, out = _capout(lambda: land.land_slug(
+            "landmergefail", feat, retire_fn=_land_retire_stub(calls), merge_fn=flaky_merge))
+        check("land D4: shipping merge failed message names MERGING + git merge --abort",
+              rc == 1 and "MERGING" in out and "git merge --abort" in out and calls == []
+              and _land_head(repo) == before_head and _land_green(repo) == before_green
+              and registry.load_registry()["landmergefail"].get("stage") == "working",
+              f"rc={rc} calls={calls} out={out.strip()!r}")
+
+        # Forged-verify hardening.
+        repo, feat = _land_make("land-forge-repo", "landforge", "true")
+        f_head, f_tree = _land_head(repo), registry.git_tree(repo)
+
+        def _forge_try_ship():
+            try:
+                registry.cmd_registry_set(argparse.Namespace(
+                    slug="landforge", key="stage", value='"shipped"', force=False))
+                return None
+            except paths.OrqError as error:
+                return str(error)
+
+        def _forge_set(verify_rec):
+            def mut(data):
+                data["landforge"]["verify"] = verify_rec
+                data["landforge"]["stage"] = "working"
+            registry.registry_update(mut)
+
+        base_verify = {"cmd": "true", "exit": 0, "timed_out": False, "timeout_s": 600,
+                       "head": f_head, "head_pre": f_head, "dirty": False,
+                       "sha256": "x", "elapsed_s": 0.1, "ts": paths.iso()}
+        reason = _land_refuse(lambda: registry.cmd_registry_set(argparse.Namespace(
+            slug="landforge", key="verify", value=json.dumps({"exit": 0}), force=True)))
+        check("land: forged-verify (a) registry set verify refused even with --force",
+              reason is not None and "verify" in reason
+              and registry.load_registry()["landforge"].get("stage") == "working"
+              and "verify" not in registry.load_registry()["landforge"],
+              f"reason={reason!r}")
+        _forge_set(dict(base_verify))  # no tree: hand-written legacy-shaped record
+        reason_b = _forge_try_ship()
+        check("land: forged-verify (b) missing tree -> shipped gate refused",
+              reason_b is not None and "tree" in reason_b, f"reason={reason_b!r}")
+        _forge_set({**base_verify, "tree": "0" * 40})
+        reason_c = _forge_try_ship()
+        check("land: forged-verify (c) tree mismatch -> shipped gate refused",
+              reason_c is not None and "tree" in reason_c, f"reason={reason_c!r}")
+        _forge_set({**base_verify, "tree": f_tree, "head_pre": "1" * 40})
+        reason_d = _forge_try_ship()
+        check("land: shipped gate tree equality supersedes head_pre!=head (land record shape)",
+              reason_d is None and registry.load_registry()["landforge"].get("stage") == "shipped",
+              f"reason={reason_d!r}")
+
+        # init-green: success, exists/dirty/acceptance-fail refusals, CLI shape.
+        repo, feat = _land_make("land-init-repo", "landinit", "true")
+        rc, out = _capout(lambda: land.init_green("landinit"))
+        check("land: init-green success sets ref to shipping HEAD",
+              rc == 0 and _land_green(repo) == _land_head(repo), f"rc={rc} out={out.strip()!r}")
+        reason = _land_refuse(lambda: land.init_green("landinit"))
+        check("land: init-green refuses when ref exists",
+              reason is not None and "already exists" in reason
+              and _land_green(repo) == _land_head(repo), f"reason={reason!r}")
+        repo2, _feat2 = _land_make("land-initcli-repo", "landinit2", "true")
+        rc, out = _capout(lambda: cli.main(["land", "--init-green", "landinit2"]))
+        check("land: CLI orq land --init-green <slug> sets ref",
+              rc == 0 and _land_green(repo2) == _land_head(repo2) and "landinit2" in out,
+              f"rc={rc} out={out.strip()!r}")
+        repo3, _feat3 = _land_make("land-initdirty-repo", "landinitd", "true")
+        (repo3 / "dirty.txt").write_text("d\n")
+        reason = _land_refuse(lambda: land.init_green("landinitd"))
+        (repo3 / "dirty.txt").unlink(missing_ok=True)
+        check("land: init-green refuses when shipping dirty (ref unset)",
+              reason is not None and "dirty" in reason and _land_green(repo3) is None,
+              f"reason={reason!r}")
+        repo4, _feat4 = _land_make("land-initfail-repo", "landinit3", "echo init-nope; false")
+        reason = _land_refuse(lambda: land.init_green("landinit3"))
+        check("land: init-green refuses when acceptance at HEAD fails (ref unset, tail in refusal)",
+              reason is not None and "init-nope" in reason and _land_green(repo4) is None,
+              f"reason={reason!r}")
+        repo5, _feat5 = _land_make("land-initsdirty-repo", "landinit9", "echo x > dirtied.txt")
+        reason = _land_refuse(lambda: land.init_green("landinit9"))
+        check("land D3: init-green rechecks clean after acceptance dirties shipping (ref unset)",
+              reason is not None and "dirty after" in reason and _land_green(repo5) is None,
+              f"reason={reason!r}")
+        reason = _land_refuse(lambda: land.cmd_land(argparse.Namespace(
+            slug="landinit", commit="HEAD", init_green=True)))
+        check("land D6: cmd_land refuses --init-green together with --commit",
+              reason is not None and "--init-green" in reason and "--commit" in reason
+              and "cannot be combined" in reason, f"reason={reason!r}")
+
+        # Lock-held refusal.
+        repo, feat = _land_make("land-lock-repo", "landlock", "true")
+        _land_set_green(repo)
+        before_head, before_green = _land_head(repo), _land_green(repo)
+        lock_handle = (repo / ".git" / "ordo-land.lock").open("a")
+        fcntl.flock(lock_handle, fcntl.LOCK_EX)
+        calls = []
+        try:
+            reason = _land_refuse(lambda: land.land_slug(
+                "landlock", feat, retire_fn=_land_retire_stub(calls)))
+        finally:
+            lock_handle.close()
+        check("land: lock-held refusal before any change",
+              reason is not None and "lock held" in reason and calls == []
+              and _land_head(repo) == before_head and _land_green(repo) == before_green,
+              f"reason={reason!r} calls={calls}")
+
+        # Retire-failed partial.
+        repo, feat = _land_make("land-part-repo", "landpart", "true")
+        _land_set_green(repo)
+        calls = []
+        rc, out = _capout(lambda: land.land_slug(
+            "landpart", feat, retire_fn=_land_retire_stub(calls, rc=1)))
+        check("land: green+retire-failed is PARTIAL exit 1 (ref moved, stage shipped)",
+              rc == 1 and "PARTIAL" in out and calls == ["landpart"]
+              and _land_green(repo) == _land_head(repo)
+              and registry.load_registry()["landpart"].get("stage") == "shipped",
+              f"rc={rc} out={out.strip()!r}")
+
+        # CLI land green path with patched lifecycle.cmd_retire.
+        repo, feat = _land_make("land-cli-repo", "landcli", "test -f feature.txt")
+        _land_set_green(repo)
+        cli_calls = []
+
+        def fake_retire(args):
+            cli_calls.append((args.target, args.force, args.keep_sessions))
+            return 0
+
+        saved_retire = _set([(lifecycle, "cmd_retire", fake_retire)])
+        try:
+            rc, out = _capout(lambda: cli.main(["land", "landcli", "--commit", feat]))
+        finally:
+            _uncap(saved_retire)
+        check("land: CLI orq land <slug> --commit <ref> green, retire called target/force/keep",
+              rc == 0 and cli_calls == [("landcli", False, False)]
+              and _land_green(repo) == _land_head(repo)
+              and registry.load_registry()["landcli"].get("stage") == "shipped",
+              f"rc={rc} calls={cli_calls} out={out.strip()!r}")
+    finally:
+        _uncap(land_real)
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

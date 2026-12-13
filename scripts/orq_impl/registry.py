@@ -109,6 +109,14 @@ def git_head(worktree) -> str | None:
     return head or None if proc.returncode == 0 else None
 
 
+def git_tree(worktree) -> str | None:
+    proc = _git_proc(worktree, "rev-parse", "HEAD^{tree}")
+    if proc is None:
+        return None
+    tree = (proc.stdout or "").strip()
+    return tree or None if proc.returncode == 0 else None
+
+
 def git_dirty(worktree) -> bool:
     proc = _git_proc(worktree, "status", "--porcelain")
     if proc is None:
@@ -153,8 +161,8 @@ def _timeout_ok(value) -> bool:
     return type(value) is int and 1 <= value <= VERIFY_MAX_TIMEOUT_S
 
 
-def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
-    """None iff shipped is allowed; cur_head/cur_dirty must be rechecked at gate time."""
+def _shipped_refusal(record: dict, cur_head, cur_dirty, cur_tree=None) -> str | None:
+    """None iff shipped is allowed; cur_head/cur_dirty/cur_tree must be rechecked at gate time."""
     # acceptance_cmd is checked here, at shipped mutate -- never at load, so
     # legacy records with an empty/missing acceptance_cmd still load/get fine.
     cmd = record.get("acceptance_cmd")
@@ -175,8 +183,17 @@ def _shipped_refusal(record: dict, cur_head, cur_dirty) -> str | None:
         return f"verify head={ver.get('head')!r} current={cur_head!r}"
     if "head_pre" not in ver:
         return "verify head_pre missing; re-run orq verify"
-    if ver.get("head_pre") != ver.get("head"):
-        return f"HEAD moved during verify (head_pre={ver.get('head_pre')!r} head={ver.get('head')!r})"
+    # verify.tree equality SUPERSEDES head_pre==head: a land record has
+    # head_pre=old green != head=new merge commit, so tree equality is the
+    # proof the checked content did not move under verify. Tree must be
+    # present and equal the current HEAD tree of the checked tree; missing
+    # tree = invalid for new ships (legacy records still load, and the
+    # transition-only gate spares already-shipped records). Named exception:
+    # `orq registry set <slug> stage shipped --force` bypasses this gate by
+    # explicit recorded choice (last_force); the tree rule binds every
+    # non-force ship, and land's _mark_shipped never forces.
+    if not ver.get("tree") or cur_tree is None or ver.get("tree") != cur_tree:
+        return f"verify tree missing/mismatched (verify={ver.get('tree')!r} current={cur_tree!r}); re-run orq verify"
     return None
 
 
@@ -190,6 +207,12 @@ def cmd_registry_set(args) -> int:
     if args.key == "acceptance_timeout" and not _timeout_ok(value):
         raise paths.OrqError(
             f"refusing: acceptance_timeout must be a JSON integer in 1..{VERIFY_MAX_TIMEOUT_S}, got {value!r}")
+    if args.key == "verify":
+        # Forged-verify hardening: verify is written only by cmd_verify/land
+        # through verify.write_verify_record, never through this CLI -- even --force.
+        raise paths.OrqError(
+            "refusing: the verify key is written only by orq verify / orq land; "
+            "refusing to set it with orq registry set")
     force = getattr(args, "force", False)
 
     def mutate(data):
@@ -205,11 +228,13 @@ def cmd_registry_set(args) -> int:
             # window to the save remains (noted, not eliminated).
             cur = git_head(record.get("worktree"))
             dirty_now = git_dirty(record.get("worktree"))
-            reason = _shipped_refusal(record, cur, dirty_now)
+            reason = _shipped_refusal(record, cur, dirty_now, git_tree(record.get("worktree")))
             if reason:
                 raise paths.OrqError(
                     f"refusing: {args.slug} stage shipped requires a passing verify at current HEAD "
-                    f"({reason}); run orq verify {args.slug} or pass --force"
+                    f"({reason}); run orq verify {args.slug} or pass --force "
+                    f"(--force bypasses this gate by explicit recorded choice in last_force; "
+                    f"the tree rule binds every non-force ship)"
                 )
         record[args.key] = value
         if force:

@@ -129,14 +129,17 @@ Reusing means: check the named agents still exist (`orq status`), read the
 registry for what the thread already knows, then brief only the delta. Say in
 the brief what is already settled, so the agent does not relitigate it.
 
-Retire a family at landing — the primary trigger: land the diff in the
-shipping tree, run `orq verify <slug>` and check stage and gate, set the
-terminal stage, then run `orq retire <slug>`. This landing work runs per
-settle, promptly; the user report is held until group close (step 8).
-Continue past verify only if it passes and stage/gate check out;
-on failure stop — set no shipped stage, retire nothing, leave the family
-live, and hold that part to be reported as failed first in the
-consolidated report. Retire at landing also covers a user-approved
+Retire a family at landing — the primary trigger: Angel commits the
+foreman worktree diff, then runs `orq land <slug> --commit <ref>`. Land
+merges onto green, runs acceptance in a candidate tree, and on green
+moves `refs/ordo/green`, writes the verify record, sets stage shipped
+through the shipped gate, and retires the family — already verified,
+staged and retired by land. Red names the culprit slug and leaves the
+shipping tree untouched (HEAD, ref, stage and retire unchanged); on red
+stop, leave the family live, and hold that part to be reported as failed
+first in the consolidated report. Land on a blocked family is refused by
+retire's own safety gate. This landing work runs per settle, promptly;
+the user report is held until group close (step 8). Retire at landing also covers a user-approved
 unshipped landing: a diff landed in the shipping tree by explicit user
 choice without the shipped claim/stage (e.g. verify not green, or the
 user chooses not to ship it) — for it set the terminal stage recorded for
@@ -307,8 +310,10 @@ shared part is finished first and handed down as a fact.
    direction; no measurement backs it). Any Tier W/R numbers are POLICY
    labels, not exact targets.
 6. **You land them in the order you chose, not the order they finished.** Each
-   foreman returns a branch, a diff and the evidence; you merge one at a time
-   against green.
+   foreman returns a branch, a diff and the evidence; you commit each
+   foreman's worktree diff and run `orq land <slug> --commit <ref>` one at a
+   time against green (red names the culprit and leaves shipping untouched;
+   green is already verified, staged and retired by land).
 7. **A foreman's question comes to you, not to the neighbouring foreman.** Shared
    decisions are yours to settle once and pass down as facts.
 
@@ -397,20 +402,21 @@ For every task the user gives you:
    report and no per-settle progress line, however long that sibling
    runs — the dispatch notice already named the running work. Silence is
    chat only: landing work continues per settle, promptly and in order —
-   land the diff in the shipping tree, run `orq verify <slug>` and check
-   stage and gate, set the terminal stage, run `orq retire <slug>`, then
-   HOLD the report. A one-foreman request reports at its settle.
+   Angel commits the foreman worktree diff and runs
+   `orq land <slug> --commit <ref>` (red names the culprit and leaves
+   shipping untouched; green is already verified, staged and retired by
+   land), then HOLD the report. A one-foreman request reports at its settle.
    Blocked is the only immediate exception: a blocked foreman reaches
    the user at once through the question tool with the one decision
    needed (see `agents/angel.md` "Blocked is his call"); that question
    is not the final report. Group close is when every part is terminal —
    shipped, failed, blocked-resolved, abandoned, or cancelled by user
    choice. Then send ONE consolidated report per `agents/angel.md`
-   "Telling him the result". On a landing settle: land the diff in the
-   shipping tree, run `orq verify <slug>` and check stage and gate —
-   continue only if verify passes and stage/gate check out; on failure
-   stop (set no shipped stage, retire nothing, family stays live) — set
-   the terminal stage, run `orq retire <slug>`. Blocked/failed settles
+   "Telling him the result". On a landing settle: Angel commits the
+   foreman worktree diff and runs `orq land <slug> --commit <ref>` — red
+   names the culprit and leaves shipping untouched (no shipped stage, no
+   retire, family stays live); green is already verified, staged and
+   retired by land. Blocked/failed settles
    neither land nor retire, except a user-approved unshipped landing (a
    diff landed by explicit user choice without the shipped stage: set
    the recorded terminal stage, not `shipped`, retire — the only way

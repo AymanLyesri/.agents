@@ -13,7 +13,7 @@ import argparse
 import os
 import sys
 
-from . import brief_dispatch, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher
+from . import brief_dispatch, land, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,6 +108,15 @@ def main(argv: list[str] | None = None) -> int:
     verify_p.add_argument("--reuse", action="store_true",
                           help="reuse stored verify iff rechecked clean at current HEAD now; refused falls through to a run")
     verify_p.set_defaults(func=verify.cmd_verify)
+
+    land_p = sub.add_parser("land", help="land a commit on green (verified, staged, retired), or init green")
+    land_p.add_argument("slug", nargs="?", default=None,
+                        help="slug (required, also for --init-green)")
+    land_p.add_argument("--commit", metavar="REF", default=None,
+                        help="commit to merge onto green")
+    land_p.add_argument("--init-green", action="store_true",
+                        help="set refs/ordo/green to shipping HEAD after acceptance passes")
+    land_p.set_defaults(func=land.cmd_land)
 
     args = parser.parse_args(argv)
     try:
