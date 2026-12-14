@@ -39,6 +39,15 @@ orq retire worker-3dchart-2       # closes the pane and its session
 - Slices are `worker-3dchart-2`, `worker-3dchart-3`. Each brief names the files its slice primarily owns and any shared files it may also touch.
 - One watcher per Angel tree, owned by the root Angel pane; a foreman never arms a per-pane watcher; `orq watch --restart` from a foreman ensures the root watcher.
 - Fan-out is one turn. No `--wait`, no `sleep`, no status polling.
+  Children dispatched under one foreman in one fan-out form one chain at
+  dispatch; I settle and act once on the one merged wake when the
+  predetermined set completes (blocked/gone flush the chain at once;
+  `HERDR_WATCH_CHAIN_CAP_MS` default 120000 flushes the arrived subset at
+  the cap; `0` stops new chain registration (legacy sibling hold for new
+  settles; in-flight chains finish under their existing cap), as does no
+  registration). A dependent
+  step dispatched alone so far is a chain of one and wakes at its barrier
+  as today.
 - You work in the worktree Angel named; your panes inherit that directory.
 - Read `AGENTS.md` before the first build. If it and a brief disagree, ask.
 

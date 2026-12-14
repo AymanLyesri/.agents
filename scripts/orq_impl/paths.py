@@ -63,6 +63,20 @@ def _hold_max_s() -> float:
     return ms / 1000
 
 
+def _chain_cap_s() -> float:
+    # policy: chain-complete wake cap, default 120s; env
+    # HERDR_WATCH_CHAIN_CAP_MS int ms >=0 (0 stops new chain registration,
+    # legacy sibling hold for new settles; in-flight chains finish under
+    # their existing cap); invalid/negative -> default, via _hold_max_s idiom.
+    try:
+        ms = _envnum("HERDR_WATCH_CHAIN_CAP_MS", 120000)
+    except ValueError:
+        return 120.0
+    if not math.isfinite(ms) or ms < 0 or ms != int(ms):
+        return 120.0
+    return ms / 1000
+
+
 HOLD_MAX = _hold_max_s()
 COALESCE = _envnum("HERDR_WATCH_COALESCE_MS", 3000) / 1000
 QUIET = _envnum("HERDR_WATCH_QUIET_MS", 1200000) / 1000
@@ -390,6 +404,90 @@ def record_tree_spawn(spawner: str, pane_id: str, name: str, role: str, slug: st
     return root
 
 
+def register_chain_dispatch(recipient: str, pane_id: str, *,
+                            working: set[str] | None = None) -> str | None:
+    """Freeze this dispatch into the recipient's current chain (tree map).
+
+    Returns the chain id, or None (legacy fallback) when the cap kill-switch
+    is 0, there is no valid tree map, or pane_id is not recipient's child.
+    A dispatch joins an unexpired chain of this recipient iff >=1 member is
+    in the proven working set; else it starts a new chain. Joining never
+    extends cap_wall. Never raises on a malformed chains entry: it is skipped.
+    """
+    if not recipient or not pane_id or recipient == pane_id:
+        return None
+    cap = _chain_cap_s()
+    if cap <= 0:
+        return None
+    root = resolve_root(recipient)
+    data = read_tree_map(root)
+    if data is None:
+        return None
+    panes = data.get("panes")
+    entry = panes.get(pane_id) if isinstance(panes, dict) else None
+    if not isinstance(entry, dict) or entry.get("parent") != recipient:
+        return None
+    now = time.time()
+    raw_chains = data.get("chains")
+    chains = raw_chains if isinstance(raw_chains, dict) else {}
+
+    def _valid(rec):
+        return (isinstance(rec, dict) and isinstance(rec.get("recipient"), str)
+                and isinstance(rec.get("members"), list)
+                and all(isinstance(m, str) for m in rec["members"])
+                and isinstance(rec.get("cap_wall"), (int, float))
+                and not isinstance(rec.get("cap_wall"), bool))
+
+    # Detach this pane from any existing chain of this recipient (a pane is
+    # in at most one chain per recipient); drop now-empty chains.
+    for cid in list(chains):
+        rec = chains[cid]
+        if _valid(rec) and rec["recipient"] == recipient and pane_id in rec["members"]:
+            rec["members"] = [m for m in rec["members"] if m != pane_id]
+            if not rec["members"]:
+                del chains[cid]
+    # GC this recipient's expired chains.
+    for cid in list(chains):
+        rec = chains[cid]
+        if _valid(rec) and rec["recipient"] == recipient and rec["cap_wall"] <= now:
+            del chains[cid]
+    if working is None:
+        # Best-effort derive from the same live rows watchstate uses
+        # (pane_id / agent_status); failure => empty => create, never join.
+        try:
+            working = {row.get("pane_id") for row in snapshot_agents()
+                       if isinstance(row, dict) and row.get("agent_status") == "working"
+                       and isinstance(row.get("pane_id"), str)}
+        except Exception:
+            working = set()
+    join_id = None
+    join_created = None
+    for cid, rec in chains.items():
+        if not _valid(rec) or rec["recipient"] != recipient or rec["cap_wall"] <= now:
+            continue
+        if any(m in working for m in rec["members"]):
+            created = rec.get("created_wall")
+            created = created if isinstance(created, (int, float)) else 0.0
+            if join_id is None or created < join_created:
+                join_id, join_created = cid, created
+    if join_id is not None:
+        chains[join_id]["members"].append(pane_id)
+        data["chains"] = chains
+        write_tree_map(root, data)
+        return join_id
+    base = f"{pane_slug(recipient)}-{int(now * 1000)}"
+    cid = base
+    suffix = 2
+    while cid in chains:
+        cid = f"{base}-{suffix}"
+        suffix += 1
+    chains[cid] = {"recipient": recipient, "members": [pane_id],
+                   "created_wall": now, "cap_wall": now + cap}
+    data["chains"] = chains
+    write_tree_map(root, data)
+    return cid
+
+
 def remove_tree_panes(pane_ids: list[str]) -> list[str]:
     wanted = set(pane_ids)
     removed: list[str] = []
@@ -400,7 +498,11 @@ def remove_tree_panes(pane_ids: list[str]) -> list[str]:
         panes = data["panes"]
         root_id = declared_root(data, path)
         hits = wanted & set(panes)
-        if not hits and root_id not in wanted:
+        raw_chains = data.get("chains") if isinstance(data.get("chains"), dict) else {}
+        chain_hits = any(isinstance(rec, dict) and isinstance(rec.get("members"), list)
+                         and wanted & {m for m in rec["members"] if isinstance(m, str)}
+                         for rec in raw_chains.values())
+        if not hits and root_id not in wanted and not chain_hits:
             continue
         remaining = {pid: entry for pid, entry in panes.items() if pid not in hits}
         if root_id in wanted:
@@ -410,6 +512,19 @@ def remove_tree_panes(pane_ids: list[str]) -> list[str]:
             path.unlink(missing_ok=True)
         else:
             data["panes"] = remaining
+            if isinstance(data.get("chains"), dict):
+                chains = {}
+                for cid, rec in data["chains"].items():
+                    if isinstance(rec, dict) and isinstance(rec.get("members"), list):
+                        members = [m for m in rec["members"]
+                                   if not isinstance(m, str) or m not in wanted]
+                        if members:
+                            rec = dict(rec)
+                            rec["members"] = members
+                            chains[cid] = rec
+                    else:
+                        chains[cid] = rec
+                data["chains"] = chains
             path.write_text(json.dumps(data, sort_keys=True))
     return sorted(removed)
 

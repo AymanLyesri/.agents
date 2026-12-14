@@ -115,6 +115,72 @@ class WatchMachineMixin:
             buckets.setdefault(key, []).append(entry)
         return buckets
 
+    def _chain_records(self) -> dict:
+        """Validated tree chains; malformed entries skipped, never raises."""
+        try:
+            tree = getattr(self, "tree", None)
+            if not isinstance(tree, dict):
+                return {}
+            chains = tree.get("chains")
+            if not isinstance(chains, dict):
+                return {}
+            out = {}
+            for cid, rec in chains.items():
+                if not isinstance(cid, str) or not cid or not isinstance(rec, dict):
+                    continue
+                recipient = rec.get("recipient")
+                members = rec.get("members")
+                cap_wall = rec.get("cap_wall")
+                if not isinstance(recipient, str) or not recipient:
+                    continue
+                if not isinstance(members, list) or not members \
+                        or not all(isinstance(m, str) for m in members):
+                    continue
+                if not isinstance(cap_wall, (int, float)) or isinstance(cap_wall, bool):
+                    continue
+                out[cid] = dict(rec)
+            return out
+        except Exception:
+            return {}
+
+    def _pid_for_name(self, name):
+        for pid, entry in getattr(self, "panes", {}).items():
+            if isinstance(entry, dict) and entry.get("name") == name:
+                return pid
+        tree = getattr(self, "tree", None)
+        if isinstance(tree, dict) and isinstance(tree.get("panes"), dict):
+            for pid, entry in tree["panes"].items():
+                if isinstance(entry, dict) and entry.get("name") == name:
+                    return pid
+        return None
+
+    def _chain_id_for(self, name, pane_id, recipient):
+        pid = pane_id if isinstance(pane_id, str) and pane_id else self._pid_for_name(name)
+        if not pid:
+            return None
+        records = self._chain_records()
+        for cid in sorted(records):
+            if records[cid]["recipient"] == recipient and pid in records[cid]["members"]:
+                return cid
+        return None
+
+    def _chain_pending_pids(self, cid):
+        pids = set()
+        for entry in self.pending.values():
+            if isinstance(entry, dict) and entry.get("chain") == cid and entry.get("name"):
+                pid = self._pid_for_name(entry["name"])
+                if pid:
+                    pids.add(pid)
+        return pids
+
+    def _chain_complete(self, cid) -> bool:
+        rec = self._chain_records().get(cid)
+        if rec is None:
+            return False
+        done = self._chain_pending_pids(cid) | set(
+            getattr(self, "chain_flushed", {}).get(cid) or [])
+        return set(rec["members"]).issubset(done)
+
     def _recompute_flush_at(self) -> None:
         walls = [entry.get("fire_wall") for entry in self.pending.values()
                  if isinstance(entry, dict) and isinstance(entry.get("fire_wall"), (int, float))]
@@ -123,26 +189,33 @@ class WatchMachineMixin:
         else:
             self.flush_at = paths.now() if self.pending else None
 
-    def flush(self, reason: str = "immediate", recipient=None) -> None:
+    def flush(self, reason: str = "immediate", recipient=None, chain=None) -> None:
         buckets = self._pending_buckets()
         if recipient is not None:
             if recipient not in buckets:
                 self._recompute_flush_at()
                 return
-            self._flush_bucket(reason, recipient)
+            self._flush_bucket(reason, recipient, chain)
             return
         if not buckets:
             self.flush_at = None
             return
         for bucket_recipient in list(buckets):
-            self._flush_bucket(reason, bucket_recipient)
+            self._flush_bucket(reason, bucket_recipient, chain)
 
-    def _flush_bucket(self, reason: str, recipient: str) -> None:
+    def _flush_bucket(self, reason: str, recipient: str, chain=None) -> None:
+        # chain=None => unchained entries only; a chain id => that chain only.
         originals = []
         for name, entry in list(self.pending.items()):
             entry_recipient = entry.get("recipient") if isinstance(entry, dict) else None
             key = entry_recipient if isinstance(entry_recipient, str) and entry_recipient else self.pane
             if key != recipient:
+                continue
+            entry_chain = entry.get("chain") if isinstance(entry, dict) else None
+            if chain is None:
+                if isinstance(entry_chain, str) and entry_chain:
+                    continue
+            elif entry_chain != chain:
                 continue
             originals.append(dict(entry) if isinstance(entry, dict) else
                              {"name": name, "status": entry, "enq_wall": None})
@@ -156,6 +229,7 @@ class WatchMachineMixin:
                           "enq_wall": orig.get("enq_wall")
                           if isinstance(orig.get("enq_wall"), (int, float)) else None,
                           "metered": bool(orig.get("metered")),
+                          "chain": orig.get("chain") if isinstance(orig.get("chain"), str) else None,
                           "recipient": recipient})
         # Bucket cleared before delivery, so metering here fires exactly once
         # per settle: immediate, held/coalesced, stall and restored pending
@@ -184,6 +258,15 @@ class WatchMachineMixin:
         # no report file is in the message but never in announced.
         included = {item["name"] for item in items
                     if f"[herdr event] {item['name']} " in message}
+        chain_accounting_changed = False
+        if chain is not None:
+            flushed = self.chain_flushed.setdefault(chain, [])
+            for item in items:
+                if item["name"] in included:
+                    pid = self._pid_for_name(item["name"])
+                    if pid and pid not in flushed:
+                        flushed.append(pid)
+                        chain_accounting_changed = True
         leftovers = [orig for orig in originals if orig["name"] not in included]
         included_enqs = [item["enq_wall"] for item in items
                          if item["name"] in included
@@ -226,6 +309,19 @@ class WatchMachineMixin:
             self._recompute_flush_at()  # leftovers due on the next timers tick, no spin here
             self._save_state()
             paths.log(f"overflow re-queued {','.join(e['name'] for e in leftovers)}", self.pane)
+        if chain is not None and not leftovers:
+            # Drop the flushed accounting only once every member is shipped
+            # (pending union flushed covers the record); a partial flush
+            # (cap/blocked/gone) keeps it so the residual can complete.
+            rec = self._chain_records().get(chain)
+            if rec is not None:
+                done = self._chain_pending_pids(chain) | set(
+                    self.chain_flushed.get(chain) or [])
+                if set(rec["members"]).issubset(done) and chain in self.chain_flushed:
+                    del self.chain_flushed[chain]
+                    chain_accounting_changed = True
+        if chain_accounting_changed:
+            self._save_state()
 
     def enqueue(self, name: str, status: str, pane_id=None) -> None:
         recipient = self._recipient_for_pane(pane_id) if pane_id else self._recipient_for_name(name)
@@ -235,9 +331,17 @@ class WatchMachineMixin:
         entry = {"name": name, "status": status, "enq_wall": enq_wall,
                  "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name),
                  "recipient": recipient}
+        cid = self._chain_id_for(name, pane_id, recipient)
+        chain_rec = self._chain_records().get(cid) if cid else None
+        if cid and chain_rec is not None:
+            entry["chain"] = cid
+            entry["fire_wall"] = chain_rec["cap_wall"]
+        else:
+            cid = None
         self.pending[name] = entry
         bucket_names = [item.get("name") for item in self.pending.values()
                         if isinstance(item, dict) and item.get("name")
+                        and not item.get("chain")
                         and (item.get("recipient") if isinstance(item.get("recipient"), str)
                              and item.get("recipient") else self.pane) == recipient]
         # Blocked and GONE bypass the hold (immediate, this bucket only); no
@@ -247,7 +351,21 @@ class WatchMachineMixin:
         # flush() ships that bucket, so a cross-bucket check would release
         # another recipient's held settle early.
         if status in ("blocked", "gone"):
-            self.flush("blocked", recipient)
+            if cid:
+                self.flush("blocked", recipient, chain=cid)
+            else:
+                self.flush("blocked", recipient)
+            return
+        if cid:
+            # Chained settles supersede the legacy sibling hold (incl.
+            # ORQ_HOLD_SCOPE=all): held until the predetermined set is
+            # complete (pending stamped union already-flushed), bounded by
+            # the chain cap in fire_wall.
+            if self._chain_complete(cid):
+                self.flush("chain-complete", recipient, chain=cid)
+            else:
+                self._recompute_flush_at()
+                self._save_state()
             return
         if not self.others_working(bucket_names, recipient) or len(bucket_names) > paths.MAX_PENDING:
             self.flush("immediate", recipient)

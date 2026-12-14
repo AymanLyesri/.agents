@@ -74,6 +74,10 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         self.gone: dict[str, str] = {}
         self.family_at_hold: dict[str, dict] = {}
         self.report_at_work: dict[str, int | None] = {}
+        # chain id -> pane_ids already shipped in a partial chain flush
+        # (cap/blocked/gone or BATCH_CAP overflow), so a later settle can
+        # complete the residual set without re-shipping them.
+        self.chain_flushed: dict[str, list[str]] = {}
         self.announced: dict[str, int] = {}
         self.inbox_path = paths.inbox_file(pane)
         self.next_tick_at = paths.now()
@@ -107,22 +111,58 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         # sibling remains working, else at cap expiry. Per recipient bucket:
         # cap expiry (fire_wall) first, else sibling-cleared for that bucket.
         for recipient, entries in list(self._pending_buckets().items()):
-            names = [entry["name"] for entry in entries
-                     if isinstance(entry, dict) and entry.get("name")]
-            # Cap is bucket-local: only this bucket's numeric fire_walls due
+            # Chained entries first, per chain: blocked/gone flushes the
+            # whole arrived chain at once; a completed set flushes as one;
+            # otherwise only the chain cap (fire_wall) flushes the arrived
+            # subset. A stamp whose record vanished is due-only.
+            records = self._chain_records()
+            chain_ids = sorted({entry["chain"] for entry in entries
+                                if isinstance(entry, dict)
+                                and isinstance(entry.get("chain"), str) and entry.get("chain")})
+            for cid in chain_ids:
+                chain_entries = [entry for entry in entries
+                                 if isinstance(entry, dict) and entry.get("chain") == cid
+                                 and entry.get("name") in self.pending]
+                if not chain_entries:
+                    continue
+                if any(entry.get("status") in ("blocked", "gone") for entry in chain_entries):
+                    self.flush("blocked", recipient, chain=cid)
+                elif cid in records and self._chain_complete(cid):
+                    self.flush("chain-complete", recipient, chain=cid)
+                elif any(isinstance(entry.get("fire_wall"), (int, float))
+                         and entry["fire_wall"] <= time.time() for entry in chain_entries):
+                    self.flush("cap", recipient, chain=cid)
+            # Unchained subset keeps the legacy cap/sibling-cleared logic,
+            # scoped so a chained settle neither counts nor ships here.
+            live = [entry for entry in self._pending_buckets().get(recipient, [])
+                    if isinstance(entry, dict) and entry.get("name")
+                    and not entry.get("chain")]
+            names = [entry["name"] for entry in live]
+            # Cap is bucket-local: only this subset's numeric fire_walls due
             # count. A non-numeric wall (restored as None, see
             # _load_state/_validate_restored_pending) never borrows the
             # global flush_at, which may be another bucket's deadline; the
             # sibling-cleared branch below is its bucket-local fallback.
             due = any(
-                isinstance(entry, dict)
-                and isinstance(entry.get("fire_wall"), (int, float))
+                isinstance(entry.get("fire_wall"), (int, float))
                 and entry["fire_wall"] <= time.time()
-                for entry in entries)
+                for entry in live)
             if due:
                 self.flush("cap", recipient)
             elif names and not self.others_working(names, recipient):
                 self.flush("sibling-cleared", recipient)
+        # Prune flushed accounting for chains no longer in the tree record.
+        # Skip when the tree itself is unavailable: _chain_records() returns
+        # {} then too, which would delete live accounting on a treeless tick.
+        _pruned = []
+        if isinstance(getattr(self, "tree", None), dict):
+            _records = self._chain_records()
+            _pruned = [cid for cid in list(getattr(self, "chain_flushed", {}))
+                       if cid not in _records]
+        for _cid in _pruned:
+            del self.chain_flushed[_cid]
+        if _pruned:
+            self._save_state()
         if self.sweep_at <= paths.now():
             self.sweep_at = paths.now() + paths.SWEEP
             try:

@@ -382,12 +382,16 @@ For every task the user gives you:
    verifies the evidence, not the chain.
 8. **You verify the evidence, retire at landing, and report to the user
    once per request.** Report timing is group close, not per settle.
-   "Same request" is the foreman set Angel decomposed from one user ask
+   Chained foremen (one same-request set registered at dispatch) land on
+   their one chain-completion wake; unchained foremen keep per-settle
+   landing, and group-close report timing is unchanged. "Same request"
+   is the foreman set Angel decomposed from one user ask
    at intake or routing. On a substantive settle, while any sibling
    foreman from that same request still works, give the user no settle
    report and no per-settle progress line, however long that sibling
    runs — the dispatch notice already named the running work. Silence is
-   chat only: landing work continues per settle, promptly and in order —
+   chat only: landing work continues promptly (per settle unchained, on
+   chain completion chained) and in order —
    Angel commits the foreman worktree diff and runs
    `orq land <slug> --commit <ref>` (red names the culprit and leaves
    shipping untouched; green is already verified, staged and retired by
@@ -661,7 +665,9 @@ orq dispatch worker 3dchart-3
 The `-2`/`-3` suffix is the whole mechanism: `spawn` and `brief` both build the
 name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief names the files its slice primarily owns and any shared files it may also touch. Settles
 landing while a sibling still works are held and shipped together, so N
-slices landing together cost one wake.
+slices landing together cost one wake. Dispatched as one fan-out under
+one parent they form one chain (see watcher batching below): one merged
+wake on completion.
 
 Serial is the exception, and it is right exactly when the next slice reads what
 the last one wrote — a step the planner owns. Do not serialize because the work
@@ -738,8 +744,21 @@ honest.
   instead of re-baselining them away. (All three rules exist because the opposite logic
   lost a scout settle on 2026-12-05: list rewrite without the own pane, a
   subset snapshot, then a restart.)
-- **Settles are batched.** With no same-family sibling `working`, a settle flushes
-  immediately; with a same-family sibling still `working`, it is held up to the cap
+- **Settles are batched.** Chains form at dispatch: same-request fan-out
+  under one parent is registered as one chain (a dependent child needed
+  before the next dispatch is a chain of one and wakes at its barrier as
+  today), and the parent receives ONE merged wake when the predetermined
+  set completes — no early wake while sibling members are outstanding.
+  A blocked/gone member flushes its chain's arrived subset at once;
+  `HERDR_WATCH_CHAIN_CAP_MS` (default 120000, 120 s) flushes the arrived
+  subset as one at the cap (later settles wake again), while `0` stops new
+  chain registration (legacy sibling hold for new settles; in-flight chains
+  finish under their existing cap). With no tree map or no chain
+  registration the legacy sibling hold is unchanged, and
+  `ORQ_HOLD_SCOPE=all` applies to unregistered settles only — chain rules
+  supersede it for registered members. Unchained, with no same-family
+  sibling `working`, a settle flushes immediately; with a same-family
+  sibling still `working`, it is held up to the cap
   (policy default 120 s, `HERDR_WATCH_HOLD_MAX_MS`; `0` = kill-switch, old
   coalesce only — `COALESCE` (3 s default, env `HERDR_WATCH_COALESCE_MS`) is
   now only the adaptive-hold floor and the cap-0 delay) and shipped with

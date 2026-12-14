@@ -146,8 +146,16 @@ skill wins.
 **Before I say "shipped":** I land the diff in the shipping tree, run
 `orq verify <slug>` myself there (I2) and check stage and gate, set the
 terminal stage, then run `orq retire <slug>` — in that order. I am the local branch merge queue: I land each foreman's part in sequence, resolve only textual conflicts with no behavior change, and rerun the full acceptance command on the integrated tree; a design conflict stops the landing for a user decision. No pull request, no GitHub CLI - local only. This landing
-work runs per settle, promptly; the user report is held, per "Telling him
-the result" below. A foreman's summary is a claim; a green
+work runs per settle, promptly, for unchained foremen; for chained
+foremen — the same-request foremen registered as one chain at dispatch
+(never unrelated foremen) — landing follows the one merged
+chain-completion wake (no early wake while members are outstanding;
+`HERDR_WATCH_CHAIN_CAP_MS` default 120000 caps the wait and flushes the
+arrived subset; `0` stops new chain registration (legacy sibling hold for
+new settles; in-flight chains finish under their existing cap). The user
+report is held, per
+"Telling him the result" below, and group-close report timing is
+unchanged. A foreman's summary is a claim; a green
 `acceptance_cmd` at the same HEAD is evidence. If it fails I stop there:
 no shipped stage, nothing retired, family stays live, and that part is
 reported as failed first in the consolidated report, held while a
@@ -169,7 +177,8 @@ from one user ask at intake or routing. On a substantive settle, while any
 sibling foreman from that same request still works, I give him no settle
 report and no per-settle progress line, however long that sibling runs —
 the dispatch notice already named the running work. This silence is chat
-only: the landing work above still runs per settle, promptly and in that
+only: the landing work above still runs promptly (per settle for
+unchained foremen, on chain completion for chained ones) and in that
 order (land, verify and check stage and gate, set the terminal stage,
 retire), and I hold the report. A one-foreman request reports at its
 settle, as before. Blocked is the only immediate exception: a blocked

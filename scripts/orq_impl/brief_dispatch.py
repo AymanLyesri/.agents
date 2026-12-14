@@ -166,6 +166,10 @@ def cmd_dispatch(args) -> int:
         time.sleep(0.5)
         row = target_row()
         if row and row.get("agent_status") == "working":
+            try:
+                paths.register_chain_dispatch(paths.self_pane(), row.get("pane_id"))
+            except Exception:
+                pass  # best-effort: registration never fails a proven dispatch
             print(f"dispatched {name} ({row.get('pane_id')}) working")
             return 0
     print(f"prompt returned but {name} is not working")

@@ -245,6 +245,9 @@ class WatchStateMixin:
                 "family_at_hold": self.family_at_hold,
                 # mtimes are already wall clock: serialise AS-IS, do not convert.
                 "report_at_work": self.report_at_work,
+                "chain_flushed": {cid: list(pids) for cid, pids
+                                  in (getattr(self, "chain_flushed", None) or {}).items()
+                                  if isinstance(cid, str) and isinstance(pids, list)},
             }
             tmp = self.state_path.with_suffix(".json.tmp")
             paths.atomic_write(tmp, self.state_path, json.dumps(payload))
@@ -274,7 +277,7 @@ class WatchStateMixin:
                               if isinstance(mtime, (int, float))}
         # v2 keys are optional: absent = v1 behaviour (empty).
         if not any(key in payload for key in
-                   ("pending", "flush_wall", "stalls", "gone", "family_at_hold", "report_at_work")):
+                   ("pending", "flush_wall", "stalls", "gone", "family_at_hold", "report_at_work", "chain_flushed")):
             return
         saved_wall = payload.get("saved_wall")
         if not isinstance(saved_wall, (int, float)) or time.time() - saved_wall > paths.STATE_MAX_AGE_S:
@@ -291,7 +294,7 @@ class WatchStateMixin:
                         or not isinstance(entry.get("status"), str):
                     continue
                 seq = entry.get("seq")
-                restored.append({
+                rebuilt = {
                     "name": entry["name"],
                     "status": entry["status"],
                     "enq_wall": entry.get("enq_wall") if isinstance(entry.get("enq_wall"), (int, float)) else 0.0,
@@ -299,7 +302,10 @@ class WatchStateMixin:
                     "seq": seq if isinstance(seq, int) else None,
                     "recipient": entry.get("recipient") if isinstance(entry.get("recipient"), str) else None,
                     "metered": bool(entry.get("metered")),
-                })
+                }
+                if isinstance(entry.get("chain"), str) and entry.get("chain"):
+                    rebuilt["chain"] = entry["chain"]
+                restored.append(rebuilt)
         self._restored_pending = restored
         flush_wall = payload.get("flush_wall")
         self._restored_flush_wall = flush_wall if isinstance(flush_wall, (int, float)) else None
@@ -330,6 +336,15 @@ class WatchStateMixin:
         if isinstance(gone, dict):
             self.gone = {name: marker for name, marker in gone.items()
                          if isinstance(name, str) and isinstance(marker, str)}
+        chain_flushed = payload.get("chain_flushed")
+        if isinstance(chain_flushed, dict):
+            self.chain_flushed = {
+                cid: [pid for pid in pids if isinstance(pid, str)]
+                for cid, pids in chain_flushed.items()
+                if isinstance(cid, str) and isinstance(pids, list)
+            }
+        else:
+            self.chain_flushed = {}
 
     def _validate_restored_pending(self) -> None:
         """First-refresh gate for loaded pending: keep only entries whose child
@@ -388,9 +403,12 @@ class WatchStateMixin:
                 if recipient is None:
                     continue
                 entry["recipient"] = recipient
-            if recipient_counts.get(recipient, 0) >= paths.MAX_PENDING:
-                continue
-            recipient_counts[recipient] = recipient_counts.get(recipient, 0) + 1
+            if not entry.get("chain"):
+                # MAX_PENDING caps unchained buckets only; chained entries
+                # neither count nor are dropped (oversize fan-out restores).
+                if recipient_counts.get(recipient, 0) >= paths.MAX_PENDING:
+                    continue
+                recipient_counts[recipient] = recipient_counts.get(recipient, 0) + 1
             stamped.append(entry)
         valid = stamped
         for entry in valid:
