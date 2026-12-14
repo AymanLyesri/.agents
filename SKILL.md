@@ -158,7 +158,7 @@ it only touches this workspace.
 
 As a backstop only — the primary path is retire at landing — retirement
 also happens on its own:
-each watcher sweeps every 30 minutes — scoped to its workspace when started
+the tree watcher sweeps every 30 minutes — scoped to its tree workspace when started
 scoped, otherwise any workspace — running the same sweep as
 `orq prune --apply --close-orphans`: a family where no agent is
 `working` and whose newest session was last touched more than `--idle-hours`
@@ -232,12 +232,11 @@ the acceptance command's output verbatim, `git status --short` and `git diff
 task is called shipped. The foreman organizes; he is never the witness for his
 own work.
 
-**He arms his own watcher** from his own pane (`orq watch --restart`, scoped by
-the pane list `orq spawn` writes), so Angel's watcher hears the foreman settle
-and never the grandchildren underneath him.
+**One watcher per Angel tree, owned by the root Angel pane; a foreman never arms a per-pane watcher; `orq watch --restart` from a foreman ensures the root watcher.** The root watcher hears the foreman settle
+and everything under him in the tree map (`orq spawn` writes the tree map).
 
 **A foreman settles in steps, so his settles are held.** He dispatches a child,
-ends his turn, and his own watcher wakes him; his `idle` without a report is a
+ends his turn, and the root watcher wakes him; his `idle` without a report is a
 turn boundary, not a result. Angel's watcher therefore holds every `foreman-*`
 settle — `idle` or `done` — that has no `out/<name>.md`, and speaks on exactly
 three things: The sibling-working batching hold (below) is family-scoped —
@@ -270,7 +269,8 @@ it to finish the report or write it from the raw output yourself; do not treat
 the settle as the finding. `orq brief` prints the deliverable path for this
 reason: that file, not the pane, is what a settle is supposed to carry.
 
-His children are in *his* pane list, not in the watcher's subscription, so the
+His children are in the tree map (`read_allow(root)`; the legacy list is only a
+fallback), not in Angel's watcher subscription, so the
 check asks the backend for every pane named `<role>-<slug>` (slices included) in this
 workspace and reads their counters directly — a grandchild is visible without
 being watched. Subagents run *inside* his own session are invisible to every
@@ -556,7 +556,7 @@ orq reviewpack <slug> [rev]   # the diff as one file: stat, untracked contents c
 orq retire <slug|agent>       # close panes, delete sessions, mark the record
 orq prune [--apply]           # dead sessions, orphan panes, stale watch lists
                               # (the watcher runs this every 30 minutes (SWEEP, paths.py:74), see above)
-orq watch --restart           # arm this pane's watcher
+orq watch --restart           # ensure the tree watcher owned by the root pane
 orq watch --selftest          # the rules in orq_impl/selftest.py, proved without a socket or a model
 orq status [<slug>]           # what is running, and where; with a slug, one read-only finished verdict block (report/pane/stage/watcher-state/pending/outbox/announced as separate lines)
 orq doctor                    # check the wiring; role-aware watcher check (FAIL angel/foreman, WARN leaf)
@@ -568,7 +568,8 @@ whether a brief is good enough is a judgement and a green light from a regex
 would be a lie. Read its numbers: high `path:line refs`, many quoted spans, few
 chores. `doctor` is what you run before blaming an agent for silence; its
 watcher check is role-aware — FAIL for angel/foreman (and check-required
-unnamed), WARN only for a leaf caller.
+unnamed), WARN only for a leaf caller. Doctor resolves the caller's pane to
+its tree root and checks `pid_file(root)`.
 
 Everything else stays in prose on purpose: "send the scout before the planner",
 "don't spend a role on a decision you can defend", "reset between slices". A
@@ -591,7 +592,8 @@ orq spawn foreman 3dchart
 ```
 
 `orq spawn` creates the session, splits a pane, moves it to its own tab, starts
-the agent and adds the pane to this orchestrator's watch list. It is idempotent:
+the agent and adds the pane to the tree map (root-resolved) and this
+orchestrator's legacy watch list. It is idempotent:
 an existing name prints `exists` and exits 0. `--dry-run` prints what it would do.
 `--model <provider/model>` overrides the role-file pin for that spawn only
 (empty refused; `fresh` has no override), leaving the planner/reviewer
@@ -611,13 +613,14 @@ Verify and record, then arm the wake:
 
 ```bash
 orq status                             # family, statuses, panes, registry stage
-orq watch --restart                    # arm THIS pane's watcher, then tail the log
+orq watch --restart                    # ensure the root watcher, then tail the log
 orq doctor                             # when anything is silent (role-aware watcher check)
 ```
 
-`spawn` starts the watcher if none is running, but tell him to run
-`orq watch --restart` in a fresh pane or after he spawns outside `orq`. The
-watcher re-reads its pane list every 10 seconds, so a spawn needs no restart; a
+`spawn` ensures the root watcher if none is running, but tell him to run
+`orq watch --restart` in a fresh pane or after he spawns outside `orq`: a
+restart from any pane ensures the root watcher and never starts a second. The
+watcher re-reads its tree map every 10 seconds, so a spawn needs no restart; a
 *watcher* that is not running hears nothing at all. Add the new agent to the
 record in the registry as you go.
 
@@ -715,24 +718,25 @@ honest.
   event-driven by socket, with a 10 s snapshot reconcile. It is
   `orq watch` (`scripts/orq.py` over `orq_impl/watcher.py`), started with `orq watch --restart`, log
   `/tmp/opencode/herdr-watch.log` (each wake logs its byte size - check that
-  number before blaming the child). **One watcher per orchestrator pane**:
-  scoped when started with a workspace, otherwise any workspace.
+  number before blaming the child). **One watcher per Angel tree, owned by the root Angel pane; a foreman never arms a per-pane watcher; `orq watch --restart` from a foreman ensures the root watcher.**
+  The watcher is started `--pane` set to the root pane: scoped when started
+  with a workspace, otherwise any workspace; a restart from any pane ensures it.
   `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` come from
-  your shell, so start it from your own shell, never a detached one. Two sessions
-  each arm their own; they never wake each other, and a session that arms none
-  hears nothing at all - that is the bug that reads as "the other agent never got
-  the event". Measured constraints: every subscription entry needs a `pane_id` (a
+  your shell, so start it from your own shell, never a detached one. Two trees
+  each have their own root watcher; they never wake each other, and a tree whose
+  root watcher is not armed hears nothing at all - that is the bug that reads as
+  "the other agent never got the event". Measured constraints: every subscription entry needs a `pane_id` (a
   filterless entry is rejected with `invalid_request`); only panes in your
   workspace with a real agent name are watched, because an unnamed pane's "name"
   is just its window title and waking on one costs a full turn of noise (`orq spawn`
   is what names a pane, so spawn children, do not hand-start them);
-  and the pane set is re-read from the list file on every tick, so a spawn needs
-  no restart.
+  and the pane set is re-read from the tree map on every tick (the legacy list
+  file only as a fallback), so a spawn needs no restart.
 - **Events are hints; the snapshot is truth.** Every 10 s the watcher re-reads
-  its pane list, snapshots the workspace and synthesizes any transition the
+  its tree map, snapshots the workspace and synthesizes any transition the
   socket did not deliver - a settle during a reconnect, or a child spawned after
   the last subscribe. That is why a dropped connection loses nothing and why the
-  pane list can change without restarting anything. The snapshot is taken
+  tree map can change without restarting anything. The snapshot is taken
   defensively: a subset or empty snapshot keeps the last-known baseline instead
   of resetting it, the own pane is never required to be in the allow-filtered
   set (spawn appends children, never self), and the watcher exits only after
@@ -1029,7 +1033,7 @@ Angel-spawned leaf:
 | "Let me just check if it's done yet" | That is a wait loop. End the turn; read on the next one. |
 | "A short sleep then one `agent get`" | Forbidden, same as `--wait`. Dispatch and return. |
 | "Nothing else to do, so I'll idle on it" | Tell the user it's running and stop. Silence is the correct behaviour. |
-| "It'll wake me when it's done" | Only if a subscriber is armed. Check `herdr-watch.log` before assuming. |
+| "It'll wake me when it's done" | Only if the root watcher is armed. Check `herdr-watch.log` before assuming. |
 | "The user will nudge me" | Say that out loud once; never leave a stalled turn looking like progress. |
 | "The foreman's report is provisional but I'll tell the user it's done" | Reports land at close only. Provisional means not done; the verify gate decides. |
 | "His pane is idle and there is no report, so he must be finished" | Idle without a report is a turn boundary, not a result: the watcher's held settle / quiet wake or a blocked report decides, not the idle pane. |

@@ -70,6 +70,8 @@ def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug
 
 
 def ensure_watcher(pane: str) -> str:
+    arg_pane = pane
+    pane = paths.resolve_root(pane)
     lock_path = paths.TMP / "orq.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     started_pid: int | None = None
@@ -77,11 +79,14 @@ def ensure_watcher(pane: str) -> str:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pid = paths.read_pid(pane)
         if pid and paths.pid_alive(pid) and paths._pid_is_our_watcher(pid, pane):
-            return f"watcher running (pid {pid})"
+            if pane == arg_pane:
+                return f"watcher running (pid {pid})"
+            return f"watcher running (pid {pid}) for root {pane}"
+        workspace = (paths.read_tree_map(pane) or {}).get("workspace") or paths.self_ws()
         with paths.watcher_log_file(pane).open("a") as log_handle:
             paths.dead_file(pane).unlink(missing_ok=True)
             child = subprocess.Popen(
-                [sys.executable, str(paths.ENTRY), "watch", "--pane", pane, "--workspace", paths.self_ws()],
+                [sys.executable, str(paths.ENTRY), "watch", "--pane", pane, "--workspace", workspace],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log_handle,
@@ -93,7 +98,9 @@ def ensure_watcher(pane: str) -> str:
     # Survival sleep outside the flock: the lock is released (with-block exit)
     # before sleeping, so other ensure_watcher callers are not blocked on it.
     time.sleep(0.6)
-    return f"watcher started (pid {started_pid})"
+    if pane == arg_pane:
+        return f"watcher started (pid {started_pid})"
+    return f"watcher started (pid {started_pid}) for root {pane}"
 
 
 def create_session(role: str, model: str, name: str, cwd=None) -> str:
@@ -327,6 +334,7 @@ def cmd_spawn(args) -> int:
         if pane_id not in existing:
             with paths.list_file(paths.require_pane()).open("a") as handle:
                 handle.write(f"{pane_id}\n")
+        paths.record_tree_spawn(paths.require_pane(), pane_id, name, role, slug, paths.self_ws())
         # The watcher drops a settle only when a record exists whose stage is
         # not live (`record is not None` in retired_family); spawn writes
         # stage=working so this family is explicitly live, not merely no-record.
@@ -357,8 +365,9 @@ def cmd_spawn(args) -> int:
             pass
         try:
             if pane_id:
-                remaining = [p for p in paths.read_allow(paths.require_pane()) if p != pane_id]
+                remaining = [p for p in paths.legacy_allow(paths.require_pane()) if p != pane_id]
                 paths.list_file(paths.require_pane()).write_text("".join(f"{p}\n" for p in remaining))
+                paths.remove_tree_panes([pane_id])
         except Exception:
             pass
         raise

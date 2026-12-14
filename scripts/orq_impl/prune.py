@@ -165,6 +165,15 @@ def cmd_prune(args) -> int:
             continue
         kept = [line for line in lines if line in live_panes]
         stale_entries += len(lines) - len(kept)
+    for path in paths.tree_map_files():
+        data = paths.read_tree_map_file(path)
+        if data is None:
+            continue
+        declared = paths.declared_root(data, path)
+        if declared and declared not in live_panes and declared != paths.self_pane():
+            stale_entries += len(data["panes"])
+        else:
+            stale_entries += sum(1 for pid in data["panes"] if pid not in live_panes and pid != declared)
 
     try:
         reg = registry.load_registry()
@@ -298,6 +307,25 @@ def cmd_prune(args) -> int:
         if len(kept) != len(lines):
             pruned += len(lines) - len(kept)
             path.write_text("".join(f"{line}\n" for line in kept))
+
+    tree_ids: set[str] = set()
+    for path in paths.tree_map_files():
+        data = paths.read_tree_map_file(path)
+        if data is None:
+            continue
+        declared = paths.declared_root(data, path)
+        dead = {pid for pid in data["panes"] if pid not in now_live and pid != declared}
+        dead_root = declared if declared and declared not in now_live and declared != paths.self_pane() else ""
+        if dead_root:
+            pruned += len(data["panes"])
+            tree_ids.add(dead_root)
+            tree_ids.update(dead)
+        else:
+            pruned += len(dead)
+            tree_ids.update(dead)
+    if tree_ids:
+        for root in paths.remove_tree_panes(list(tree_ids)):
+            paths.stop_watcher(root)
 
     print(f"\ndeleted {deleted}/{len(dead_sessions)} old session(s), closed {closed} orphan pane(s), "
           f"swept {swept} orphan session(s), retired {len(retired)} record(s), pruned {pruned} pane id(s)")

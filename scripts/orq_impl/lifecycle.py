@@ -101,14 +101,16 @@ def cmd_retire(args) -> int:
         return 1
 
     pane = paths.self_pane()
-    allow = paths.read_allow(pane) if pane else []
+    allow = paths.legacy_allow(pane) if pane else []
     failed: list[tuple[str, str, int, str]] = []
+    closed_ids: list[str] = []
     for row in rows:
         if row["pane_id"] == pane:
             continue
         closed = paths.run(["herdr", "pane", "close", row["pane_id"]], timeout=30)
         if closed.returncode == 0:
             print(f"closed {row['name']} ({row['pane_id']})")
+            closed_ids.append(row["pane_id"])
             if row["pane_id"] in allow:
                 allow.remove(row["pane_id"])
         else:
@@ -116,6 +118,9 @@ def cmd_retire(args) -> int:
                            (closed.stderr or closed.stdout or "").strip()))
     if pane:
         paths.list_file(pane).write_text("".join(f"{item}\n" for item in allow))
+    for r in paths.remove_tree_panes(closed_ids):
+        if paths.stop_watcher(r):
+            print(f"stopped watcher for retired root {r}")
     if failed:
         print("failed to close:")
         for name, pane_id, rc, error in failed:
