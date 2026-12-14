@@ -179,8 +179,13 @@ def selftest() -> int:
         if meter or fresh:
             w.meter_path.unlink(missing_ok=True)
         box: list[str] = []
+        w.test_recipients: list = []
         if deliver != "keep":  # "keep": leave Watcher.__init__'s real _deliver bound
-            w.deliver = lambda message: box.append(message)
+            def stub_deliver(message, recipient=None):
+                box.append(message)
+                w.test_recipients.append(recipient)
+
+            w.deliver = stub_deliver
         if seq_map is not None:
             w.read_seq = lambda name: seq_map.get(name)
         if refresh == "snap":
@@ -532,7 +537,7 @@ def selftest() -> int:
     # 16. ...and it is actually re-sent once the pane can take a prompt, then
     # forgotten. This is the scout-exec-clmm hole: blocked pane, prompt
     # refused, wake in the inbox, silence forever.
-    watcher.deliver = lambda message: sent.append(message)
+    watcher.deliver = lambda message, recipient=None: sent.append(message)
     if watcher.outbox:
         watcher.outbox[0]["next"] = 0.0
     before_retry = len(sent)
@@ -548,7 +553,7 @@ def selftest() -> int:
 
     # 17. a pane blocked before this watcher first ran is still announced:
     # no baseline, no transition, nothing to reconcile against.
-    watcher.deliver = lambda message: sent.append(message)
+    watcher.deliver = lambda message, recipient=None: sent.append(message)
 
     def refresh_preblocked() -> None:
         watcher.panes = {"w9:pZ": {"name": "foreman-preblocked", "status": "blocked",
@@ -609,7 +614,7 @@ def selftest() -> int:
     # .dead marker and exit 3 instead of dying silently.
     loopy, _loopy_box = fake_watcher("loop", None, {}, pane_id="w9:loop", allow=[], refresh="none",
                                      coalesce=None, hold_max=None)
-    loopy.deliver = lambda message: True
+    loopy.deliver = lambda message, recipient=None: True
     sleeps: list[float] = []
     loopy._sleep = lambda seconds: sleeps.append(seconds)
     seen_fails: list[int] = []
@@ -850,7 +855,7 @@ def selftest() -> int:
         log_before = ""
     poison_calls: list[str] = []
 
-    def picky_deliver(message: str) -> bool:
+    def picky_deliver(message: str, recipient=None) -> bool:
         poison_calls.append(message)
         return "poison" not in message
 
@@ -3635,7 +3640,7 @@ def selftest() -> int:
     wf3p, _ = fake_watcher("wf3poison", {}, {}, pane_id="w9:wf3poison", meter=True)
     wf3p_calls: list[str] = []
 
-    def wf3_fail(message):
+    def wf3_fail(message, recipient=None):
         wf3p_calls.append(message)
         return False
 
@@ -4387,7 +4392,7 @@ def selftest() -> int:
     s46b_box: list = []
     s46b_snap: list = []
 
-    def s46b_deliver(message):
+    def s46b_deliver(message, recipient=None):
         s46b_box.append(message)
         s46b_snap.append([(e["message"], e.get("attempts")) for e in s46b.outbox])
         return True
@@ -4432,7 +4437,7 @@ def selftest() -> int:
     s46d, _s46d0 = fake_watcher("s46d", {}, {}, pane_id=s46d_pane, meter=True)
     s46d_box: list = []
 
-    def s46d_deliver(message):
+    def s46d_deliver(message, recipient=None):
         s46d_box.append(message)
         return False
 
@@ -4462,7 +4467,7 @@ def selftest() -> int:
     s46e, _s46e0 = fake_watcher("s46e", {}, {}, pane_id=s46e_pane, meter=True)
     s46e_box: list = []
 
-    def s46e_deliver(message):
+    def s46e_deliver(message, recipient=None):
         s46e_box.append(message)
         return "busy"
 
@@ -4507,7 +4512,7 @@ def selftest() -> int:
     s46f, _s46f0 = fake_watcher("s46f", {}, {}, pane_id=s46f_pane, meter=True)
     s46f_box: list = []
 
-    def s46f_busy(message):
+    def s46f_busy(message, recipient=None):
         s46f_box.append(message)
         return "busy"
 
@@ -4529,7 +4534,7 @@ def selftest() -> int:
     s46f2_box: list = []
     s46f2_calls = {"n": 0}
 
-    def s46f2_deliver(message):
+    def s46f2_deliver(message, recipient=None):
         s46f2_box.append(message)
         s46f2_calls["n"] += 1
         return "busy" if s46f2_calls["n"] == 1 else True
@@ -4554,7 +4559,7 @@ def selftest() -> int:
     s46g, _s46g0 = fake_watcher("s46g", {}, {}, pane_id=s46g_pane, meter=True)
     s46g_box: list = []
 
-    def s46g_fail(message):
+    def s46g_fail(message, recipient=None):
         # Failed (not busy): the fixed 2023 enq_wall pinned below would
         # busy-age dead-letter; a failure survivor keeps the literal pin.
         s46g_box.append(message)
@@ -4593,7 +4598,7 @@ def selftest() -> int:
     s46hf, _s46hf0 = fake_watcher("s46hf", {}, {}, pane_id="w9:s46hf", meter=True)
     s46hf_box: list = []
 
-    def s46hf_deliver(message):
+    def s46hf_deliver(message, recipient=None):
         s46hf_box.append(message)
         return False
 
@@ -4808,6 +4813,418 @@ def selftest() -> int:
               f"unknown_out={_s46_out_u!r} err={_s46_err_u!r} invalid_out={_s46_out_i!r} err={_s46_err_i!r}")
     finally:
         _uncap(s46st_saved)
+
+    # 47. treeroute: one root watcher routes each settle to its tree parent
+    # (leaf -> foreman, foreman -> root), preserving wake rules per recipient.
+    tr_root = "w9:troot"
+    tr_fa = "w9:tfa"
+    tr_fb = "w9:tfb"
+    tr_a1 = "w9:ta1"
+    tr_a2 = "w9:ta2"
+    tr_b1 = "w9:tb1"
+    tr_b3 = "w9:tb3"
+    tr_u1 = "w9:tu1"
+
+    def tr_entry(name, status):
+        return {"name": name, "status": status, "named": True}
+
+    def tr_map_data(unknown=False, root=None, extra=None):
+        tr_panes = {
+            tr_root: {"name": "angel-root", "parent": None, "role": "root", "slug": "troot"},
+            tr_fa: {"name": "foreman-tra", "parent": tr_root, "role": "foreman", "slug": "tra"},
+            tr_fb: {"name": "foreman-trb", "parent": tr_root, "role": "foreman", "slug": "trb"},
+            tr_a1: {"name": "worker-tra", "parent": tr_fa, "role": "worker", "slug": "tra"},
+            tr_a2: {"name": "worker-tra-2", "parent": tr_fa, "role": "worker", "slug": "tra"},
+            tr_b1: {"name": "worker-trb", "parent": tr_fb, "role": "worker", "slug": "trb"},
+        }
+        if unknown:
+            tr_panes[tr_u1] = {"name": "worker-tru", "parent": "w9:tunknown",
+                               "role": "worker", "slug": "tru"}
+        tr_panes.update(extra or {})
+        return {"root": root or tr_root, "workspace": "", "panes": tr_panes}
+
+    def tr_write_map(w, data):
+        tr_path = w._tree_map_path()
+        tr_path.parent.mkdir(parents=True, exist_ok=True)
+        tr_path.write_text(json.dumps(data))
+
+    def tr_clear_map(w):
+        w._tree_map_path().unlink(missing_ok=True)
+        paths.control_file(
+            f"herdr-watch-tree.{paths.pane_slug(tr_root)}.json").unlink(missing_ok=True)
+
+    def tr_watcher(label, panes, data=None, seq_map=None):
+        tr_seqs = {} if seq_map is None else seq_map
+        w, box = fake_watcher(label, tr_seqs, {}, pane_id=tr_root, allow=list(panes),
+                              meter=True, refresh="none", coalesce=0.05, hold_max=10.0)
+        w.panes = {pid: dict(entry) for pid, entry in panes.items()}
+        w.hold_samples = []
+        if data is None:
+            tr_clear_map(w)
+        else:
+            tr_write_map(w, data)
+        w.reload_tree()
+        return w, box
+
+    def tr_recording_deliver(w, box, result=None):
+        def deliver(message, recipient=None):
+            box.append(message)
+            w.test_recipients.append(recipient)
+            return result
+
+        w.deliver = deliver
+        return deliver
+
+    tr_snap = {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b1: tr_entry("worker-trb", "working"),
+    }
+    tr_tw, _tr_tbox = fake_watcher("trtick", {}, tr_snap, pane_id=tr_root, meter=True,
+                                   refresh="snap", coalesce=0.05, hold_max=10.0)
+    tr_write_map(tr_tw, tr_map_data())
+    tr_subs: list = []
+
+    def tr_subscribe():
+        tr_subs.append(list(tr_tw.watched_ids()))
+        tr_tw.subscribed = tr_tw.watched_ids()
+
+    tr_tw.subscribe = tr_subscribe
+    tr_tw.tick()
+    tr_expected = sorted([tr_fa, tr_fb, tr_a1, tr_a2, tr_b1])
+    check("treeroute tick admits map panes",
+          tr_tw.tree is not None and tr_tw.allow == sorted(tr_map_data()["panes"])
+          and tr_tw.watched_ids() == tr_expected and tr_subs == [tr_expected],
+          f"allow={tr_tw.allow} watched={tr_tw.watched_ids()} subs={tr_subs}")
+
+    tr_lw, tr_lbox = tr_watcher("trleaf", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "idle"),
+    }, tr_map_data())
+    tr_lw.ingest(tr_a1, "idle")
+    check("treeroute leaf settle prompts foreman not root",
+          tr_lw.test_recipients == [tr_fa] and len(tr_lbox) == 1
+          and "[herdr event] worker-tra " in tr_lbox[0],
+          f"recipients={tr_lw.test_recipients} box={len(tr_lbox)}")
+
+    (paths.OUT / "foreman-tra.md").write_text("# foreman-tra\n\nfinished\n")
+    tr_f_ok = False
+    try:
+        tr_fw, tr_fbox = tr_watcher("trforeman", {
+            tr_root: tr_entry("angel-root", "idle"),
+            tr_fa: tr_entry("foreman-tra", "working"),
+            tr_a1: tr_entry("worker-tra", "idle"),
+        }, tr_map_data())
+        tr_fw.ingest(tr_fa, "idle")
+        tr_f_ok = (tr_fw.test_recipients == [tr_root] and len(tr_fbox) == 1
+                   and "foreman-tra" in (tr_fbox[0] if tr_fbox else ""))
+    finally:
+        (paths.OUT / "foreman-tra.md").unlink(missing_ok=True)
+    check("treeroute foreman settle prompts root", tr_f_ok,
+          f"recipients={tr_fw.test_recipients} box={len(tr_fbox)}")
+
+    tr_uw, tr_ubox = tr_watcher("trunknown", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_u1: tr_entry("worker-tru", "working"),
+    }, tr_map_data(unknown=True))
+    try:
+        tr_log_before = paths.LOG.read_text(errors="replace")
+    except OSError:
+        tr_log_before = ""
+    tr_uw.ingest(tr_u1, "idle")
+    tr_uw.panes[tr_u1]["status"] = "working"
+    tr_uw.ingest(tr_u1, "idle")
+    try:
+        tr_log_after = paths.LOG.read_text(errors="replace")
+    except OSError:
+        tr_log_after = ""
+    tr_log_segment = tr_log_after[len(tr_log_before):]
+    check("treeroute unknown parent falls back to root",
+          tr_uw.test_recipients == [tr_root, tr_root]
+          and tr_log_segment.count("not in tree map") == 1
+          and len(tr_ubox) == 2 and "worker-tru" in tr_ubox[0],
+          f"recipients={tr_uw.test_recipients} "
+          f"log_count={tr_log_segment.count('not in tree map')} box={len(tr_ubox)}")
+
+    tr_nw, tr_nbox = tr_watcher("trnomap", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "idle"),
+    }, data=None)
+    tr_nw.ingest(tr_a1, "idle")
+    check("treeroute no map keeps legacy direct-children routing",
+          tr_nw.tree is None and tr_nw.test_recipients == [tr_root]
+          and len(tr_nbox) == 1 and "worker-tra" in tr_nbox[0],
+          f"tree={tr_nw.tree} recipients={tr_nw.test_recipients} box={len(tr_nbox)}")
+
+    tr_bw, tr_bw_box = tr_watcher("trbatch", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b1: tr_entry("worker-trb", "working"),
+    }, tr_map_data())
+    tr_bw.ingest(tr_a1, "idle")
+    tr_b_after_a = (list(tr_bw.test_recipients), len(tr_bw_box), sorted(tr_bw.pending))
+    tr_bw.ingest(tr_b1, "idle")
+    tr_b_after_b = (list(tr_bw.test_recipients), len(tr_bw_box), sorted(tr_bw.pending),
+                    "worker-trb" in (tr_bw_box[0] if tr_bw_box else ""),
+                    "worker-tra" in (tr_bw_box[0] if tr_bw_box else ""))
+    tr_bw.panes[tr_a2]["status"] = "idle"
+    tr_bw.run_timers()
+    check("treeroute per-recipient batch isolation",
+          tr_b_after_a == ([], 0, ["worker-tra"])
+          and tr_b_after_b[0] == [tr_fb] and tr_b_after_b[1] == 1
+          and tr_b_after_b[2] == ["worker-tra"] and tr_b_after_b[3]
+          and not tr_b_after_b[4]
+          and tr_bw.test_recipients == [tr_fb, tr_fa] and len(tr_bw_box) == 2
+          and "worker-tra" in tr_bw_box[1] and "worker-trb" not in tr_bw_box[1]
+          and not tr_bw.pending,
+          f"after_a={tr_b_after_a} after_b={tr_b_after_b} "
+          f"recipients={tr_bw.test_recipients} pending={list(tr_bw.pending)}")
+
+    tr_sw, tr_sbox = tr_watcher("trsibling", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "working"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_b3: tr_entry("worker-tra-3", "working"),
+    }, tr_map_data(extra={tr_b3: {"name": "worker-tra-3", "parent": tr_fb,
+                                  "role": "worker", "slug": "tra"}}))
+    tr_sw.ingest(tr_a1, "idle")
+    check("treeroute sibling hold scoped by recipient",
+          tr_sw.test_recipients == [tr_fa] and len(tr_sbox) == 1 and not tr_sw.pending
+          and "[herdr event] worker-tra " in tr_sbox[0]
+          and "worker-tra-3" not in tr_sbox[0],
+          f"recipients={tr_sw.test_recipients} box={len(tr_sbox)} pending={list(tr_sw.pending)}")
+
+    tr_gw, tr_gbox = tr_watcher("trblocked", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b1: tr_entry("worker-trb", "working"),
+    }, tr_map_data())
+    tr_gw.ingest(tr_a1, "idle")
+    tr_g_after_a = (list(tr_gw.test_recipients), sorted(tr_gw.pending))
+    tr_gw.ingest(tr_b1, "blocked")
+    check("treeroute blocked bypasses hold per recipient",
+          tr_g_after_a == ([], ["worker-tra"])
+          and tr_gw.test_recipients == [tr_fb] and len(tr_gbox) == 1
+          and "worker-trb" in tr_gbox[0] and "blocked" in tr_gbox[0]
+          and sorted(tr_gw.pending) == ["worker-tra"],
+          f"after_a={tr_g_after_a} recipients={tr_gw.test_recipients} "
+          f"pending={list(tr_gw.pending)}")
+
+    tr_ow, tr_obox = tr_watcher("troutbox", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "idle"),
+    }, tr_map_data())
+    tr_recording_deliver(tr_ow, tr_obox, result=False)
+    tr_ow.ingest(tr_a1, "idle")
+    tr_o_recipient = tr_ow.outbox[0].get("recipient") if tr_ow.outbox else None
+    try:
+        tr_o_rows = [json.loads(line) for line in
+                     tr_ow.inbox_path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        tr_o_rows = []
+    tr_o_file = tr_o_rows[0].get("recipient") if tr_o_rows else None
+    tr_ow.outbox = []
+    tr_ow._load_outbox()
+    tr_o_loaded = tr_ow.outbox[0].get("recipient") if tr_ow.outbox else None
+    check("treeroute per-recipient outbox isolation",
+          tr_o_recipient == tr_fa and tr_o_file == tr_fa and tr_o_loaded == tr_fa
+          and tr_ow.test_recipients == [tr_fa],
+          f"outbox={tr_o_recipient} file={tr_o_file} loaded={tr_o_loaded} "
+          f"recipients={tr_ow.test_recipients}")
+
+    tr_mw, tr_mbox = tr_watcher("trmerged", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+    }, tr_map_data())
+    tr_mw.outbox = [
+        {"message": "treemer Aone worker-tra", "announced": [("worker-tra", 111)],
+         "attempts": 0, "next": 0.0, "enq_wall": time.time(), "recipient": tr_fa},
+        {"message": "treemer Bone worker-trb", "announced": [("worker-trb", 222)],
+         "attempts": 0, "next": 0.0, "enq_wall": time.time(), "recipient": tr_fb},
+        {"message": "treemer Atwo worker-tra-2", "announced": [("worker-tra-2", 333)],
+         "attempts": 0, "next": 0.0, "enq_wall": time.time(), "recipient": tr_fa},
+    ]
+    tr_mw.drain_outbox()
+    check("treeroute merged drain stays per recipient",
+          tr_mw.test_recipients == [tr_fa, tr_fb] and len(tr_mbox) == 2
+          and "treemer Aone" in tr_mbox[0] and "treemer Atwo" in tr_mbox[0]
+          and "treemer Bone" not in tr_mbox[0]
+          and "treemer Bone" in tr_mbox[1] and "treemer Aone" not in tr_mbox[1]
+          and "treemer Atwo" not in tr_mbox[1] and not tr_mw.outbox
+          and tr_mw.announced.get("worker-tra") == 111
+          and tr_mw.announced.get("worker-tra-2") == 333
+          and tr_mw.announced.get("worker-trb") == 222,
+          f"recipients={tr_mw.test_recipients} box={tr_mbox} announced={tr_mw.announced}")
+
+    (paths.OUT / "foreman-tra.md").unlink(missing_ok=True)
+    tr_qseqs = {"foreman-tra": 5, "worker-tra": 3}
+    tr_qw, tr_qbox = tr_watcher("trquiet", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_a1: tr_entry("worker-tra", "idle"),
+    }, tr_map_data(), seq_map=tr_qseqs)
+    tr_qw.quiet_ms = 0.2
+    tr_qw.live_family = lambda slug: ([{"name": "worker-tra", "status": "idle"}]
+                                     if slug == "tra" else [])
+    tr_qw.arm_stall("foreman-tra")
+    tr_qw.handle_stall("foreman-tra")
+    check("treeroute quiet stall wakes parent",
+          tr_qw.test_recipients == [tr_root] and len(tr_qbox) == 1
+          and "quiet" in tr_qbox[0] and "foreman-tra" in tr_qbox[0],
+          f"recipients={tr_qw.test_recipients} box={tr_qbox}")
+
+    tr_rw, tr_rbox = tr_watcher("trroot", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+    }, tr_map_data())
+    tr_rw.ingest(tr_root, "idle")
+    tr_rw.enqueue("angel-root", "idle", tr_root)
+    check("treeroute root settle silent",
+          not tr_rbox and not tr_rw.test_recipients and not tr_rw.pending,
+          f"box={len(tr_rbox)} recipients={tr_rw.test_recipients} pending={list(tr_rw.pending)}")
+
+    tr_xw, tr_xbox = tr_watcher("trmismatch", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "idle"),
+    }, data=None)
+    tr_write_map(tr_xw, tr_map_data(root="w9:otherroot"))
+    tr_list_path = paths.list_file(tr_root)
+    tr_list_path.parent.mkdir(parents=True, exist_ok=True)
+    tr_list_path.write_text(tr_a1 + "\n")
+    tr_x_ok = False
+    tr_x_tree = "unset"
+    tr_x_allow = None
+    try:
+        tr_xw.reload_tree()
+        tr_x_tree = tr_xw.tree
+        tr_x_allow = list(tr_xw.allow)
+        tr_xw.ingest(tr_a1, "idle")
+        tr_x_ok = (tr_x_tree is None and tr_x_allow == [tr_a1]
+                   and tr_xw.test_recipients == [tr_root] and len(tr_xbox) == 1)
+    finally:
+        tr_list_path.unlink(missing_ok=True)
+        tr_clear_map(tr_xw)
+    check("treeroute map root mismatch ignored", tr_x_ok,
+          f"tree={tr_x_tree} allow={tr_x_allow} recipients={tr_xw.test_recipients}")
+
+    tr_badw, _tr_badbox = tr_watcher("trgarbage", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+    }, tr_map_data())
+    tr_bad_tree = tr_badw.tree
+    tr_bad_allow = list(tr_badw.allow)
+    try:
+        tr_bad_log_before = paths.LOG.read_text(errors="replace")
+    except OSError:
+        tr_bad_log_before = ""
+    tr_bad_ok = False
+    tr_bad_count = -1
+    try:
+        tr_badw._tree_map_path().write_text("{not json")
+        tr_badw.reload_tree()
+        tr_bad_mid_ok = (tr_badw.tree == tr_bad_tree and tr_badw.allow == tr_bad_allow)
+        tr_badw.reload_tree()  # second garbage tick: no repeat invalid-map log
+        try:
+            tr_bad_log_after = paths.LOG.read_text(errors="replace")
+        except OSError:
+            tr_bad_log_after = ""
+        tr_bad_count = tr_bad_log_after[len(tr_bad_log_before):].count("tree map invalid")
+        tr_bad_ok = (tr_bad_mid_ok and tr_badw.tree == tr_bad_tree
+                     and tr_badw.allow == tr_bad_allow and tr_bad_count == 1)
+    finally:
+        tr_clear_map(tr_badw)
+    check("treeroute garbage map keeps last good tree and logs once", tr_bad_ok,
+          f"invalid_logs={tr_bad_count} tree_ok={tr_badw.tree == tr_bad_tree} "
+          f"allow={tr_badw.allow}")
+
+    tr_cw, _tr_cbox = tr_watcher("trctrlfile", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+        tr_fb: tr_entry("foreman-trb", "idle"),
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b1: tr_entry("worker-trb", "working"),
+    }, data=None)
+    tr_ctrl_name = f"herdr-watch-tree.{paths.pane_slug(tr_root)}.json"
+    # pid_file sits in LEGACY, so the primary (pid-dir) candidate is the
+    # LEGACY copy while control_file(map) resolves to the TMP copy: the two
+    # candidate dirs differ, and only the control_file copy will exist.
+    tr_dummy_pid = paths.LEGACY / f"herdr-watch.{paths.pane_slug(tr_root)}.pid"
+    tr_dummy_pid.parent.mkdir(parents=True, exist_ok=True)
+    tr_dummy_pid.write_text("1\n")
+    tr_ctrl_path = paths.control_file(tr_ctrl_name)
+    tr_pid_path = paths.pid_file(tr_root).parent / tr_ctrl_name
+    tr_ctrl_ok = False
+    tr_ctrl_pid_absent = False
+    try:
+        tr_pid_path.unlink(missing_ok=True)  # primary pid-dir path absent
+        tr_ctrl_path.parent.mkdir(parents=True, exist_ok=True)
+        tr_ctrl_path.write_text(json.dumps(tr_map_data()))
+        tr_cw.reload_tree()
+        tr_ctrl_pid_absent = not tr_pid_path.exists()
+        tr_ctrl_ok = (tr_pid_path != tr_ctrl_path and tr_ctrl_pid_absent
+                      and tr_cw.tree is not None
+                      and tr_cw.allow == sorted(tr_map_data()["panes"])
+                      and tr_cw.watched_ids() == tr_expected)
+    finally:
+        tr_ctrl_path.unlink(missing_ok=True)
+        tr_pid_path.unlink(missing_ok=True)
+        tr_dummy_pid.unlink(missing_ok=True)
+    check("treeroute control-file map admitted when pid-dir absent", tr_ctrl_ok,
+          f"allow={tr_cw.allow} watched={tr_cw.watched_ids()} tree={tr_cw.tree is not None} "
+          f"pid_absent={tr_ctrl_pid_absent}")
+
+    tr_dw, tr_dbox = tr_watcher("trdead", {
+        tr_root: tr_entry("angel-root", "idle"),
+        tr_fa: tr_entry("foreman-tra", "idle"),
+    }, tr_map_data())
+    tr_recording_deliver(tr_dw, tr_dbox, result=False)
+    tr_dead_root_path = tr_dw._dead_letter_path(tr_root)
+    tr_dead_a_path = tr_dw._dead_letter_path(tr_fa)
+    tr_dead_root_path.unlink(missing_ok=True)
+    tr_dead_a_path.unlink(missing_ok=True)
+    tr_dw.outbox = [{"message": "treedead wake worker-tra",
+                     "announced": [("worker-tra", 111)],
+                     "attempts": paths.OUTBOX_MAX_ATTEMPTS - 1, "next": 0.0,
+                     "enq_wall": time.time(), "recipient": tr_fa}]
+    tr_dw.drain_outbox()
+    tr_dead_a_exists = tr_dead_a_path.exists()
+    tr_dead_root_exists = tr_dead_root_path.exists()
+    tr_dead_rows: list = []
+    if tr_dead_a_exists:
+        try:
+            tr_dead_rows = [json.loads(line) for line in
+                            tr_dead_a_path.read_text().splitlines() if line.strip()]
+        except (OSError, ValueError):
+            tr_dead_rows = []
+    tr_dead_ok = (tr_dead_a_exists and len(tr_dead_rows) == 1
+                  and tr_dead_rows[0].get("recipient") == tr_fa
+                  and "treedead wake" in str(tr_dead_rows[0].get("message"))
+                  and not tr_dead_root_exists and not tr_dw.outbox
+                  and tr_dw.test_recipients == [tr_fa])
+    tr_dead_a_path.unlink(missing_ok=True)
+    check("treeroute dead letter keyed by recipient", tr_dead_ok,
+          f"a_exists={tr_dead_a_exists} rows={tr_dead_rows} "
+          f"root_exists={tr_dead_root_exists} recipients={tr_dw.test_recipients}")
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

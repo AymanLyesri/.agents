@@ -96,8 +96,8 @@ class DeliveryMixin:
         first, sep, rest = text.partition("\n")
         return rest if sep and _WAKE_ID_RE.match(first) else text
 
-    def _dead_letter_path(self):
-        return self.inbox_path.parent / f"wake-dead.{paths.pane_slug(self.pane)}.jsonl"
+    def _dead_letter_path(self, recipient=None):
+        return self.inbox_path.parent / f"wake-dead.{paths.pane_slug(recipient or self.pane)}.jsonl"
 
     def _dead_letter(self, item: dict, reason: str) -> None:
         # Row construction stays inside the try and announced pairs are
@@ -111,29 +111,33 @@ class DeliveryMixin:
                 if isinstance(pair, (list, tuple)) and len(pair) == 2 \
                         and isinstance(pair[0], str) and isinstance(pair[1], (int, float)):
                     announced.append([pair[0], pair[1]])
-            row = {"ts": time.time(), "pane": self.pane, "reason": reason,
+            recipient = item.get("recipient") if isinstance(item, dict) \
+                and isinstance(item.get("recipient"), str) and item.get("recipient") else self.pane
+            row = {"ts": time.time(), "pane": self.pane, "reason": reason, "recipient": recipient,
                    "attempts": item.get("attempts") if isinstance(item.get("attempts"), int) else 0,
                    "enq_wall": item.get("enq_wall") if isinstance(item.get("enq_wall"), (int, float)) else None,
                    "message": item.get("message", ""),
                    "announced": announced}
-            path = self._dead_letter_path()
+            path = self._dead_letter_path(recipient)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
         except (OSError, TypeError, ValueError, AttributeError) as error:
             paths.log(f"dead-letter append failed: {error}", self.pane)
 
-    def _meter_delivery(self, outcome: str, attempts: int) -> None:
+    def _meter_delivery(self, outcome: str, attempts: int, recipient=None) -> None:
         row = {"ts": time.time(), "kind": "delivery", "outcome": outcome,
                "attempts": attempts if isinstance(attempts, int) else 0,
-               "pane": self.pane}
+               "pane": self.pane,
+               "recipient": recipient if isinstance(recipient, str) and recipient else self.pane}
         try:
             with self.meter_path.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
         except OSError as error:
             paths.log(f"meter delivery append failed: {error}", self.pane)
 
-    def _deliver(self, message: str) -> str:
+    def _deliver(self, message: str, recipient=None) -> str:
+        target = recipient if isinstance(recipient, str) and recipient else self.pane
         # Deferral is delivery, not holding: a working own pane cannot take
         # this as a new turn yet, so return False and let flush/outbox retry
         # it when the pane next idles. Blocked settles still flush at once.
@@ -144,12 +148,12 @@ class DeliveryMixin:
         except Exception as error:
             paths.log(f"delivery deferred: refresh failed: {error}", self.pane)
             return "busy"
-        own = self.panes.get(self.pane) or {}
+        own = self.panes.get(target) or {}
         if not own.get("status"):
-            paths.log(f"delivery deferred: own pane {self.pane} status unknown", self.pane)
+            paths.log(f"delivery deferred: own pane {target} status unknown", self.pane)
             return "busy"
         if own.get("status") == "working":
-            paths.log(f"delivery deferred: own pane {self.pane} working", self.pane)
+            paths.log(f"delivery deferred: own pane {target} working", self.pane)
             return "busy"
         before_status = own.get("status")
         own_name = own.get("name") or None
@@ -163,7 +167,7 @@ class DeliveryMixin:
                 self.refresh()
             except Exception:
                 return False
-            status = (self.panes.get(self.pane) or {}).get("status")
+            status = (self.panes.get(target) or {}).get("status")
             # Status proof needs a known before-status: observed "working"
             # with before unknown is a pre-existing turn, not proof. Only
             # the seq branch above may prove in that case (defence in depth;
@@ -175,7 +179,7 @@ class DeliveryMixin:
         error = ""
         for attempt in (1, 2):
             try:
-                proc = paths.run(["herdr", "agent", "prompt", self.pane, message], timeout=120)
+                proc = paths.run(["herdr", "agent", "prompt", target, message], timeout=120)
                 try:
                     answer = json.loads(proc.stdout) if proc.stdout else {}
                 except json.JSONDecodeError:
@@ -187,7 +191,7 @@ class DeliveryMixin:
                     deadline = time.monotonic() + self.proof_wait_s
                     while True:
                         if turn_observed():
-                            paths.log(f"prompted {self.pane} ({len(message)}B)", self.pane)
+                            paths.log(f"prompted {target} ({len(message)}B)", self.pane)
                             return "delivered"
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -195,7 +199,7 @@ class DeliveryMixin:
                         time.sleep(min(0.5, remaining))
                     # Unproven: no second prompt here; the outbox retry may
                     # re-prompt later (at-least-once, see report).
-                    paths.log(f"prompt unproven: no turn observed for {self.pane}", self.pane)
+                    paths.log(f"prompt unproven: no turn observed for {target}", self.pane)
                     return "failed"
                 detail = envelope_error.get("message") if isinstance(envelope_error, dict) else envelope_error
                 error = str(detail or (proc.stderr or proc.stdout).strip())[:300]
@@ -235,6 +239,8 @@ class DeliveryMixin:
                     "next_wall": next_mono + offset if isinstance(next_mono, (int, float))
                     else time.time(),
                     "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else time.time(),
+                    "recipient": entry.get("recipient") if isinstance(entry.get("recipient"), str)
+                    and entry.get("recipient") else self.pane,
                 }))
             if not lines:
                 self.inbox_path.unlink(missing_ok=True)
@@ -287,6 +293,8 @@ class DeliveryMixin:
                 "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
                 "next": due,
                 "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else time.time(),
+                "recipient": entry.get("recipient") if isinstance(entry.get("recipient"), str)
+                and entry.get("recipient") else self.pane,
             })
         if structured is None:
             message = text.strip("\n")
@@ -294,7 +302,7 @@ class DeliveryMixin:
                 message = message[4:]
             if message.strip():
                 structured = [{"message": message, "announced": [], "attempts": 0,
-                               "next": paths.now(), "enq_wall": time.time()}]
+                               "next": paths.now(), "enq_wall": time.time(), "recipient": self.pane}]
         self.outbox = structured or []
         for entry in self.outbox:
             entry["message"] = self._ensure_wake_id(
@@ -316,17 +324,39 @@ class DeliveryMixin:
             paths.log(f"startup blocked check failed: {error}", self.pane)
             return
         for pid, entry in list(self.panes.items()):
+            if isinstance(getattr(self, "tree", None), dict) and pid == self.pane:
+                continue
             if (entry["named"] and entry["status"] == "blocked"
                     and known.get(pid) != "blocked"):
                 paths.log(f"{entry['name']}: blocked before this watcher started (wake)", self.pane)
-                self.enqueue(entry["name"], "blocked")
+                self.enqueue(entry["name"], "blocked", pid)
 
     def drain_outbox(self) -> None:
-        while self.outbox and self.outbox[0].get("next", 0) <= paths.now():
+        def recipient_of(entry):
+            recipient = entry.get("recipient") if isinstance(entry, dict) else None
+            return recipient if isinstance(recipient, str) and recipient else self.pane
+
+        # Per-recipient passes in order of first due entry. A recipient with
+        # survivors (busy/failed, not dead-lettered) is finished for this
+        # call; other recipients still process. Within a recipient, collection
+        # stops at its first non-due entry and at the batch cap (legacy rules).
+        finished: set[str] = set()
+        while True:
+            recipient = None
+            for entry in self.outbox:
+                candidate = recipient_of(entry)
+                if candidate not in finished and entry.get("next", 0) <= paths.now():
+                    recipient = candidate
+                    break
+            if recipient is None:
+                break
             included: list[dict] = []
             parts: list[str] = []
             priors: list[int] = []
-            for entry in self.outbox:
+            included_idx: list[int] = []
+            for index, entry in enumerate(self.outbox):
+                if recipient_of(entry) != recipient:
+                    continue
                 if entry.get("next", 0) > paths.now():
                     break
                 if not isinstance(entry.get("enq_wall"), (int, float)):
@@ -340,11 +370,16 @@ class DeliveryMixin:
                 included.append(entry)
                 parts.append(seg)
                 priors.append(prior)
+                included_idx.append(index)
             if not included:
-                break
+                finished.add(recipient)
+                continue
             joined = "\n\n".join(parts)
-            del self.outbox[:len(included)]
-            outcome = self._outcome_of(self.deliver(joined))
+            included_ids = {id(entry) for entry in included}
+            remaining = [(index, entry) for index, entry in enumerate(self.outbox)
+                         if id(entry) not in included_ids]
+            self.outbox = [entry for _, entry in remaining]
+            outcome = self._outcome_of(self.deliver(joined, recipient))
             if outcome == "delivered":
                 for entry in included:
                     for name, mtime in entry.get("announced", []):
@@ -352,11 +387,12 @@ class DeliveryMixin:
                 self._save_state()
                 self._save_outbox()
                 paths.log(f"queued wake delivered on retry ({len(joined)}B)", self.pane)
-                self._meter_delivery(outcome, max(p + 1 for p in priors))
+                self._meter_delivery(outcome, max(p + 1 for p in priors), recipient)
                 continue
             if outcome == "busy" and not paths.busy_counts():
                 survivors: list[dict] = []
-                for entry, prior in zip(included, priors):
+                survivor_idx: list[int] = []
+                for entry, prior, index in zip(included, priors, included_idx):
                     entry["attempts"] = prior
                     if time.time() - entry["enq_wall"] > paths.OUTBOX_BUSY_DEAD_AGE_S:
                         self._dead_letter(entry, "busy-age")
@@ -365,15 +401,17 @@ class DeliveryMixin:
                     else:
                         entry["next"] = paths.now() + self._backoff_delay(max(1, prior))
                         survivors.append(entry)
-                self.outbox = survivors + self.outbox
+                        survivor_idx.append(index)
+                self.outbox = [entry for _, entry in sorted(remaining + list(zip(survivor_idx, survivors)))]
                 self._save_outbox()
-                self._meter_delivery(outcome, max(priors))
+                self._meter_delivery(outcome, max(priors), recipient)
                 if survivors:
-                    break
+                    finished.add(recipient)
                 continue
             survivors = []
+            survivor_idx = []
             new_attempts: list[int] = []
-            for entry, prior in zip(included, priors):
+            for entry, prior, index in zip(included, priors, included_idx):
                 attempts = prior + 1
                 new_attempts.append(attempts)
                 entry["attempts"] = attempts
@@ -384,8 +422,9 @@ class DeliveryMixin:
                 else:
                     entry["next"] = paths.now() + self._backoff_delay(attempts)
                     survivors.append(entry)
-            self.outbox = survivors + self.outbox
+                    survivor_idx.append(index)
+            self.outbox = [entry for _, entry in sorted(remaining + list(zip(survivor_idx, survivors)))]
             self._save_outbox()
-            self._meter_delivery(outcome, max(new_attempts))
+            self._meter_delivery(outcome, max(new_attempts), recipient)
             if survivors:
-                break
+                finished.add(recipient)

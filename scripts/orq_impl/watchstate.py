@@ -47,6 +47,116 @@ class WatchStateMixin:
             and pattern.match(agent["name"])
         ]
 
+    def _tree_map_path(self):
+        name = f"herdr-watch-tree.{paths.pane_slug(self.pane)}.json"
+        primary = paths.pid_file(self.pane).parent / name
+        if primary.exists():
+            return primary
+        fallback = paths.control_file(name)
+        if fallback.exists():
+            return fallback
+        return primary
+
+    def reload_tree(self) -> None:
+        path = self._tree_map_path()
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            self.tree = None
+            self._tree_bad_logged = False
+            self._unknown_parent_warned = set()
+            self.allow = paths.read_allow(self.pane)
+            return
+        except (OSError, UnicodeDecodeError) as error:
+            bad = str(error)
+            data = None
+        else:
+            bad = ""
+            data = None
+            try:
+                data = json.loads(text)
+            except (json.JSONDecodeError, TypeError, ValueError) as error:
+                bad = str(error)
+            if not bad:
+                if not isinstance(data, dict):
+                    bad = "not an object"
+                elif not isinstance(data.get("panes"), dict):
+                    bad = "panes not an object"
+                elif not isinstance(data.get("root"), str) or data.get("root") != self.pane:
+                    bad = "root mismatch"
+                elif not isinstance(data.get("workspace"), str) or (self.ws and data.get("workspace") != self.ws):
+                    bad = "workspace mismatch"
+        if bad:
+            if not getattr(self, "_tree_bad_logged", False):
+                paths.log(f"tree map invalid: {bad} - keeping last good", self.pane)
+                self._tree_bad_logged = True
+            if isinstance(getattr(self, "tree", None), dict):
+                self.allow = sorted(self.tree.get("panes") or {})
+            else:
+                self.allow = paths.read_allow(self.pane)
+            return
+        self.tree = data
+        self._tree_bad_logged = False
+        panes = data.get("panes") or {}
+        warned = getattr(self, "_unknown_parent_warned", None)
+        if isinstance(warned, set):
+            # Pane-id keys leave with the pane; name keys (no ":") are not pane
+            # ids, so they stay deduped until the map goes absent (above).
+            self._unknown_parent_warned = {pid for pid in warned
+                                           if pid in panes or ":" not in str(pid)}
+        self.allow = sorted(panes)
+
+    def _parent_of(self, pid):
+        tree = getattr(self, "tree", None)
+        if not isinstance(tree, dict):
+            return None
+        panes = tree.get("panes")
+        if not isinstance(panes, dict):
+            return None
+        entry = panes.get(pid)
+        if not isinstance(entry, dict):
+            return None
+        parent = entry.get("parent")
+        return parent if isinstance(parent, str) or parent is None else None
+
+    def _warn_unknown_parent(self, key) -> None:
+        warned = getattr(self, "_unknown_parent_warned", None)
+        if not isinstance(warned, set):
+            warned = set()
+            self._unknown_parent_warned = warned
+        if key in warned:
+            return
+        warned.add(key)
+        paths.log(f"treeroute: pane {key} not in tree map (unknown parent) - routing to root {self.pane}", self.pane)
+
+    def _recipient_for_pane(self, pid):
+        tree = getattr(self, "tree", None)
+        if not isinstance(tree, dict):
+            return self.pane
+        if not pid:
+            return self.pane
+        if pid == self.pane:
+            return None
+        panes = tree.get("panes") if isinstance(tree.get("panes"), dict) else {}
+        entry = panes.get(pid)
+        parent = entry.get("parent") if isinstance(entry, dict) else None
+        if isinstance(parent, str) and parent != pid and (parent == self.pane or parent in panes):
+            warned = getattr(self, "_unknown_parent_warned", None)
+            if isinstance(warned, set):
+                warned.discard(pid)
+            return parent
+        self._warn_unknown_parent(pid)
+        return self.pane
+
+    def _recipient_for_name(self, name):
+        for pid, entry in self.panes.items():
+            if entry.get("name") == name:
+                return self._recipient_for_pane(pid)
+        if not isinstance(getattr(self, "tree", None), dict):
+            return self.pane
+        self._warn_unknown_parent(name)
+        return self.pane
+
     def _refresh(self) -> None:
         agents = paths.snapshot_agents()
         self.last_snapshot_count = len(
@@ -109,7 +219,7 @@ class WatchStateMixin:
             pending_by_name.update(
                 {name: dict(entry) if isinstance(entry, dict) else
                  {"name": name, "status": entry, "enq_wall": time.time(),
-                  "fire_wall": time.time(), "seq": None}
+                  "fire_wall": time.time(), "seq": None, "recipient": self.pane}
                  for name, entry in self.pending.items()})
             flush_wall = self._restored_flush_wall if self.flush_at is None else self.flush_at + offset
             stalls = {}
@@ -187,6 +297,7 @@ class WatchStateMixin:
                     "enq_wall": entry.get("enq_wall") if isinstance(entry.get("enq_wall"), (int, float)) else 0.0,
                     "fire_wall": entry.get("fire_wall") if isinstance(entry.get("fire_wall"), (int, float)) else None,
                     "seq": seq if isinstance(seq, int) else None,
+                    "recipient": entry.get("recipient") if isinstance(entry.get("recipient"), str) else None,
                     "metered": bool(entry.get("metered")),
                 })
         self._restored_pending = restored
@@ -265,7 +376,23 @@ class WatchStateMixin:
         self._restored_pending = deferred
         if deferred:
             self._restored_flush_wall = flush_wall
-        valid = valid[:paths.MAX_PENDING]
+        name_to_pid = {entry["name"]: pid for pid, entry in self.panes.items()
+                       if pid not in self.absent and entry.get("named") and entry.get("name")}
+        stamped: list[dict] = []
+        recipient_counts: dict[str, int] = {}
+        for entry in valid:
+            recipient = entry.get("recipient")
+            if not (isinstance(recipient, str) and recipient):
+                pid = name_to_pid.get(entry["name"])
+                recipient = self._recipient_for_pane(pid) if pid else self.pane
+                if recipient is None:
+                    continue
+                entry["recipient"] = recipient
+            if recipient_counts.get(recipient, 0) >= paths.MAX_PENDING:
+                continue
+            recipient_counts[recipient] = recipient_counts.get(recipient, 0) + 1
+            stamped.append(entry)
+        valid = stamped
         for entry in valid:
             self.pending[entry["name"]] = entry
         if valid:

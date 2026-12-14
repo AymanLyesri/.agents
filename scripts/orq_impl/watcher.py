@@ -43,6 +43,9 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         self.proof_wait_s = 6.0
         self.panes: dict[str, dict] = {}
         self.allow = allow if allow is not None else paths.read_allow(pane)
+        self.tree = None
+        self._tree_bad_logged = False
+        self._unknown_parent_warned: set = set()
         self.sock: socket.socket | None = None
         self.sel = selectors.DefaultSelector()
         self.buf = ""
@@ -93,19 +96,33 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         if self.flush_at is not None:
             deadlines.append(self.flush_at)
         if self.outbox:
-            deadlines.append(self.outbox[0]["next"])
+            deadlines.append(min(entry.get("next") if isinstance(entry.get("next"), (int, float)) else paths.now()
+                                 for entry in self.outbox))
         deadlines.extend(timer[0] for timer in self.stalls.values())
         return max(0.0, min(1.0, min(deadlines) - paths.now()))
 
     def run_timers(self) -> None:
         self.drain_outbox()
         # Tick check in the loop path: a held settle flushes early once no
-        # sibling remains working, else at cap expiry (flush_at).
-        if self.pending and self.flush_at is not None \
-                and not self.others_working(list(self.pending)):
-            self.flush("sibling-cleared")
-        elif self.flush_at is not None and paths.now() >= self.flush_at:
-            self.flush("cap")
+        # sibling remains working, else at cap expiry. Per recipient bucket:
+        # cap expiry (fire_wall) first, else sibling-cleared for that bucket.
+        for recipient, entries in list(self._pending_buckets().items()):
+            names = [entry["name"] for entry in entries
+                     if isinstance(entry, dict) and entry.get("name")]
+            # Cap is bucket-local: only this bucket's numeric fire_walls due
+            # count. A non-numeric wall (restored as None, see
+            # _load_state/_validate_restored_pending) never borrows the
+            # global flush_at, which may be another bucket's deadline; the
+            # sibling-cleared branch below is its bucket-local fallback.
+            due = any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("fire_wall"), (int, float))
+                and entry["fire_wall"] <= time.time()
+                for entry in entries)
+            if due:
+                self.flush("cap", recipient)
+            elif names and not self.others_working(names, recipient):
+                self.flush("sibling-cleared", recipient)
         if self.sweep_at <= paths.now():
             self.sweep_at = paths.now() + paths.SWEEP
             try:
@@ -157,7 +174,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
                     or self.absent.get(pid, 0) <= paths.ABSENT_TICKS or gone_name in self.gone):
                 continue
             self.gone[gone_name] = pid
-            self.enqueue(gone_name, "gone")
+            self.enqueue(gone_name, "gone", pid)
         present_names = {entry["name"] for pid, entry in self.panes.items()
                          if pid not in self.absent and entry.get("named") and entry.get("name")}
         cleared_gone = [name for name in self.gone if name in present_names]
@@ -167,9 +184,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
             self._save_state()
 
     def tick(self) -> None:
-        allow = paths.read_allow(self.pane)
-        if allow != self.allow:
-            self.allow = allow
+        self.reload_tree()
         self.reconcile()
         if self.stop:
             return
@@ -313,6 +328,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         paths.log(f"watcher start pid={os.getpid()}", self.pane)
         self._load_state()
         self._load_outbox()
+        self.reload_tree()
         self._announce_preexisting_blocked()
         self.fails = 0
         while not self.stop:

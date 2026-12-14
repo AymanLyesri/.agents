@@ -16,23 +16,33 @@ class WatchMachineMixin:
         stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name or "")
         return re.sub(r"-\d+$", "", stem)
 
-    def others_working(self, names=None) -> bool:
+    def others_working(self, names=None, recipient=None) -> bool:
         # Sibling hold is family-scoped: a settle holds only for a working
         # same-family sibling (slug after role/-N strip; N slices of one
         # slug are one family). ORQ_HOLD_SCOPE=all restores the old
         # all-pane hold. The watcher own pane and the settling panes
-        # themselves never count as the sibling.
+        # themselves never count as the sibling. In tree mode with a
+        # recipient, the candidate must also be that recipient's direct
+        # tree child (recipient itself excluded, mirroring self.pane).
+        tree_scope = recipient is not None and isinstance(getattr(self, "tree", None), dict)
         if paths.hold_scope_all():
-            return any(entry["named"] and entry["status"] == "working"
-                       for entry in self.panes.values())
-        targets = list(names) if names is not None else list(self.pending)
-        if not targets:
-            return any(entry["named"] and entry["status"] == "working"
-                       for entry in self.panes.values())
+            if not tree_scope:
+                return any(entry["named"] and entry["status"] == "working"
+                           for entry in self.panes.values())
+            return any(
+                pid not in (self.pane, recipient)
+                and entry["named"] and entry["status"] == "working"
+                and self._parent_of(pid) == recipient
+                for pid, entry in self.panes.items())
+        # Callers always pass non-empty bucket names (enqueue/run_timers);
+        # names=None/empty keeps the signature compatible and holds nobody.
+        targets = list(names) if names is not None else []
         families = {self._family_key(name) for name in targets}
         settling = set(targets)
         return any(
-            pid != self.pane and entry["named"] and entry["status"] == "working"
+            pid != self.pane
+            and (not tree_scope or (pid != recipient and self._parent_of(pid) == recipient))
+            and entry["named"] and entry["status"] == "working"
             and entry.get("name") not in settling
             and self._family_key(entry.get("name") or "") in families
             for pid, entry in self.panes.items())
@@ -85,7 +95,8 @@ class WatchMachineMixin:
         row = {"ts": ts, "name": item["name"], "status": item["status"],
                "seq": item.get("seq"), "enq_wall": item.get("enq_wall"),
                "batch_size": batch_size, "flush_reason": flush_reason,
-               "report_mtime": report_mtime}
+               "report_mtime": report_mtime,
+               "recipient": item.get("recipient") if isinstance(item.get("recipient"), str) else self.pane}
         enq_wall = item.get("enq_wall")
         if isinstance(enq_wall, (int, float)) and ts - enq_wall >= 0:
             self.hold_samples.append(ts - enq_wall)
@@ -96,25 +107,63 @@ class WatchMachineMixin:
         except OSError as error:
             paths.log(f"meter append failed for {item['name']}: {error}", self.pane)
 
-    def flush(self, reason: str = "immediate") -> None:
-        self.flush_at = None
-        if not self.pending:
+    def _pending_buckets(self):
+        buckets: dict[str, list] = {}
+        for entry in self.pending.values():
+            recipient = entry.get("recipient") if isinstance(entry, dict) else None
+            key = recipient if isinstance(recipient, str) and recipient else self.pane
+            buckets.setdefault(key, []).append(entry)
+        return buckets
+
+    def _recompute_flush_at(self) -> None:
+        walls = [entry.get("fire_wall") for entry in self.pending.values()
+                 if isinstance(entry, dict) and isinstance(entry.get("fire_wall"), (int, float))]
+        if walls:
+            self.flush_at = min(walls) - (time.time() - paths.now())
+        else:
+            self.flush_at = paths.now() if self.pending else None
+
+    def flush(self, reason: str = "immediate", recipient=None) -> None:
+        buckets = self._pending_buckets()
+        if recipient is not None:
+            if recipient not in buckets:
+                self._recompute_flush_at()
+                return
+            self._flush_bucket(reason, recipient)
             return
-        originals = [dict(entry) if isinstance(entry, dict) else
-                     {"name": name, "status": entry, "enq_wall": None}
-                     for name, entry in self.pending.items()]
+        if not buckets:
+            self.flush_at = None
+            return
+        for bucket_recipient in list(buckets):
+            self._flush_bucket(reason, bucket_recipient)
+
+    def _flush_bucket(self, reason: str, recipient: str) -> None:
+        originals = []
+        for name, entry in list(self.pending.items()):
+            entry_recipient = entry.get("recipient") if isinstance(entry, dict) else None
+            key = entry_recipient if isinstance(entry_recipient, str) and entry_recipient else self.pane
+            if key != recipient:
+                continue
+            originals.append(dict(entry) if isinstance(entry, dict) else
+                             {"name": name, "status": entry, "enq_wall": None})
+        if not originals:
+            self._recompute_flush_at()
+            return
         items = []
         for orig in originals:
             items.append({"name": orig["name"], "status": orig["status"],
                           "seq": orig.get("seq") if isinstance(orig.get("seq"), int) else None,
                           "enq_wall": orig.get("enq_wall")
                           if isinstance(orig.get("enq_wall"), (int, float)) else None,
-                          "metered": bool(orig.get("metered"))})
-        # Cleared before delivery, so metering here fires exactly once per settle:
-        # immediate, held/coalesced, stall and restored pending all pass through.
-        # Overflow leftovers re-enter pending below flagged metered, so their
-        # follow-up flush does not meter a second time.
-        self.pending = {}
+                          "metered": bool(orig.get("metered")),
+                          "recipient": recipient})
+        # Bucket cleared before delivery, so metering here fires exactly once
+        # per settle: immediate, held/coalesced, stall and restored pending
+        # all pass through. Overflow leftovers re-enter pending below flagged
+        # metered, so their follow-up flush does not meter a second time.
+        for orig in originals:
+            self.pending.pop(orig["name"], None)
+        self._recompute_flush_at()
         for item in items:
             if not item["metered"]:
                 try:
@@ -141,12 +190,12 @@ class WatchMachineMixin:
                          and isinstance(item["enq_wall"], (int, float))]
         enq_min = min(included_enqs) if included_enqs else time.time()
         message = self._ensure_wake_id(message, announced, enq_min)
-        outcome = self._outcome_of(self.deliver(message))
+        outcome = self._outcome_of(self.deliver(message, recipient))
         if outcome == "delivered":
             for name, mtime in announced:
                 self.announced[name] = mtime
             self._save_state()
-            self._meter_delivery(outcome, 1)
+            self._meter_delivery(outcome, 1, recipient)
         else:
             # Not delivered, not announced: marking it announced here is what
             # swallowed scout-exec-clmm - the settle was recorded as told, the
@@ -157,11 +206,11 @@ class WatchMachineMixin:
             attempts = 0 if busy_uncounted else 1
             self.outbox.append({"message": message, "announced": announced,
                                 "attempts": attempts,
-                                "enq_wall": enq_min,
+                                "enq_wall": enq_min, "recipient": recipient,
                                 "next": paths.now() + self._backoff_delay(max(1, attempts))})
             self._save_outbox()
             self._save_state()  # pending/flush change persists even when delivery failed
-            self._meter_delivery(outcome, attempts)
+            self._meter_delivery(outcome, attempts, recipient)
             paths.log(f"wake queued for retry ({summary})", self.pane)
         if leftovers:
             for orig in leftovers:
@@ -171,33 +220,45 @@ class WatchMachineMixin:
                     entry["enq_wall"] = time.time()
                 entry["fire_wall"] = time.time()
                 entry["metered"] = True
+                if not (isinstance(entry.get("recipient"), str) and entry.get("recipient")):
+                    entry["recipient"] = recipient
                 self.pending[entry["name"]] = entry
-            self.flush_at = paths.now()  # due on the next timers tick, no spin here
+            self._recompute_flush_at()  # leftovers due on the next timers tick, no spin here
             self._save_state()
             paths.log(f"overflow re-queued {','.join(e['name'] for e in leftovers)}", self.pane)
 
-    def enqueue(self, name: str, status: str) -> None:
+    def enqueue(self, name: str, status: str, pane_id=None) -> None:
+        recipient = self._recipient_for_pane(pane_id) if pane_id else self._recipient_for_name(name)
+        if recipient is None:
+            return  # tree mode: the root's own settle is silent
         enq_wall = time.time()
         entry = {"name": name, "status": status, "enq_wall": enq_wall,
-                 "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name)}
+                 "fire_wall": enq_wall + self.coalesce, "seq": self.read_seq(name),
+                 "recipient": recipient}
         self.pending[name] = entry
-        # Blocked and GONE bypass the hold (immediate); no sibling working is
-        # immediate, as before. Sibling-working holds to the adaptive cap
-        # (fire_wall = enq + cap); cap 0 is the kill-switch (coalesce only).
-        # The immediate gate covers ALL pending (others_working() default):
-        # flush() ships every pending settle, so a new-settle-only check
-        # would release another family's held settle early.
+        bucket_names = [item.get("name") for item in self.pending.values()
+                        if isinstance(item, dict) and item.get("name")
+                        and (item.get("recipient") if isinstance(item.get("recipient"), str)
+                             and item.get("recipient") else self.pane) == recipient]
+        # Blocked and GONE bypass the hold (immediate, this bucket only); no
+        # sibling working is immediate, as before. Sibling-working holds to
+        # the adaptive cap (fire_wall = enq + cap); cap 0 is the kill-switch
+        # (coalesce only). The immediate gate covers this recipient's bucket:
+        # flush() ships that bucket, so a cross-bucket check would release
+        # another recipient's held settle early.
         if status in ("blocked", "gone"):
-            self.flush("blocked")
+            self.flush("blocked", recipient)
             return
-        if not self.others_working() or len(self.pending) > paths.MAX_PENDING:
-            self.flush("immediate")
+        if not self.others_working(bucket_names, recipient) or len(bucket_names) > paths.MAX_PENDING:
+            self.flush("immediate", recipient)
             return
         delay = self.coalesce if self.hold_max <= 0 else self._effective_hold()
         entry["fire_wall"] = enq_wall + delay
-        if self.flush_at is None:
-            self.flush_at = paths.now() + delay
-            paths.log(f"buffered {name}:{status} ({len(self.pending)} pending)", self.pane)
+        self._recompute_flush_at()
+        # First held in this bucket; the global flush_at may already be set
+        # by another bucket's hold, which must not suppress this log.
+        if len(bucket_names) == 1:
+            paths.log(f"buffered {name}:{status} ({len(bucket_names)} pending)", self.pane)
         self._save_state()
 
     def family_record(self, name: str, reg: dict | None = None) -> dict | None:
@@ -391,6 +452,7 @@ class WatchMachineMixin:
             self.clear_stall(name)
             if self.pending.pop(name, None) is not None:
                 paths.log(f"{name}: working again, dropped from the batch", self.pane)
+                self._recompute_flush_at()
             if not self.pending:
                 self.flush_at = None
             self._save_state()
@@ -398,7 +460,7 @@ class WatchMachineMixin:
 
         speak = self.should_speak(previous, status, name)
         if speak is True:
-            self.enqueue(name, status)
+            self.enqueue(name, status, pane_id)
         elif speak == paths.HOLD:
             paths.log(f"{name}: {previous} -> {status} (held: foreman between steps, no report)", self.pane)
             self.arm_stall(name)
