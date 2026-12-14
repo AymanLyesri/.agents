@@ -1,7 +1,7 @@
 ---
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "*"

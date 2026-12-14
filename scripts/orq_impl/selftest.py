@@ -2035,14 +2035,14 @@ def selftest() -> int:
         role_sids = []
         for role_i in ("planner", "reviewer", "worker", "scout", "foreman"):
             role_sids.append(spawn.create_session(role_i, spawn.role_model(role_i), role_i + "-thinkproof", cwd=Path("/tmp")))
-        check("cleanstart: planner/reviewer role_model pins variant max in mint POST; other roles no variant",
+        check("cleanstart: planner/reviewer/foreman role_model pins variant max in mint POST; worker/scout no variant",
               all(sid == "ses_fake" for sid in role_sids)
               and mint_state["posts"][posts_before:posts_before + 5] == [
                   {"title": "planner-thinkproof", "agent": "planner", "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"}},
                   {"title": "reviewer-thinkproof", "agent": "reviewer", "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"}},
                   {"title": "worker-thinkproof", "agent": "worker", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
                   {"title": "scout-thinkproof", "agent": "scout", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
-                  {"title": "foreman-thinkproof", "agent": "foreman", "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go"}}],
+                  {"title": "foreman-thinkproof", "agent": "foreman", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go", "variant": "max"}}],
               f"posts={mint_state['posts'][posts_before:posts_before + 5]}")
         mint_state["fail_post"] = True
         mint_state["terminated"] = 0
