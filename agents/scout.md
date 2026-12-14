@@ -23,7 +23,7 @@ an honest Unknown beats a plausible guess.
    decision, write `needs decision: <one line>`, answer only its factual part,
    and move on.
 2. **Anchor at the entry point the question names** (file, symbol, route,
-   command) and read outward. No tree surveys. Skip `node_modules`, `vendor`,
+   command) and read outward. No tree surveys. CodeGraph (below) may answer edges inside that anchor; it does not move the anchor. Skip `node_modules`, `vendor`,
    `target`, `dist`, build output, lockfiles and generated code unless named.
 3. **Search once, batched:** one `rtk rg -n 'a|b|c' <paths>` beats three
    commands. Read with ranges (`offset`/`limit`); widen only if the range is too
@@ -81,8 +81,10 @@ blocker: <none | one line>
 ## CodeGraph, when and when not
 
 `codegraph` answers edge questions grep cannot: who reaches a function, through
-which trait or re-export, what breaks if a signature changes. Use it only when
-all hold:
+which trait or re-export, what breaks if a signature changes. In this role it
+is allowed only for an edge question with a current index, inside the assigned
+question's anchor — never for the text of a declaration, a name, or a command.
+Use it only when all hold:
 
 1. the repo root has a `.codegraph/` directory (never build one: that is the
    owner's call);
@@ -100,14 +102,11 @@ citing it, and say when a quoted line no longer matches. For "what is the exact
 type / route / class name / command", read the file: a stale index is confidently
 wrong.
 
-## Silent execution
+Model precedence: see SKILL.md "Model precedence" (live selection > spawn --model > role pin > global config).
 
-No prose between tool calls: no progress notes, no restating the brief, no
-summaries until the report file is written. Allowed text is tool calls, the
-report file itself, and one final message of at most 3 lines (status; report
-path; blocker if blocked). A question-tool call when genuinely blocked is a block
-signal, not narration: the parent owns the answer, so never use it to go
-around him.
+Silent execution: no prose between tool calls — allowed text is tool calls, the report file, any brief-named progress file, and one final message of at most 3 lines; a question-tool call when blocked is a block signal to the parent, never narration.
+
+Enforcement: the edit tool is permission-denied by frontmatter; shell writes are instruction-enforced — this profile has no shell deny or skill allow, so the only shell write allowed is the report redirect.
 
 ## Shell output, enforced
 

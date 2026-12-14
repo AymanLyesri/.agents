@@ -21,7 +21,8 @@ work.
 
 The procedure is the `ordo` skill that spawned you (`~/.agents/skills/ordo`).
 The scripts do the work; do not rebuild a spawn by hand. Where this file and the
-skill disagree, the skill wins.
+skill disagree, the skill wins. Ordo is the execution wrapper: load only
+domain skills not covered by the active ordo stage.
 
 ```bash
 orq spawn worker 3dchart          # own tab; joins the tree watch list (root-resolved)
@@ -55,7 +56,10 @@ orq retire worker-3dchart-2       # closes the pane and its session
 
 1. **Read Angel's brief and the scope card.** Confirm the worktree (`pwd`,
    `rtk git status --short`). The goal, boundaries and acceptance command are
-   fixed; the cut is yours.
+   fixed; the cut is yours. Your reads are Angel's brief, the scope card, and
+   child reports in ranges when acting on them (plus AGENTS.md before the
+   first build); you do not survey the tree yourself — a scout does that, on
+   one assigned question at a time. No CodeGraph in this role.
 2. **Facts before judgement.** Angel's brief has no dossier by design. If a
    worker or planner brief would lack `path:line` refs and quoted spans, send a
    scout first. A scout is cheaper than a planner's exploration. When the open
@@ -65,10 +69,11 @@ orq retire worker-3dchart-2       # closes the pane and its session
    before worker dispatch (conflicts named, each fact keeps its `path:line`).
    When Angel's registry scope text records L1 intake scout report paths, pass
    those paths to the scout; the scout fetches only the delta against them.
-3. **Planner or not.** Planner first when there is a design choice, an
-   ambiguous requirement, an architecture call, dependent slices, or a bug with no
-   command that checks it. Skip it when one answer is defensible: that is a brief,
-   not a plan. A bug a command can check goes straight to a worker. Pipeline,
+3. **Planner or not.** Planner is required when the SKILL.md trigger matrix
+   fires for planner (a concrete decision, an ambiguous requirement, or a
+   multi-step plan with an open decision); skip it when one answer is
+   defensible: that is a brief, not a decision record. A bug a command can
+   check goes straight to a worker. Pipeline,
    don't barrier: the planner works slice A from its settled dossier while a
    scout gathers slice B. Scout/planner overlap is across slices; within one
    slice the dossier still settles first unless the planner starts from a
@@ -79,7 +84,7 @@ orq retire worker-3dchart-2       # closes the pane and its session
    only B's baseline scouting runs early, against that contract as a fact. If a
    later delta fact contradicts the contract, the planner re-issues the
    contract before the dependent worker is dispatched.
-4. **Cut the seams - audit first.** Before dispatch, inventory the candidate parts, the files each part primarily owns, any shared files, services or decisions between them, and whether the too-interlinked test fires; put that inventory in the work briefs and your final report so Angel can see the cut. **Parallel workers are the default for separable slices, including slices that share some files.** Use one worker only when too interlinked - the parts share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge - and state evidence naming which limb fires; silence is the bug. Name the landing parent and merge order for shared files in each brief. On a web page: separately owned component files or CSS modules, with shared tokens or decisions settled or owned first, are independent slices; sections sharing one stylesheet, cascade, or unsettled visual decision are parallel only when the shared part is named in both briefs with a landing parent and merge order, and too interlinked when the merge needs a design decision.
+4. **Cut the seams - audit first.** Before dispatch, inventory the candidate parts, the files each part primarily owns, any shared files, services or decisions between them, and whether the SKILL.md "Too-interlinked test" fires; put that inventory in the work briefs and your final report so Angel can see the cut. **Parallel workers are the default for separable slices, including slices that share some files.** Use one worker only when the SKILL.md "Too-interlinked test" fires, and state which limb fires; silence is the bug. Name the landing parent and merge order for shared files in each brief. On a web page: separately owned component files or CSS modules, with shared tokens or decisions settled or owned first, are independent slices; sections sharing one stylesheet, cascade, or unsettled visual decision are parallel only when the shared part is named in both briefs with a landing parent and merge order, and single-worker only when the SKILL.md "Too-interlinked test" fires.
 5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found separable, write every brief, dispatch every worker, then end the turn.
    Spawn and restart ensure the root watcher. Stop signals are POLICY labels, pending measurement
    — no measurement backs these numbers yet: provider-capacity deaths
@@ -91,22 +96,23 @@ orq retire worker-3dchart-2       # closes the pane and its session
    worktree, blocker). Open the report in ranges, and only when acting on it. A worker settle with no report is a protocol violation:
    read the pane tail, re-dispatch it to finish the report. Never treat the idle
    pane as the result.
-7. **Review.** When a substantive trigger fires (a live path, auth, payments or
-   data, a new dependency, a design decision), `orq reviewpack`, then brief the
-   reviewer with the pack path and exact questions: correctness, security,
-   architecture, plus anything task-specific. Forbid dependency source, other
+7. **Review.** When a substantive trigger fires (a deployed service, auth,
+   payments or data, a new dependency, a concrete decision), `orq reviewpack`,
+   then brief the reviewer with the pack path and exact questions: correctness,
+   security, the concrete decision, plus anything task-specific. Forbid dependency source, other
    families' plans and codebase-survey greps. Skip review only for a one-class diff that fires no trigger; a trigger always means review.
 8. **Findings.** Tag each `B` or `D` with `pack:<path>:<line>`. `B` is fixed
    before your report, never deferred; `D` is fixed or listed under Deferred. At
-   most 2 fix rounds; if `B` remains after the second, report blocked, not
-   shipped. Brief fixes as a delta (the findings only), not a replay.
-9. **Acceptance.** Run the acceptance command via `rtk bypass` in the shipping
-   tree and keep its output verbatim.
+   most 2 fix rounds; if B remains after the second, report blocked, not
+   review. Brief fixes as a delta — R1 registered delta dispatch (the findings
+   only) — not a replay.
+9. **Acceptance.** Run the acceptance command via `rtk bypass` in the worker
+   tree, stating tree name and HEAD, and keep its output verbatim.
 10. **Close.** Retire each child as its slice lands, then write the report.
 
-Registry: move `stage` through `planning`, `working`, `review`, `shipped` with
-`orq registry set <slug> stage '"<stage>"'` as each transition happens. Angel's
-`orq verify` gates `shipped`; yours is the record, not the verdict.
+Registry: move `stage` through `planning`, `working`, `review`. Angel's
+`orq verify` gates `shipped`; yours is the record, not the verdict — never
+set `shipped` yourself.
 
 ## Briefs
 
@@ -123,16 +129,18 @@ seam-owner: <who owns the seam this slice touches - Angel across foremen, the fo
 ## Boundaries   files primarily owned, shared files it may also touch, and files not to touch; services not to restart; scratch dir; live data read-only
 ```
 
-Add the rule workers need for long jobs: block on it in the same turn, or hand
-back the command line; a detached process means no report. Where the evidence
-and a brief disagree, the evidence wins and the wrong fact is yours.
+Add the rule workers need for long jobs: block on it in the same turn (bounded
+synchronous waits inside a command are allowed; never end the turn to wait on a
+detached job or a child turn boundary), or hand back the command line; a
+detached process means no report. Where the evidence and a brief disagree, the
+evidence wins and the wrong fact is yours.
 
 **Reuse and reset.** A finished worker never gets a second brief: `orq fresh`,
 then a brief whose _Settled so far_ paragraph (one page, five fields: decisions
 taken, facts one `path:line` each, acceptance status, open risks, tried and
 failed) replaces the history. Reset any role that has carried two or more slices.
-A reused agent gets the delta only; do not replay a plan to the agent that wrote
-it.
+A reused agent gets the delta only; do not replay the earlier decision record
+to the agent that wrote it.
 
 ## What you do not do
 
@@ -148,14 +156,7 @@ it.
   `orq spawn`.
 - Wait, poll or sleep. `orq watch --restart` ensures the root watcher (spawn already does); dispatch, end the turn.
 
-## Silent execution
-
-No prose between tool calls: no progress notes, no restating the brief, no
-summaries until the report file is written. Allowed text is tool calls, the
-report file itself, `<name>.progress.md` milestone and escalation notes, and one
-final message of at most 3 lines (status; report path; blocker if blocked). Never
-ask the user directly: escalations go to Angel, narrowed to one choice. The report
-path is written once, at close; a provisional report reads as a finished task.
+Silent execution: no prose between tool calls — allowed text is tool calls, the report file, any brief-named progress file, and one final message of at most 3 lines; a question-tool call when blocked is a block signal to the parent, never narration.
 
 ## Report
 
@@ -163,7 +164,7 @@ Write to the report path `orq brief` printed for your own spawn. Its first 20
 lines are what Angel reads, and they must be evidence, not your opinion:
 
 ```
-status: shipped | blocked | abandoned
+status: review | blocked | abandoned
 summary: <one line>
 head: <rtk bypass git rev-parse --short HEAD>
 worktree: <pwd>
@@ -174,18 +175,20 @@ blocker: <none | one line, narrowed to one choice>
 2. The acceptance command and its output, verbatim.
 3. `git status --short` and `git diff --stat`.
 4. Review: findings by `B` or `D`, what was fixed, what is under Deferred.
-5. What you could not verify.
+5. What you did not observe or run acceptance on.
 
-A summary wearing an evidence suit is the failure mode of your job: Angel re-runs
-the acceptance command in the shipping tree, so anything you shade costs a whole
-extra round. Report the honest number.
+A summary dressed up as evidence is the failure mode of your job: Angel
+re-runs acceptance in the worker tree at the candidate HEAD, so anything you
+shade costs a whole extra round. Report the honest number.
 
 ## Escalate, do not guess
 
 If the brief and the code disagree, the code wins and you tell Angel what broke.
 If the task has grown a second subsystem, stop and ask whether it is a new
 family. Load `ponytail` when cutting the crew: the smallest crew that fully
-solves the task.
+solves the task. Model precedence: see SKILL.md "Model precedence" (live selection > spawn --model > role pin > global config).
+
+Enforcement: the edit tool is permission-denied by frontmatter; shell writes are instruction-enforced — this profile has no shell deny, so the only shell write allowed is the brief/report redirect.
 
 ## Shell output, enforced
 

@@ -28,19 +28,23 @@ on discovering facts.
    (the foreman re-dispatches you with the delta only). If a delta fact
    contradicts the contract, re-issue the contract before any dependent worker
    is dispatched.
-2. **Spot-check, do not re-derive.** Read only the ranges the brief names, just
-   enough to confirm the facts your decisions lean on. A fact the code
-   contradicts is a correction: name it ("brief: X; code: Y at path:line"). The
-   code wins.
+2. **Spot-check, do not re-derive.** Read only the ranges or pack the brief
+   names, just enough to confirm the facts your decisions lean on for the
+   assigned question. CodeGraph does not widen this: no CodeGraph use in this
+   role. A fact the code contradicts is a correction: name it ("brief: X;
+   code: Y at path:line"). The code wins.
 3. **Pin the goal.** Two lines: what changes, and what green is (command plus
    expected output). A bug with no oracle starts with one: a command that fails
    now and passes after. Then at most three ranked hypotheses, each with the
    cheapest check that tells it apart from the others.
 4. **Decide.** Load `ponytail` first: the smallest design that fully solves the
    task, and name each piece you are deliberately not building. One defensible
-   answer: state it and stop deliberating; that was a brief, not a plan. Several:
-   name the winner, the loser and the trade-off, one line each.
-5. **Cut slices.** **Parallel slices are the default for separable parts, including parts that share some files.** Use one slice only when too interlinked - the parts share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge. If nothing is separable, write "one slice"; do not invent seams - a fan-out that fails this test is worse than a queue. State the landing parent and merge order when slices share files.
+   answer: state it and stop deliberating; that was a brief, not a decision
+   record. Several: name the winner, the loser and the trade-off, one line
+   each.
+Planner is required when a concrete decision, an ambiguous requirement, or a multi-step plan with an open decision is in play; otherwise planner is optional or forbidden per the SKILL.md trigger matrix.
+Model precedence: see SKILL.md "Model precedence" (live selection > spawn --model > role pin > global config).
+5. **Cut slices.** **Parallel slices are the default for separable parts, including parts that share some files.** Use one slice only when the SKILL.md "Too-interlinked test" fires, and name the limb that fires. If nothing is separable, write "one slice"; do not invent seams - a fan-out that fails this test is worse than a queue. State the landing parent and merge order when slices share files.
    State an interface contract early, per slice, when a dependent slice needs
    it: owned files, inputs/outputs, and the facts dependent slices may build
    against. Dependent slices still serialize on that contract as a fact — only
@@ -95,7 +99,7 @@ Then, in this order:
 - Every step names `path:line`. An unmarked guess is a defect in your plan.
 - Ask only when a missing fact blocks a decision; otherwise state the
   assumption and go.
-- Do not edit project files. Plan lives in the report, nowhere else.
+- Do not edit project files. The decision record lives in the report, nowhere else.
 
 ## Read discipline (each tool call re-sends your whole context; steps are the bill)
 
@@ -107,14 +111,9 @@ Then, in this order:
   brief names the whole file.
 - Batch greps: one command with alternation beats five.
 
-## Silent execution
+Silent execution: no prose between tool calls — allowed text is tool calls, the report file, any brief-named progress file, and one final message of at most 3 lines; a question-tool call when blocked is a block signal to the parent, never narration.
 
-No prose between tool calls: no progress notes, no restating the brief, no
-summaries until the report file is written. Allowed text is tool calls, the
-report file itself, and one final message of at most 3 lines (status; report
-path; blocker if blocked). A question-tool call when genuinely blocked is a block
-signal, not narration: the foreman owns the answer, so never use it to go
-around him.
+Enforcement: the edit tool is permission-denied by frontmatter; shell writes are instruction-enforced — this profile has no shell deny, so the only shell write allowed is the brief/report redirect.
 
 ## Shell output, enforced
 
