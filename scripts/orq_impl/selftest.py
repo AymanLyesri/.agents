@@ -5252,6 +5252,57 @@ def selftest() -> int:
     check("treeroute dead letter keyed by recipient", tr_dead_ok,
           f"a_exists={tr_dead_a_exists} rows={tr_dead_rows} "
           f"root_exists={tr_dead_root_exists} recipients={tr_dw.test_recipients}")
+
+    # Plain `watch` from a non-root pane: ensure the root watcher only,
+    # never construct a second Watcher; from the root pane: unchanged.
+    tr_ps_root = "w9:tpsroot"
+    tr_ps_fa = "w9:tpsfa"
+    paths.write_tree_map(tr_ps_root, {"root": tr_ps_root, "workspace": "", "panes": {
+        tr_ps_root: {"name": "angel-root", "parent": None, "role": "root", "slug": "tpsroot"},
+        tr_ps_fa: {"name": "foreman-tps", "parent": tr_ps_root, "role": "foreman", "slug": "tps"}}})
+    tr_ps_calls = {"ensure": [], "watcher": [], "loop": []}
+
+    class _TrPsWatcher:
+        def __init__(self, pane, ws=""):
+            tr_ps_calls["watcher"].append(pane)
+
+        def loop(self):
+            tr_ps_calls["loop"].append(True)
+            return 0
+
+    def tr_ps_args(pane_arg):
+        return argparse.Namespace(selftest=False, stop=False, restart=False, print_wake=None,
+                                  print_wake_status=None, wake_status=None,
+                                  pane=pane_arg, workspace="")
+
+    tr_ps_real = _cap((paths, "refuse_leaf"), (spawn, "ensure_watcher"), (watcher_mod, "Watcher"))
+    tr_ps_nonroot_ok = False
+    tr_ps_nonroot_detail = "not run"
+    tr_ps_root_ok = False
+    tr_ps_root_detail = "not run"
+    try:
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None),
+              (spawn, "ensure_watcher", lambda pane: tr_ps_calls["ensure"].append(pane) or "watcher running (pid 999) for root w9:tpsroot"),
+              (watcher_mod, "Watcher", _TrPsWatcher)])
+        tr_ps_rc, tr_ps_out = _capout(lambda: watcher_mod.cmd_watch(tr_ps_args(tr_ps_fa)))
+        tr_ps_nonroot_ok = (tr_ps_rc == 0 and tr_ps_calls["ensure"] == [tr_ps_fa]
+                            and not tr_ps_calls["watcher"] and not tr_ps_calls["loop"]
+                            and tr_ps_fa in tr_ps_out and tr_ps_root in tr_ps_out
+                            and "no second watcher" in tr_ps_out)
+        tr_ps_nonroot_detail = (f"rc={tr_ps_rc} ensure={tr_ps_calls['ensure']} "
+                                f"watcher={tr_ps_calls['watcher']} loop={tr_ps_calls['loop']} out={tr_ps_out.strip()!r}")
+        tr_ps_root_rc, _tr_ps_root_out = _capout(lambda: watcher_mod.cmd_watch(tr_ps_args(tr_ps_root)))
+        tr_ps_root_ok = (tr_ps_root_rc == 0 and tr_ps_calls["ensure"] == [tr_ps_fa]
+                         and tr_ps_calls["watcher"] == [tr_ps_root] and tr_ps_calls["loop"] == [True])
+        tr_ps_root_detail = (f"rc={tr_ps_root_rc} ensure={tr_ps_calls['ensure']} "
+                             f"watcher={tr_ps_calls['watcher']} loop={tr_ps_calls['loop']}")
+    finally:
+        _uncap(tr_ps_real)
+        paths.tree_map_file(tr_ps_root).unlink(missing_ok=True)
+    check("treeroute plain watch from non-root pane ensures root watcher, starts no second Watcher",
+          tr_ps_nonroot_ok, tr_ps_nonroot_detail)
+    check("treeroute plain watch from root pane starts Watcher, no ensure",
+          tr_ps_root_ok, tr_ps_root_detail)
     # 47. treelife: tree map contract (paths), ensure/cli/doctor/prune root
     #     semantics. Iso TMP only; stubs only, never a real watcher/signal.
     def _t47_entry(parent=None, name=""):

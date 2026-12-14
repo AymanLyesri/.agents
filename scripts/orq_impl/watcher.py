@@ -426,4 +426,8 @@ def cmd_watch(args) -> int:
         print(f"{len(message)}B\n---\n{message}")
         return 0
     pane = args.pane or paths.require_pane()
+    root = paths.resolve_root(pane)
+    if root != pane:
+        print(f"pane {pane} belongs to tree root {root}; ensured root watcher, no second watcher for {pane}: {spawn.ensure_watcher(pane)}")
+        return 0
     return Watcher(pane, args.workspace or paths.self_ws()).loop()

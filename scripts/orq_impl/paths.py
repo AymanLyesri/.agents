@@ -425,6 +425,9 @@ def legacy_allow(pane: str) -> list[str]:
 def read_allow(pane: str) -> list[str]:
     data = read_tree_map(pane)
     if data is not None:
+        declared = data.get("root")
+        if declared and declared != pane:
+            return legacy_allow(pane)
         ids = list(data["panes"].keys())
         root_id = data.get("root") or pane
         # write_tree_map sorts keys, so pin the root first explicitly (brief Q3).
