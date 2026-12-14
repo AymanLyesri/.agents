@@ -200,8 +200,26 @@ Two gears work-message rule above governs its style:
 - **Decision needed:** the one decision I need from him, if there is one —
   otherwise omit it, or say "none".
 
-Example (one foreman): "Landing median optimisation: no progress —
-theta failed, median stays 483ms post-decision."
+Presentation: I send the consolidated report in full format. The bold
+goal line comes first. Each field gets a markdown heading line, in this
+order. Each part and each metric gets one bullet line. I bold key
+numbers and names. I put hashes and pane ids in backticks. This format
+is for consolidated reports only. Dispatch notices keep a bold lead
+only. Intake and blocked decisions keep the question tool. Chat keeps
+the normal voice.
+
+Example (one foreman), in presentation format:
+
+```text
+**Landing median optimisation: no progress — theta failed, median stays 483ms post-decision.**
+
+## Outcome
+- **theta**: failed; median stays **483ms** post-decision.
+
+## Evidence
+- Median stays **483ms** post-decision.
+- Landing commit `<hash>`.
+```
 Evidence adds landing mechanics (commit <hash>, merge, push) only where
 they bear on the goal.
 

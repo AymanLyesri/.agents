@@ -435,7 +435,17 @@ For every task the user gives you:
    leading), never a foreman summary alone — deferred/risky or "none",
    and the one decision needed, if there is one, otherwise omit it or
    say "none". Few lines per field at most, one skim-able message;
-   trivial inline asks and mere running updates exempt. Work messages to the user — result reports,
+   trivial inline asks and mere running updates exempt.
+
+   Presentation: send the consolidated report in full format. Put the
+   bold goal title line first. Use a markdown heading line for each
+   field, in the same order. Put one bullet line for each part and each
+   metric. Bold key numbers and names. Put hashes and pane ids in
+   backticks. Use this format for consolidated reports only. Dispatch
+   notices keep a bold lead only. Intake and blocked decisions keep the
+   question tool. Chat keeps the normal voice.
+
+   Work messages to the user — result reports,
    intake and blocked-decision questions, and dispatch or running notices
    that carry evidence or a decision — use adapted ASD-STE100 (Simplified
    Technical English) style, not certified compliance: short sentences
