@@ -273,7 +273,7 @@ def land_slug(slug, commit_ref, retire_fn=None, merge_fn=None, busy_fn=None) -> 
                   f"`git -C {shipping} log -1` and the {slug} record, finish the verify/stage "
                   f"by hand, then run `orq retire {slug}`")
             return 1
-        print(f"land {slug}: green {new_head} (source {commit_sha}); verified, staged shipped")
+        print(f"land {slug}: green {new_head} (source {commit_sha}); verified, staged shipped tree {merged_tree} candidate_tree {candidate_tree} shipping {shipping}")
         try:
             retire_rc = retire(slug)
         except Exception as error:

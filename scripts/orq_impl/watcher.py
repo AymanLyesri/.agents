@@ -39,7 +39,9 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         # at start and appended in-memory as settles flush (P1-13 rows).
         self.hold_samples: list[float] = []
         self.quiet_ms = paths.QUIET
-        # Bounded turn-proof poll after a clean prompt (dispatch working-wait scale).
+        # Bounded wait: turn-proof poll after a clean prompt blocks
+        # synchronously <= proof_wait_s (6.0s here); delivery.py also
+        # sleep(1)s between its 2 attempts (dispatch working-wait scale).
         self.proof_wait_s = 6.0
         self.panes: dict[str, dict] = {}
         self.allow = allow if allow is not None else paths.read_allow(pane)
@@ -368,6 +370,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         paths.log(f"watcher start pid={os.getpid()}", self.pane)
         self._load_state()
         self._load_outbox()
+        self._migrate_legacy_inboxes()
         self.reload_tree()
         self._announce_preexisting_blocked()
         self.fails = 0

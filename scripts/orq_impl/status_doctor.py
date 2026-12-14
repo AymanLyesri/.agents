@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import paths, registry, spawn
+from . import lean, paths, registry, spawn
 
 
 def dead_letter_count(pane: str | None = None) -> int:
@@ -68,7 +68,18 @@ def _cmd_status_slug(slug: str) -> int:
         pane_status = row.get("agent_status") or row.get("status") or "-"
     report_path = paths.input_file(paths.OUT, f"foreman-{effective}.md")
     report_exists = report_path.exists()
-    if report_exists or (pane_status in ("done", "idle") and stage in ("shipped", "review")):
+    token = ""
+    _rep = lean.report_head(target)
+    if _rep:
+        for _line in _rep["head"].split("\n"):
+            _m = re.match(r"status\s*:\s*(.*)", _line.lstrip(), re.I)
+            if _m:
+                _words = _m.group(1).split()
+                token = _words[0].lower() if _words else ""
+                break
+    blocked = pane_status == "blocked" or token in ("blocked", "failed", "error")
+    if (not blocked and pane_status in ("done", "idle")
+            and (token in ("done", "shipped") or stage == "shipped")):
         verdict = "finished"
     elif row is not None:
         verdict = "not finished"

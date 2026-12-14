@@ -6,7 +6,8 @@ shims for report_head/compose_wake/compose_batch this batch (_flatten and
 _lean_block are lean-internal); fresh_report stays on Watcher (not pure).
 Hardening:
 (a) verdict-first summary before any status: line keeps the event token,
-(b) summary picker skips status:/head:/worktree:/blocker: metadata lines,
+(b) summary picker skips canonical metadata lines; an explicit summary:
+    value (prefix stripped) wins over the fallback picker,
 (c) worktree token retry past tokens without /, capped at 120 chars,
 (d) blocker literal "none" suppressed with no fallback, fallback remainder
     from the untruncated status source line,
@@ -19,7 +20,7 @@ import re
 
 from . import paths
 
-_METADATA_RE = re.compile(r"(?:status|head|worktree|blocker)\s*:", re.I)
+_METADATA_RE = re.compile(r"(?:status|summary|head|tree|worktree|blocker|evidence|log)\s*:", re.I)
 
 
 def report_head(name: str) -> dict | None:
@@ -71,17 +72,26 @@ def _lean_block(name: str, status: str, report) -> str:
             break
     summary = ""
     summary_at = -1
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "|")):
-            continue
-        if _METADATA_RE.match(line.lstrip()):
-            continue
-        summary = _flatten(line)
-        if len(summary) > 240:
-            summary = summary[:237] + "..."
-        summary_at = index
-        break
+    for index, line in enumerate(lines):  # explicit summary: key wins, prefix stripped
+        match = re.match(r"summary\s*:\s*(.*)", line.lstrip(), re.I)
+        if match:
+            value = _flatten(match.group(1))
+            if value:
+                summary = value[:237] + "..." if len(value) > 240 else value
+                summary_at = index
+                break
+    if not summary:
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "|")):
+                continue
+            if _METADATA_RE.match(line.lstrip()):
+                continue
+            summary = _flatten(line)
+            if len(summary) > 240:
+                summary = summary[:237] + "..."
+            summary_at = index
+            break
     # (a) verdict-first: a summary preceding any status: line keeps token.
     if not status_value or (status_at >= 0 and 0 <= summary_at < status_at):
         status_value = token[:80]
@@ -100,6 +110,30 @@ def _lean_block(name: str, status: str, report) -> str:
                         worktree = tok.rstrip(".,)")[:120]
                         break
         if commit_hash and worktree:
+            break
+    tree = ""
+    evidence = ""
+    log = ""
+    for line in lines:
+        stripped = line.lstrip()
+        if not tree:
+            match = re.match(r"tree\s*[:=\-]?\s*([0-9a-fA-F]{7,40})", stripped, re.I)
+            if match:
+                tree = match.group(1)
+        if not evidence:
+            match = re.match(r"evidence\s*:\s*(.*)", stripped, re.I)
+            if match:
+                value = _flatten(match.group(1))
+                if value:
+                    evidence = value[:240]
+        if not log:
+            match = re.match(r"log\s*:\s*(.*)", stripped, re.I)
+            if match:
+                for tok in re.findall(r"[^\s`,;]+", match.group(1)):
+                    if "/" in tok:  # first /-containing token (worktree idiom)
+                        log = tok.rstrip(".,)")[:120]
+                        break
+        if tree and evidence and log:
             break
     blocker = ""
     blocker_suppressed = False
@@ -125,10 +159,16 @@ def _lean_block(name: str, status: str, report) -> str:
         block.append(f"summary: {summary}")
     if commit_hash:
         block.append(f"head: {commit_hash}")
+    if tree:
+        block.append(f"tree: {tree}")
     if worktree:
         block.append(f"worktree: {worktree}")
     if blocker:
         block.append(f"blocker: {blocker}")
+    if evidence:
+        block.append(f"evidence: {evidence}")
+    if log:
+        block.append(f"log: {log}")
     return "\n".join(block)
 
 

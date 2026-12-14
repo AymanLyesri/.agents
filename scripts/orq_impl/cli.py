@@ -46,7 +46,8 @@ def main(argv: list[str] | None = None) -> int:
 
     retire = sub.add_parser("retire", help="close a family's panes, delete its sessions")
     retire.add_argument("target", help="slug, or one agent name")
-    retire.add_argument("--force", action="store_true")
+    retire.add_argument("--force", action="store_true",
+                        help="close panes even while working/blocked; bypasses the busy refusal only (writes no registry last_force)")
     retire.add_argument("--keep-sessions", action="store_true", help="leave the transcripts behind")
     retire.set_defaults(func=lifecycle.cmd_retire)
 
@@ -95,14 +96,15 @@ def main(argv: list[str] | None = None) -> int:
     reg_set.add_argument("slug")
     reg_set.add_argument("key")
     reg_set.add_argument("value", metavar="json-value")
-    reg_set.add_argument("--force", action="store_true")
+    reg_set.add_argument("--force", action="store_true",
+                         help="bypass the shipped gate, recorded as last_force; the verify key is still refused even with --force")
     reg_set.set_defaults(func=registry.cmd_registry_set)
     reg_init = regsub.add_parser("init", help="create a planning registry record")
     reg_init.add_argument("slug")
     reg_init.add_argument("--task", required=True)
     reg_init.set_defaults(func=registry.cmd_registry_init)
 
-    verify_p = sub.add_parser("verify", help="run acceptance_cmd in the record worktree")
+    verify_p = sub.add_parser("verify", help="run acceptance_cmd in the record (shipping) worktree; prints exit/head/tree/worktree")
     verify_p.add_argument("slug")
     verify_p.add_argument("--timeout", type=verify._timeout_arg, default=None, metavar="SECONDS",
                           help=f"bound the run in seconds (record acceptance_timeout or 600, max {registry.VERIFY_MAX_TIMEOUT_S})")

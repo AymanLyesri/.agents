@@ -165,7 +165,8 @@ def cmd_verify(args) -> int:
     if getattr(args, "reuse", False):
         reason = _reuse_refusal(record, wt)
         if reason is None:
-            print(f"verify {args.slug}: reuse (stored verify rechecked clean at current HEAD now; not re-run)")
+            _ver = record.get("verify") if isinstance(record.get("verify"), dict) else {}
+            print(f"verify {args.slug}: reuse exit {_ver.get('exit')} head {_ver.get('head')} tree {_ver.get('tree')} worktree {wt} (stored verify rechecked clean at current HEAD now; not re-run)")
             return 0
         print(f"verify {args.slug}: reuse refused: {reason}; running")
     timeout_s = _acceptance_timeout(record, args.slug, getattr(args, "timeout", None))
@@ -174,11 +175,12 @@ def cmd_verify(args) -> int:
     result = run_acceptance(cmd, wt, timeout_s, slug=args.slug)
     head = registry.git_head(wt)
     dirty = dirty_pre or registry.git_dirty(wt)
+    tree = registry.git_tree(wt)
     write_verify_record(
         args.slug, cmd=cmd, exit=result["exit"], head=head, head_pre=head_pre,
-        tree=registry.git_tree(wt), dirty=dirty, timed_out=result["timed_out"],
+        tree=tree, dirty=dirty, timed_out=result["timed_out"],
         timeout_s=timeout_s, sha256=result["sha256"], elapsed_s=result["elapsed_s"])
-    print(f"verify {args.slug}: exit {result['exit']}")
+    print(f"verify {args.slug}: exit {result['exit']} head {head} tree {tree} worktree {wt}")
     for line in result["output"].splitlines()[-5:]:
         print(line)
     return result["exit"]
