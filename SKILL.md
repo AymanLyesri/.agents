@@ -429,11 +429,20 @@ For every task the user gives you:
    explicit user choice) — `orq retire` already refuses while any agent
    is working or blocked, and that refusal is the safety gate. The
    report file and registry record stay readable after retire; the
-   panes close and the sessions delete. Consolidated report: Outcome
-   opens with the overall effect for the user; when any part failed or
-   blocked, failure or block comes first; then each part gets one plain
-   line naming its effect — what changed for the user, what the user can
-   now see or do; a status or number alone does not satisfy Outcome.
+   panes close and the sessions delete. Consolidated report: the
+   first line answers the task the user asked, in the user goal
+   words, with verdict and current number or status when the task
+   has one — pattern "<user goal>: <result> (<current number or
+   status>)"; no landing
+   mechanics (commit hashes, merge, push, retire, deploy steps) in the
+   first two lines — mechanics belong in Evidence only where they bear
+   on the goal; Outcome opens with that same goal answer — the overall
+   effect for the user — and deferred items state their effect on goal
+   progress, not only their mechanics; when any part failed or
+   blocked, failure or block comes first in that goal answer; then
+   each part gets one plain line naming its effect — what changed for
+   the user, what the user can now see or do; a status or number alone
+   does not satisfy Outcome.
    Evidence opens with one plain result the user can check for the whole
    request, then grouped compact metrics per part follow — verify
    result, landed commit, and diff stat — as support (metrics stop

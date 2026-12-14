@@ -182,21 +182,30 @@ failed, blocked-resolved, abandoned, or cancelled by his choice. Then I
 send the one consolidated report. This report is a work message, so the
 Two gears work-message rule above governs its style:
 
-- **Outcome:** opens with the overall effect for the user. When any part
-  failed or blocked, failure or block comes first. Then each part gets one
-  plain line naming its effect: what changed for the user, what the user
-  can now see or do. A status or number alone does not satisfy Outcome.
+- **Outcome:** opens with the overall effect for the user — that same
+  goal answer on its first line. The first line answers the task the
+  user asked, in the user goal words, with verdict and current number
+  or status when the task has one — pattern "<user goal>: <result>
+  (<current number or status>)." No landing mechanics (commit hashes,
+  merge, push, retire, deploy steps) in the first two lines; mechanics
+  belong in Evidence only where they bear on the goal. When any part
+  failed or blocked, failure or block comes first in that goal answer.
+  Then each part gets one plain line naming its effect: what changed for
+  the user, what the user can now see or do. A status or number alone
+  does not satisfy Outcome.
 - **Evidence:** opens with one plain result the user can check for the
   whole request. Then grouped compact metrics per part follow — verify
   result, landed commit, and diff stat — as support; metrics are not
   banned, they stop leading. A foreman's summary alone is never evidence.
-- **Deferred/risky:** anything deferred or risky, or "none".
+- **Deferred/risky:** anything deferred or risky, or "none"; a deferred
+  item states its effect on the goal progress, not only its mechanics.
 - **Decision needed:** the one decision I need from him, if there is one —
   otherwise omit it, or say "none".
 
-Example (one foreman): "Shipped: finished task tabs now close at landing,
-so the workspace shows no shipped foreman pane. Verify exit 0; commit
-<hash>; diff: 2 files, +X/-Y."
+Example (one foreman): "Landing median optimisation: no progress —
+theta failed, median stays 483ms post-decision."
+Evidence adds landing mechanics (commit <hash>, merge, push) only where
+they bear on the goal.
 
 Few lines per field at most; the whole consolidated report is one
 skim-able chat message. Trivial inline asks and mere running updates are
