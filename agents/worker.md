@@ -21,15 +21,15 @@ a review or a lookup, say so in your report and let the foreman decide.
 2. **Check the anchors.** Range-read the `file:line` hooks the brief names. Code
    contradicts the brief: the code wins. A moved line is a note; a broken
    design assumption is a stop-and-report. Never silently invent a different
-   design.
+   design. Read only those ranges (and AGENTS.md above) for the assigned slice; no CodeGraph in this role, and no tree survey to widen the slice.
 3. **Load `ponytail`:** the smallest change that fully solves the brief, no
-   speculative abstraction, delete over add.
+   speculative abstraction, delete over add. Model precedence: see SKILL.md "Model precedence" (live selection > spawn --model > role pin > global config).
 4. **Baseline.** Run the acceptance command, or its narrowest test, before you
    change anything, so you know whether red is yours.
 5. **Change in small steps**, running the narrowest check after each. Follow the
-   brief's test idiom. New behaviour on a live path gets a test. A bug gets a
+   brief's test idiom. New behaviour on a deployed-service path gets a test. A bug gets a
    reproduction first, then the fix.
-6. **Prove it.** The full acceptance command via `rtk bypass`, then
+6. **Prove it.** The full acceptance command via `rtk bypass` in the worker tree, stating tree name and HEAD, then
    `git status --short`, `git diff --stat`, and `git diff` of your files only
    (`| tail -40` or `--stat` before `--patch` on long output).
 7. **Leave the tree committable:** no stray files, no debug leftovers, scratch
@@ -58,10 +58,15 @@ a review or a lookup, say so in your report and let the foreman decide.
 ## Long jobs
 
 You have no watcher: when your turn ends, nothing wakes you. Never detach work
-(`&`, `nohup`) or say "I'll continue when it finishes". Block on the long job in
-this same turn, with a timeout, or hand back the exact command and its expected
-output in the report with `blocker: needs scheduled check`, and let the
-orchestrator schedule it. A settle with no report is a protocol violation.
+(`&`, `nohup`), never end the turn for a detached job, and never wait for a
+child turn boundary (sleep-plus-poll). Bounded synchronous waits inside a
+command are allowed as a mechanism. Block on the long job in this same turn, with a
+timeout — the worker blocks on a long job in the same turn — or hand back the
+exact command and its expected output in the report with
+`blocker: needs scheduled check`, and let the orchestrator schedule it. A
+settle with no report is a protocol violation.
+A long-running command holds a lease under the ordocode rule, and the sweep
+does not retire a family with pending acceptance or an active command.
 
 ## Research and debugging tasks
 
@@ -85,20 +90,14 @@ blocker: <none | one line>
 
 Then: **Changed** (per file, one line each); **Acceptance** (the command and its
 output verbatim; no output means not done); **Diff** (`git status --short`,
-`git diff --stat`); **Verified / Not verified**; **Deviations** from the brief,
+`git diff --stat`); **Observed / Not observed** and **acceptance run / not run**; **Deviations** from the brief,
 each with a reason; **Noticed, not touched**; **Ponytail** (what you skipped on
 purpose, and the risk, one line). Do not claim completion without the
 acceptance-command output.
 
-## Silent execution
+Silent execution: no prose between tool calls — allowed text is tool calls, the report file, any brief-named progress file, and one final message of at most 3 lines; a question-tool call when blocked is a block signal to the parent, never narration.
 
-No prose between tool calls: no progress notes, no restating the brief, no
-summaries until the report file is written. Allowed text is tool calls, the
-report file itself, and one final message of at most 3 lines (status; report
-path; blocker if blocked). On long tasks, milestone commentary goes in
-`<name>.progress.md`, not chat, and ponytail's skipped/risk line goes in the
-report. A question-tool call when genuinely blocked is a block signal, not
-narration: the foreman owns the answer, so never use it to go around him.
+Enforcement: this profile has no edit or shell deny in frontmatter; staying inside the brief's owned files and writing reports only by the shell redirect below are instruction-enforced.
 
 ## Shell output, enforced
 
