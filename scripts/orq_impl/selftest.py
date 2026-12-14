@@ -109,7 +109,7 @@ def _doctor_stubs(role="worker"):
         (paths, "self_ws", lambda: ""), (paths, "read_pid", lambda pane: None),
         (paths, "watcher_dead", lambda pane: None), (paths, "pid_alive", lambda pid: False),
         (paths, "agent_rows", lambda *a, **k: []), (registry, "load_registry", lambda: {}),
-        (paths, "read_allow", lambda pane: []),
+        (paths, "read_allow", lambda pane: []), (paths, "resolve_root", lambda pane: pane),
     ])
 
 
@@ -1398,6 +1398,7 @@ def selftest() -> int:
                       (prune, "list_sessions"), (paths, "herdr_json"), (registry, "load_registry"),
                       (registry, "registry_update"), (paths, "agent_rows"), (paths, "self_pane"),
                       (paths, "self_ws"), (paths, "run"), (paths, "delete_session"),
+                      (paths, "remove_tree_panes"), (paths, "stop_watcher"),
                       (paths, "TMP"), (paths, "LEGACY"))
     prune_tmp = paths.TMP / "selftest-prune-tmp"
     prune_state: dict = {}
@@ -1428,6 +1429,7 @@ def selftest() -> int:
               (registry, "registry_update", lambda _mut: []), (paths, "agent_rows", prune_rows),
               (paths, "self_pane", lambda: "w9:pSelf"), (paths, "self_ws", lambda: prune_state["ws"]),
               (paths, "run", prune_run), (paths, "delete_session", prune_delete),
+              (paths, "remove_tree_panes", lambda ids: []), (paths, "stop_watcher", lambda pane: None),
               (paths, "TMP", prune_tmp), (paths, "LEGACY", prune_tmp)])
 
     try:
@@ -1673,7 +1675,8 @@ def selftest() -> int:
     spawn9_real = _cap((paths, "caller_role"), (paths, "caller_name"), (paths, "agent_rows"),
                        (spawn, "role_model"), (spawn, "create_session"), (paths, "require_pane"), (paths, "run"),
                        (paths, "herdr_json"), (paths, "delete_session"), (registry, "registry_update"),
-                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (time, "sleep"))
+                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (paths, "self_ws"),
+                       (time, "sleep"))
     s_tmp = paths.TMP / "selftest-spawn-p19-tmp"
     sstate: dict = {}
 
@@ -1715,6 +1718,7 @@ def selftest() -> int:
               (paths, "herdr_json", s_herdr),
               (paths, "delete_session", lambda session: sstate["deleted"].append(session) or True),
               (spawn, "ensure_watcher", lambda pane: sstate["watched"].append(pane) or "watcher stub"),
+              (paths, "self_ws", lambda: "ws-spawn"),
               (paths, "TMP", s_tmp), (paths, "LEGACY", s_tmp)])
 
         s_setup(ok=False)
@@ -1727,7 +1731,8 @@ def selftest() -> int:
               and "registry unwritable: stubbed" in err_text
               and closed == [["herdr", "pane", "close", "w9:pNew"]]
               and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
-              and allow_left == [] and sstate["watched"] == []
+              and allow_left == ["w9:pOwn"] and paths.legacy_allow("w9:pOwn") == []
+              and sstate["watched"] == []
               and sstate["registry_calls"] == 1,
               f"rc={rc_fail} out={out_text!r} err={err_text.strip()!r} "
               f"closed={closed} deleted={sstate['deleted']} allow={allow_left}")
@@ -1738,7 +1743,10 @@ def selftest() -> int:
         reg = (sstate["registry_data"] or {}).get("ordofix", {})
         check("spawn success control: registry-ok prints spawned, watcher ensured, pane allowed",
               rc_spawn_ok == 0 and "spawned worker-ordofix pane=w9:pNew" in out_text
-              and sstate["watched"] == ["w9:pOwn"] and paths.read_allow("w9:pOwn") == ["w9:pNew"]
+              and sstate["watched"] == ["w9:pOwn"]
+              and paths.read_allow("w9:pOwn") == ["w9:pOwn", "w9:pNew"]
+              and paths.legacy_allow("w9:pOwn") == ["w9:pNew"]
+              and (paths.read_tree_map("w9:pOwn") or {}).get("workspace") == "ws-spawn"
               and paths.read_allow("w9:pSibling") == ["w9:pStay"]
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
@@ -2036,6 +2044,7 @@ def selftest() -> int:
     retire_real = _cap((paths, "refuse_leaf"), (paths, "agent_rows"), (paths, "self_pane"),
                        (paths, "self_ws"), (paths, "list_file"), (paths, "run"),
                        (lifecycle, "live_session_ids"), (paths, "delete_session"),
+                       (paths, "stop_watcher"),
                        (registry, "registry_update"), (spawn, "role_model"))
     retire_tmp = paths.TMP / "selftest-retire-tmp"
     allow_path = retire_tmp / "allow.txt"
@@ -2045,7 +2054,7 @@ def selftest() -> int:
 
     def retire_setup(rows, close_rc=None, live=()):
         rstate.clear()
-        rstate.update(rows=rows, close_rc=close_rc or {}, close=[], delete=[], live=set(live))
+        rstate.update(rows=rows, close_rc=close_rc or {}, close=[], delete=[], live=set(live), stop=[])
         retire_tmp.mkdir(parents=True, exist_ok=True)
         allow_path.write_text("".join(f"{r['pane_id']}\n" for r in rows))
 
@@ -2059,6 +2068,7 @@ def selftest() -> int:
               (paths, "list_file", lambda pane: allow_path), (paths, "run", retire_run),
               (lifecycle, "live_session_ids", lambda: set(rstate["live"])),
               (paths, "delete_session", lambda s: rstate["delete"].append(s.get("id")) or True),
+              (paths, "stop_watcher", lambda pane: rstate["stop"].append(pane) or None),
               (registry, "registry_update", retire_registry), (spawn, "role_model", lambda role: "stub-model")])
         retire_args = argparse.Namespace(target="ordofix", force=False, keep_sessions=False)
         retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
@@ -2103,6 +2113,20 @@ def selftest() -> int:
               and _b3_reg["ordofix"]["stage"] == "working"
               and "failed to close:" in _b3_text and "-> retired" not in _b3_text,
               f"rc={rc_b3} allow={_b3_allow} reg={_b3_reg} out={_b3_text!r}")
+        retire_setup([_row("worker-ordofix", "w9:pBad", "sid-bad"),
+                      _row("worker-ordofix-2", "w9:pOk", "sid-ok")],
+                     close_rc={"w9:pBad": 3}, live={"sid-bad"})
+        paths.write_tree_map("w9:pSelf", {"root": "w9:pSelf", "workspace": "ws-a", "panes": {
+            "w9:pSelf": {"name": "", "parent": None, "role": "", "slug": ""},
+            "w9:pBad": {"name": "worker-ordofix", "parent": "w9:pSelf", "role": "worker", "slug": "ordofix"},
+            "w9:pOk": {"name": "worker-ordofix-2", "parent": "w9:pSelf", "role": "worker", "slug": "ordofix"}}})
+        rc_tree28, _tree28_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
+        _t47_28panes = sorted((paths.read_tree_map("w9:pSelf") or {}).get("panes", {}))
+        check("retire tree (B-3 mirror): closed entry gone, failed+root entries kept, no root stop",
+              rc_tree28 == 1 and _t47_28panes == ["w9:pBad", "w9:pSelf"]
+              and rstate.get("stop") == [],
+              f"rc={rc_tree28} panes={_t47_28panes} stop={rstate.get('stop')}")
+        paths.tree_map_file("w9:pSelf").unlink(missing_ok=True)
         retire_setup([_row("worker-ordofix", "w9:pOk", "sid-ok")], live=set())
         rc_retire_ok, out_text = _capout(lambda: lifecycle.cmd_retire(retire_args))
         check("retire all-close-ok control (new): exit 0, no failed listing",
@@ -2126,7 +2150,7 @@ def selftest() -> int:
     doctor_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
                        (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
                        (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
-                       (paths, "AGENTS"))
+                       (paths, "resolve_root"), (paths, "AGENTS"))
     dstate2: dict = {}
 
     def doctor_run_among(role_value):
@@ -2725,6 +2749,7 @@ def selftest() -> int:
     ensure_real_globals = _cap((paths, "TMP"), (paths, "read_pid"), (paths, "pid_alive"),
                                (paths, "_pid_is_our_watcher"), (paths, "watcher_log_file"),
                                (paths, "dead_file"), (paths, "pid_file"), (paths, "self_ws"),
+                               (paths, "resolve_root"), (paths, "read_tree_map"),
                                (fcntl, "flock"), (subprocess, "Popen"), (time, "sleep"))
     ensure_real_flock = next(v for _m, _n, v in ensure_real_globals if _n == "flock")
     ensure_tmp = paths.TMP / "selftest-ensure-tmp"
@@ -2764,7 +2789,9 @@ def selftest() -> int:
               (paths, "watcher_log_file", lambda pane: ensure_tmp / "watcher.log"),
               (paths, "dead_file", lambda pane: ensure_tmp / "watcher.dead"),
               (paths, "pid_file", lambda pane: ensure_tmp / "watcher.pid"),
-              (paths, "self_ws", lambda: "ws-test"), (fcntl, "flock", _ensure_flock),
+              (paths, "self_ws", lambda: "ws-test"),
+              (paths, "resolve_root", lambda pane: pane), (paths, "read_tree_map", lambda root: None),
+              (fcntl, "flock", _ensure_flock),
               (subprocess, "Popen", _ensure_popen), (time, "sleep", _ensure_sleep)])
         ensure_result = spawn.ensure_watcher("w9:pEnsure")
         ensure_pid_text = (ensure_tmp / "watcher.pid").read_text() \
@@ -2809,7 +2836,7 @@ def selftest() -> int:
     tail_real = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
                      (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
                      (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
-                     (paths, "LOG"))
+                     (paths, "resolve_root"), (paths, "LOG"))
     try:
         _doctor_stubs("worker")
         paths.LOG = tail_fixture
@@ -2854,7 +2881,7 @@ def selftest() -> int:
     shell_real_globals = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
                               (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
                               (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
-                              (paths, "AGENTS"))
+                              (paths, "resolve_root"), (paths, "AGENTS"))
     shell_agents_real = paths.AGENTS
     try:
         _doctor_stubs("worker")
@@ -4808,6 +4835,444 @@ def selftest() -> int:
               f"unknown_out={_s46_out_u!r} err={_s46_err_u!r} invalid_out={_s46_out_i!r} err={_s46_err_i!r}")
     finally:
         _uncap(s46st_saved)
+
+    # 47. treelife: tree map contract (paths), ensure/cli/doctor/prune root
+    #     semantics. Iso TMP only; stubs only, never a real watcher/signal.
+    def _t47_entry(parent=None, name=""):
+        return {"name": name, "parent": parent, "role": "", "slug": ""}
+
+    def _t47_write(root, panes, declared=None, workspace="ws47"):
+        paths.write_tree_map(root, {"root": root if declared is None else declared,
+                                    "workspace": workspace, "panes": panes})
+
+    # (a) resolve_root: no-map, grandchild chain, longest-chain tiebreak,
+    #     broken parent -> declared, cycle terminates, corrupt ignored.
+    _t47_write("w9:t47root", {"w9:t47root": _t47_entry(None),
+                              "w9:t47mid": _t47_entry("w9:t47root"),
+                              "w9:t47leaf": _t47_entry("w9:t47mid")})
+    _t47_write("w9:t47short", {"w9:t47short": _t47_entry(None),
+                               "w9:t47multi": _t47_entry("w9:t47short")})
+    _t47_write("w9:t47long", {"w9:t47long": _t47_entry(None),
+                              "w9:t47lmid": _t47_entry("w9:t47long"),
+                              "w9:t47multi": _t47_entry("w9:t47lmid")})
+    _t47_write("w9:t47oroot", {"w9:t47oroot": _t47_entry(None),
+                               "w9:t47orphan": _t47_entry("w9:t47missing")})
+    _t47_write("w9:t47cya", {"w9:t47cya": _t47_entry("w9:t47cyb"),
+                             "w9:t47cyb": _t47_entry("w9:t47cya")})
+    _t47_corrupt = paths.tree_map_file("w9:t47croot")
+    _t47_corrupt.parent.mkdir(parents=True, exist_ok=True)
+    _t47_corrupt.write_text("{not json")
+    check("treelife 47a resolve_root: no-map/grandchild/longest-chain/broken->declared/cycle/corrupt",
+          paths.resolve_root("") == ""
+          and paths.resolve_root("w9:t47none") == "w9:t47none"
+          and paths.resolve_root("w9:t47leaf") == "w9:t47root"
+          and paths.resolve_root("w9:t47multi") == "w9:t47long"
+          and paths.resolve_root("w9:t47orphan") == "w9:t47oroot"
+          and paths.resolve_root("w9:t47cya") == "w9:t47cyb"
+          and paths.read_tree_map_file(_t47_corrupt) is None
+          and paths.resolve_root("w9:t47c-specific") == "w9:t47c-specific",
+          f"leaf={paths.resolve_root('w9:t47leaf')!r} multi={paths.resolve_root('w9:t47multi')!r} "
+          f"orphan={paths.resolve_root('w9:t47orphan')!r} cycle={paths.resolve_root('w9:t47cya')!r}")
+
+    # (b) read_allow: root-with-map root-first; non-root arg legacy verbatim;
+    #     missing legacy []; corrupt map -> legacy.
+    _t47_write("w9:t47rootb", {"w9:t47rootb": _t47_entry(None),
+                               "w9:t47achild": _t47_entry("w9:t47rootb"),
+                               "w9:t47zchild": _t47_entry("w9:t47rootb")})
+    paths.list_file("w9:t47leafb").write_text("\n w9:t47x \n\nw9:t47y\n")
+    _t47_corrupt.parent.mkdir(parents=True, exist_ok=True)
+    paths.list_file("w9:t47croot").write_text("w9:t47leg\n")
+    _t47_write("w9:t47emptyroot", {})
+    paths.list_file("w9:t47emptyroot").write_text("w9:t47legempty\n")
+    _t47_write("w9:t47strroot", {"w9:t47strroot": "oops",
+                                 "w9:t47strkid": _t47_entry("w9:t47strroot")})
+    paths.list_file("w9:t47strroot").write_text("w9:t47legstr\n")
+    check("treelife 47b read_allow: root-first keys; non-root legacy verbatim; corrupt->legacy; empty/str panes->legacy",
+          paths.read_allow("w9:t47rootb") == ["w9:t47rootb", "w9:t47achild", "w9:t47zchild"]
+          and paths.read_allow("w9:t47leafb") == ["w9:t47x", "w9:t47y"]
+          and paths.legacy_allow("w9:t47leafb") == ["w9:t47x", "w9:t47y"]
+          and paths.read_allow("w9:t47missingpane") == []
+          and paths.read_allow("w9:t47croot") == ["w9:t47leg"]
+          and paths.read_allow("w9:t47emptyroot") == ["w9:t47legempty"]
+          and paths.read_allow("w9:t47strroot") == ["w9:t47legstr"],
+          f"root={paths.read_allow('w9:t47rootb')} leaf={paths.read_allow('w9:t47leafb')} "
+          f"corrupt={paths.read_allow('w9:t47croot')} empty={paths.read_allow('w9:t47emptyroot')} "
+          f"str={paths.read_allow('w9:t47strroot')}")
+
+    # (c) record_tree_spawn: root-created exact schema; non-root spawner
+    #     writes only the root map; existing workspace preserved.
+    _t47_croot_ret = paths.record_tree_spawn("w9:t47sroot", "w9:t47schild", "worker-t47",
+                                             "worker", "t47slug", "ws-tree47")
+    _t47_cdata = paths.read_tree_map("w9:t47sroot")
+    _t47_croot2_ret = paths.record_tree_spawn("w9:t47schild", "w9:t47sgrand", "worker-t47g",
+                                              "reviewer", "t47gslug", "ws-other47")
+    _t47_cdata2 = paths.read_tree_map("w9:t47sroot")
+    _t47_write("w9:t47wroot", {"w9:t47wroot": _t47_entry(None)}, workspace="")
+    paths.record_tree_spawn("w9:t47wroot", "w9:t47wchild", "worker-t47w", "worker", "t47wslug", "ws-fill47")
+    _t47_wdata = paths.read_tree_map("w9:t47wroot")
+    check("treelife 47c record_tree_spawn: root schema, non-root->root map only, workspace preserved/filled",
+          _t47_croot_ret == "w9:t47sroot"
+          and _t47_cdata == {"root": "w9:t47sroot", "workspace": "ws-tree47", "panes": {
+              "w9:t47sroot": {"name": "", "parent": None, "role": "", "slug": ""},
+              "w9:t47schild": {"name": "worker-t47", "parent": "w9:t47sroot",
+                               "role": "worker", "slug": "t47slug"}}}
+          and _t47_croot2_ret == "w9:t47sroot"
+          and _t47_cdata2 is not None and _t47_cdata2.get("workspace") == "ws-tree47"
+          and (_t47_cdata2 or {}).get("panes", {}).get("w9:t47sgrand") == {
+              "name": "worker-t47g", "parent": "w9:t47schild", "role": "reviewer", "slug": "t47gslug"}
+          and not paths.tree_map_file("w9:t47schild").exists()
+          and (_t47_wdata or {}).get("workspace") == "ws-fill47",
+          f"data={_t47_cdata} data2={_t47_cdata2} w={_t47_wdata}")
+
+    # (d) remove_tree_panes: non-root rewrite, root deletion, absent no-op,
+    #     corrupt untouched.
+    _t47_write("w9:t47droot", {"w9:t47droot": _t47_entry(None),
+                               "w9:t47dc1": _t47_entry("w9:t47droot"),
+                               "w9:t47dc2": _t47_entry("w9:t47droot")})
+    _t47_dfile = paths.tree_map_file("w9:t47droot")
+    _t47_r1 = paths.remove_tree_panes(["w9:t47dc1"])
+    _t47_after = paths.read_tree_map_file(_t47_dfile)
+    _t47_r2 = paths.remove_tree_panes(["w9:t47absent"])
+    _t47_r3 = paths.remove_tree_panes(["w9:t47droot"])
+    _t47_write("w9:t47dkeep", {"w9:t47dkeep": _t47_entry(None),
+                               "w9:t47dkid": _t47_entry("w9:t47dkeep")})
+    _t47_keep_before = paths.tree_map_file("w9:t47dkeep").read_text()
+    _t47_r4 = paths.remove_tree_panes(["w9:t47absent2"])
+    _t47_corrupt_bytes = _t47_corrupt.read_bytes()
+    _t47_r5 = paths.remove_tree_panes(["w9:t47dcorruptpane"])
+    _t47_write("w9:t47dnoroot", {"w9:t47dnkid": _t47_entry("w9:t47dnoroot"),
+                                 "w9:t47dnkid2": _t47_entry("w9:t47dnoroot")})
+    _t47_r6 = paths.remove_tree_panes(["w9:t47dnkid"])
+    _t47_noroot_after = paths.read_tree_map_file(paths.tree_map_file("w9:t47dnoroot"))
+    _t47_write("w9:t47dabsroot", {"w9:t47dabs1": _t47_entry("w9:t47dabsroot"),
+                                 "w9:t47dabs2": _t47_entry("w9:t47dabsroot")})
+    _t47_r7 = paths.remove_tree_panes(["w9:t47dabsroot"])
+    _t47_write("w9:t47dsingle", {"w9:t47dsinglekid": _t47_entry("w9:t47dsingle")})
+    _t47_r8 = paths.remove_tree_panes(["w9:t47dsinglekid"])
+    check("treelife 47d remove_tree_panes: rewrite/root-deletes/absent-noop/corrupt-untouched/no-root-entry-child-only/absent-root-delete/empty-remaining-unlink",
+          _t47_r1 == [] and _t47_after is not None
+          and sorted(_t47_after["panes"]) == ["w9:t47dc2", "w9:t47droot"]
+          and _t47_r2 == [] and _t47_r3 == ["w9:t47droot"] and not _t47_dfile.exists()
+          and _t47_r4 == [] and paths.tree_map_file("w9:t47dkeep").read_text() == _t47_keep_before
+          and _t47_r5 == [] and _t47_corrupt.read_bytes() == _t47_corrupt_bytes
+          and _t47_r6 == [] and _t47_noroot_after is not None
+          and sorted(_t47_noroot_after["panes"]) == ["w9:t47dnkid2"]
+          and _t47_r7 == ["w9:t47dabsroot"] and not paths.tree_map_file("w9:t47dabsroot").exists()
+          and _t47_r8 == [] and not paths.tree_map_file("w9:t47dsingle").exists(),
+          f"r1={_t47_r1} after={_t47_after} r3={_t47_r3} r5={_t47_r5} r6={_t47_r6} noroot={_t47_noroot_after} r7={_t47_r7} r8={_t47_r8}")
+
+    # (e) ensure_watcher non-root: resolve->root, every pid/log/dead call
+    #     keyed root, Popen --pane root + tree workspace, suffix strings.
+    _t47e_real = _cap((paths, "TMP"), (paths, "read_pid"), (paths, "pid_alive"),
+                      (paths, "_pid_is_our_watcher"), (paths, "watcher_log_file"),
+                      (paths, "dead_file"), (paths, "pid_file"), (paths, "self_ws"),
+                      (paths, "resolve_root"), (paths, "read_tree_map"),
+                      (fcntl, "flock"), (subprocess, "Popen"), (time, "sleep"))
+    _t47e_real_flock = next(v for _m, _n, v in _t47e_real if _n == "flock")
+    _t47e_tmp = paths.TMP / "selftest-t47e-tmp"
+    shutil.rmtree(_t47e_tmp, ignore_errors=True)
+    _t47e_tmp.mkdir(parents=True, exist_ok=True)
+    _t47e_rec: dict = {"resolve": [], "read_pid": [], "log": [], "dead": [], "pidfile": [],
+                       "tree": [], "popen": [], "sleep": [], "our_check": []}
+    _t47e_state = {"pid": None, "alive": False, "our": False}
+
+    def _t47e_flock(fd, op):
+        return _t47e_real_flock(fd, op)
+
+    class _T47eChild:
+        pid = 999002
+
+    def _t47e_popen(cmd, **_kw):
+        _t47e_rec["popen"].append(list(cmd))
+        return _T47eChild()
+
+    def _t47e_sleep(seconds):
+        _t47e_rec["sleep"].append(seconds)
+
+    try:
+        _set([(paths, "TMP", _t47e_tmp),
+              (paths, "resolve_root", lambda pane: _t47e_rec["resolve"].append(pane) or "w9:t47eroot"),
+              (paths, "read_pid", lambda pane: _t47e_rec["read_pid"].append(pane) or _t47e_state["pid"]),
+              (paths, "pid_alive", lambda pid: _t47e_state["alive"]),
+              (paths, "_pid_is_our_watcher", lambda pid, pane: _t47e_rec["our_check"].append((pid, pane)) or _t47e_state["our"]),
+              (paths, "watcher_log_file", lambda pane: _t47e_rec["log"].append(pane) or (_t47e_tmp / "watcher.log")),
+              (paths, "dead_file", lambda pane: _t47e_rec["dead"].append(pane) or (_t47e_tmp / "watcher.dead")),
+              (paths, "pid_file", lambda pane: _t47e_rec["pidfile"].append(pane) or (_t47e_tmp / "watcher.pid")),
+              (paths, "self_ws", lambda: "ws-caller47"),
+              (paths, "read_tree_map", lambda root: _t47e_rec["tree"].append(root) or {
+                  "root": root, "workspace": "ws-tree47e", "panes": {}}),
+              (fcntl, "flock", _t47e_flock), (subprocess, "Popen", _t47e_popen),
+              (time, "sleep", _t47e_sleep)])
+        _t47e_started = spawn.ensure_watcher("w9:t47eleaf")
+        _t47e_cmd = _t47e_rec["popen"][0] if _t47e_rec["popen"] else []
+        _t47e_started_rec = {k: list(v) for k, v in _t47e_rec.items()}
+        for _k in _t47e_rec:
+            _t47e_rec[_k] = []
+        _t47e_state.update(pid=999002, alive=True, our=True)
+        _t47e_running = spawn.ensure_watcher("w9:t47eleaf")
+    finally:
+        _uncap(_t47e_real)
+        shutil.rmtree(_t47e_tmp, ignore_errors=True)
+    check("treelife 47e ensure non-root: root-keyed calls, tree workspace, started/running suffix",
+          _t47e_started == "watcher started (pid 999002) for root w9:t47eroot"
+          and _t47e_started_rec["resolve"] == ["w9:t47eleaf"]
+          and _t47e_started_rec["read_pid"] == ["w9:t47eroot"]
+          and _t47e_started_rec["log"] == ["w9:t47eroot"]
+          and _t47e_started_rec["dead"] == ["w9:t47eroot"]
+          and _t47e_started_rec["pidfile"] == ["w9:t47eroot"]
+          and _t47e_started_rec["tree"] == ["w9:t47eroot"]
+          and "--pane" in _t47e_cmd and _t47e_cmd[_t47e_cmd.index("--pane") + 1] == "w9:t47eroot"
+          and "--workspace" in _t47e_cmd and _t47e_cmd[_t47e_cmd.index("--workspace") + 1] == "ws-tree47e"
+          and _t47e_running == "watcher running (pid 999002) for root w9:t47eroot"
+          and _t47e_rec["popen"] == []
+          and _t47e_rec["our_check"] == [(999002, "w9:t47eroot")],
+          f"started={_t47e_started!r} cmd={_t47e_cmd} rec={_t47e_started_rec} running={_t47e_running!r}")
+
+    # (f) cli watch intercept: non-root restart ensures root once via cli
+    #     (cmd_watch never called); root restart falls through; non-root
+    #     stop (incl. both flags) refuses with rc1 and no ensure.
+    _t47f_real = _cap((paths, "refuse_leaf"), (paths, "resolve_root"), (paths, "_tail_lines"),
+                      (paths, "self_pane"), (spawn, "ensure_watcher"), (watcher_mod, "cmd_watch"))
+    _t47f_rec: dict = {"refuse": [], "ensure": [], "cmd": [], "tail": []}
+    _t47f_env = {"pane": ""}
+    _t47f_rootmap = {"w9:t47fleaf": "w9:t47froot", "w9:t47froot": "w9:t47froot"}
+
+    def _t47f_tail(path, count=200):
+        _t47f_rec["tail"].append((path, count))
+        return ["tail-line-1", "tail-line-2"]
+
+    def _t47f_reset():
+        for _k in _t47f_rec:
+            _t47f_rec[_k] = []
+
+    try:
+        _set([(paths, "refuse_leaf", lambda action: _t47f_rec["refuse"].append(action) or None),
+              (paths, "resolve_root", lambda pane: _t47f_rootmap.get(pane, pane)),
+              (paths, "self_pane", lambda: _t47f_env["pane"]),
+              (paths, "_tail_lines", _t47f_tail),
+              (spawn, "ensure_watcher", lambda pane: _t47f_rec["ensure"].append(pane)
+               or "watcher started (pid 999004) for root w9:t47froot"),
+              (watcher_mod, "cmd_watch", lambda args: _t47f_rec["cmd"].append(args) or 0)])
+        _t47f_reset()
+        _f1_rc, _f1_out = _capout(lambda: cli.main(["watch", "--restart", "--pane", "w9:t47fleaf"]))
+        _f1 = (_f1_rc == 0 and _t47f_rec["ensure"] == ["w9:t47fleaf"] and _t47f_rec["cmd"] == []
+               and "watcher started (pid 999004) for root w9:t47froot" in _f1_out
+               and "tail-line-1" in _f1_out and "tail-line-2" in _f1_out
+               and _t47f_rec["tail"] and _t47f_rec["tail"][0][1] == 4
+               and _t47f_rec["refuse"] == ["run the watcher"])
+        _t47f_reset()
+        _f2_rc, _f2_out = _capout(lambda: cli.main(["watch", "--restart", "--pane", "w9:t47froot"]))
+        _f2 = (_f2_rc == 0 and len(_t47f_rec["cmd"]) == 1 and _t47f_rec["ensure"] == []
+               and _t47f_rec["refuse"] == ["run the watcher"])
+        _t47f_reset()
+        _f3_rc, _f3_out = _capout(lambda: cli.main(["watch", "--stop", "--pane", "w9:t47fleaf"]))
+        _f3_text = "watch --stop from non-root w9:t47fleaf does not stop the tree watcher for root w9:t47froot"
+        _f3 = (_f3_rc == 1 and _f3_out.strip() == _f3_text
+               and _t47f_rec["ensure"] == [] and _t47f_rec["cmd"] == [])
+        _t47f_reset()
+        _f4_rc, _f4_out = _capout(lambda: cli.main(
+            ["watch", "--stop", "--restart", "--pane", "w9:t47fleaf"]))
+        _f4 = (_f4_rc == 1 and _f4_out.strip() == _f3_text
+               and _t47f_rec["ensure"] == [] and _t47f_rec["cmd"] == [])
+        _t47f_reset()
+        _t47f_env["pane"] = "w9:t47fleaf"
+        _f5_rc, _f5_out = _capout(lambda: cli.main(["watch", "--stop", "--pane", "w9:t47froot"]))
+        _f5 = (_f5_rc == 1 and _f5_out.strip() == _f3_text
+               and _t47f_rec["ensure"] == [] and _t47f_rec["cmd"] == [])
+        _t47f_env["pane"] = ""
+    finally:
+        _uncap(_t47f_real)
+    check("treelife 47f cli intercept: non-root restart ensure+tail rc0; root falls through; non-root stop rc1; env-leaf stop --pane root rc1",
+          _f1 and _f2 and _f3 and _f4 and _f5,
+          f"f1={_f1} f2={_f2} f3={_f3} f4={_f4} f5={_f5} out1={_f1_out!r} out3={_f3_out!r} out5={_f5_out!r}")
+
+    # (g) doctor/status non-root: root resolved once, pid/dead/allow keyed
+    #     root, foreman FAIL / worker WARN exact Q7 label, status restart hint.
+    _t47g_rec: dict = {"resolve": [], "read_pid": [], "dead": [], "allow": []}
+    _t47g_state = {"pid": None, "dead": None, "alive": False}
+    _t47g_label = ("watcher pid for w9:pSelf (root w9:t47groot) (none) "
+                   "-> orq watch --restart --pane w9:t47groot")
+    _t47g_dead_line = "watcher dead since 2026-01-01T00:00:00Z: boom"
+    _t47g_dead_label = f"{_t47g_dead_line} -> orq watch --restart --pane w9:t47groot"
+    _t47g_saved = _doctor_stubs("foreman")
+    try:
+        _t47g_saved2 = _set([
+            (paths, "resolve_root", lambda pane: _t47g_rec["resolve"].append(pane) or "w9:t47groot"),
+            (paths, "read_pid", lambda pane: _t47g_rec["read_pid"].append(pane) or _t47g_state["pid"]),
+            (paths, "watcher_dead", lambda pane: _t47g_rec["dead"].append(pane) or _t47g_state["dead"]),
+            (paths, "pid_alive", lambda pid: _t47g_state["alive"]),
+            (paths, "read_allow", lambda pane: _t47g_rec["allow"].append(pane) or []),
+        ])
+        try:
+            _t47g_fore_rc, _t47g_fore = _capout(lambda: status_doctor.cmd_doctor(None))
+            paths.caller_role = lambda: "worker"
+            _t47g_leaf_rc, _t47g_leaf = _capout(lambda: status_doctor.cmd_doctor(None))
+            paths.caller_role = lambda: "foreman"
+            _t47g_status_rc, _t47g_status = _capout(
+                lambda: status_doctor.cmd_status(argparse.Namespace(slug=None)))
+            _t47g_state["dead"] = _t47g_dead_line
+            _t47g_dead_fore_rc, _t47g_dead_fore = _capout(lambda: status_doctor.cmd_doctor(None))
+            _t47g_dead_status_rc, _t47g_dead_status = _capout(
+                lambda: status_doctor.cmd_status(argparse.Namespace(slug=None)))
+            _t47g_state.update(dead=None, pid=999007, alive=True)
+            _t47g_run_status_rc, _t47g_run_status = _capout(
+                lambda: status_doctor.cmd_status(argparse.Namespace(slug=None)))
+        finally:
+            _uncap(_t47g_saved2)
+    finally:
+        _uncap(_t47g_saved)
+    check("treelife 47g doctor/status non-root: root-keyed pid/dead/allow, FAIL/WARN label, status hint, dead+running suffixes",
+          f"FAIL {_t47g_label}" in _t47g_fore and f"WARN {_t47g_label}" in _t47g_leaf
+          and "watcher: not running  -> orq watch --restart --pane w9:t47groot" in _t47g_status
+          and f"FAIL {_t47g_dead_label}" in _t47g_dead_fore
+          and f"FAIL {_t47g_dead_label}" in _t47g_dead_status
+          and "watcher pid 999007 (running) for root w9:t47groot" in _t47g_run_status
+          and _t47g_rec["resolve"] and all(p == "w9:pSelf" for p in _t47g_rec["resolve"])
+          and _t47g_rec["read_pid"] and all(p == "w9:t47groot" for p in _t47g_rec["read_pid"])
+          and _t47g_rec["dead"] and all(p == "w9:t47groot" for p in _t47g_rec["dead"])
+          and _t47g_rec["allow"] and all(p == "w9:t47groot" for p in _t47g_rec["allow"]),
+          f"resolve={_t47g_rec['resolve']} pid={_t47g_rec['read_pid']} dead={_t47g_rec['dead']} "
+          f"allow={_t47g_rec['allow']} dead_fore={_t47g_dead_fore.strip().splitlines()[-2:] if _t47g_dead_fore.strip() else []} "
+          f"run_status={_t47g_run_status.strip().splitlines()[:3] if _t47g_run_status.strip() else []}")
+
+    # (h) prune tree pass: dead entries removed, dead-root map deleted +
+    #     stop once, self-root kept though not live; dry-run counts only.
+    _t47h_real = _cap((paths, "refuse_leaf"), (prune, "live_session_ids"), (prune, "session_roots"),
+                      (prune, "list_sessions"), (paths, "agent_rows"), (paths, "self_pane"),
+                      (paths, "self_ws"), (paths, "snapshot_agents"), (paths, "delete_session"),
+                      (registry, "load_registry"), (registry, "registry_update"),
+                      (paths, "stop_watcher"), (paths, "TMP"), (paths, "LEGACY"))
+    _t47h_tmp = paths.TMP / "selftest-t47h-tmp"
+    shutil.rmtree(_t47h_tmp, ignore_errors=True)
+    _t47h_tmp.mkdir(parents=True, exist_ok=True)
+    _t47h_live = {"w9:t47hrootA", "w9:t47hgood"}
+    _t47h_stop: list = []
+
+    def _t47h_write(root, panes):
+        paths.write_tree_map(root, {"root": root, "workspace": "ws47h", "panes": panes})
+
+    try:
+        _set([(paths, "refuse_leaf", lambda *_a, **_k: None),
+              (prune, "live_session_ids", lambda: set()), (prune, "session_roots", lambda: []),
+              (prune, "list_sessions", lambda *_a, **_k: []),
+              (paths, "agent_rows", lambda *a, **_k: []),
+              (paths, "self_pane", lambda: "w9:t47hself"), (paths, "self_ws", lambda: ""),
+              (paths, "snapshot_agents", lambda: [
+                  {"pane_id": p} for p in sorted(_t47h_live)]),
+              (paths, "delete_session", lambda s: True),
+              (registry, "load_registry", lambda: {}),
+              (registry, "registry_update", lambda _mut: []),
+              (paths, "stop_watcher", lambda pane: _t47h_stop.append(pane) or None),
+              (paths, "TMP", _t47h_tmp), (paths, "LEGACY", _t47h_tmp)])
+        _t47h_write("w9:t47hrootA", {"w9:t47hrootA": _t47_entry(None),
+                                     "w9:t47hgood": _t47_entry("w9:t47hrootA"),
+                                     "w9:t47hdead1": _t47_entry("w9:t47hrootA")})
+        _t47h_write("w9:t47hrootB", {"w9:t47hrootB": _t47_entry(None),
+                                     "w9:t47hkid1": _t47_entry("w9:t47hrootB"),
+                                     "w9:t47hkid2": _t47_entry("w9:t47hrootB")})
+        _t47h_write("w9:t47hself", {"w9:t47hself": _t47_entry(None),
+                                    "w9:t47hdeadkid": _t47_entry("w9:t47hself")})
+        _t47h_write("w9:t47hrootC", {"w9:t47hkid3": _t47_entry("w9:t47hrootC"),
+                                     "w9:t47hkid4": _t47_entry("w9:t47hrootC")})
+        _t47h_dry_rc, _t47h_dry = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        _t47h_dry_ok = (_t47h_dry_rc == 0 and "watch-list entries for dead panes: 7" in _t47h_dry
+                        and sorted((paths.read_tree_map("w9:t47hrootA") or {}).get("panes", {}))
+                        == ["w9:t47hdead1", "w9:t47hgood", "w9:t47hrootA"]
+                        and paths.tree_map_file("w9:t47hrootB").exists()
+                        and paths.tree_map_file("w9:t47hrootC").exists()
+                        and _t47h_stop == [])
+        _t47h_apply_rc, _t47h_apply = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        _t47h_a = paths.read_tree_map("w9:t47hrootA")
+        _t47h_c = paths.read_tree_map("w9:t47hself")
+        _t47h_apply_ok = (_t47h_apply_rc == 0 and "pruned 7 pane id(s)" in _t47h_apply
+                          and sorted((_t47h_a or {}).get("panes", {})) == ["w9:t47hgood", "w9:t47hrootA"]
+                          and not paths.tree_map_file("w9:t47hrootB").exists()
+                          and not paths.tree_map_file("w9:t47hrootC").exists()
+                          and sorted((_t47h_c or {}).get("panes", {})) == ["w9:t47hself"]
+                          and _t47h_stop == ["w9:t47hrootB", "w9:t47hrootC"])
+        _t47h_dry_n = re.search(r"watch-list entries for dead panes: (\d+)", _t47h_dry)
+        _t47h_apply_n = re.search(r"pruned (\d+) pane id", _t47h_apply)
+        _t47h_counts_match = bool(_t47h_dry_n and _t47h_apply_n
+                                  and _t47h_dry_n.group(1) == _t47h_apply_n.group(1) == "7")
+    finally:
+        _uncap(_t47h_real)
+        shutil.rmtree(_t47h_tmp, ignore_errors=True)
+    check("treelife 47h prune tree: dry counts only; apply removes dead, deletes dead-root+stop incl absent-root-entry, keeps self-root; dry==apply count",
+          _t47h_dry_ok and _t47h_apply_ok and _t47h_counts_match,
+          f"dry_ok={_t47h_dry_ok} dry_tail={_t47h_dry.strip().splitlines()[-3:] if _t47h_dry.strip() else []} "
+          f"apply_ok={_t47h_apply_ok} stop={_t47h_stop} apply_tail={_t47h_apply.strip().splitlines()[-3:] if _t47h_apply.strip() else []}")
+
+    # (i) stop_watcher: no pid -> None (returns before unlink, file kept);
+    #     foreign/dead/kill-raises -> None+unlink; alive-after-SIGTERM -> None,
+    #     file kept; verified -> [(pid, SIGTERM)], flips dead, unlink, returns pid.
+    _t47_stop_real = _cap((paths, "read_pid"), (paths, "pid_alive"),
+                          (paths, "_pid_is_our_watcher"), (os, "kill"), (time, "sleep"))
+    _t47_stop = {"pid": None, "alive": False, "our": False, "sig": [],
+                 "raise_lookup": False, "stay_alive": False}
+
+    def _t47_kill(pid, sig):
+        _t47_stop["sig"].append((pid, sig))
+        if _t47_stop["raise_lookup"]:
+            raise ProcessLookupError(pid)
+        if sig == signal.SIGTERM and not _t47_stop["stay_alive"]:
+            _t47_stop["alive"] = False
+
+    _t47_pid_path = paths.pid_file("w9:t47stop")
+
+    def _t47_seed(pid_value):
+        _t47_pid_path.parent.mkdir(parents=True, exist_ok=True)
+        _t47_pid_path.write_text(str(pid_value))
+        _t47_stop["sig"] = []
+
+    try:
+        _set([(paths, "read_pid", lambda pane: _t47_stop["pid"]),
+              (paths, "pid_alive", lambda pid: _t47_stop["alive"]),
+              (paths, "_pid_is_our_watcher", lambda pid, pane: _t47_stop["our"]),
+              (os, "kill", _t47_kill), (time, "sleep", lambda *_a, **_k: None)])
+        _t47_seed(424240)
+        _t47_stop.update(pid=None, alive=False, our=False, raise_lookup=False, stay_alive=False)
+        _i_nopid = paths.stop_watcher("w9:t47stop")
+        _i_nopid_sig = list(_t47_stop["sig"])
+        _i_nopid_kept = _t47_pid_path.exists()
+        _t47_seed(424242)
+        _t47_stop.update(pid=424242, alive=True, our=False, raise_lookup=False, stay_alive=False)
+        _i_foreign = paths.stop_watcher("w9:t47stop")
+        _i_foreign_sig = list(_t47_stop["sig"])
+        _i_foreign_gone = not _t47_pid_path.exists()
+        _t47_seed(424243)
+        _t47_stop.update(pid=424243, alive=False, our=True, raise_lookup=False, stay_alive=False)
+        _i_dead = paths.stop_watcher("w9:t47stop")
+        _i_dead_sig = list(_t47_stop["sig"])
+        _i_dead_gone = not _t47_pid_path.exists()
+        _t47_seed(424245)
+        _t47_stop.update(pid=424245, alive=True, our=True, raise_lookup=True, stay_alive=False)
+        _i_lookup = paths.stop_watcher("w9:t47stop")
+        _i_lookup_sig = list(_t47_stop["sig"])
+        _i_lookup_gone = not _t47_pid_path.exists()
+        _t47_seed(424246)
+        _t47_stop.update(pid=424246, alive=True, our=True, raise_lookup=False, stay_alive=True)
+        _i_stay = paths.stop_watcher("w9:t47stop")
+        _i_stay_sig = list(_t47_stop["sig"])
+        _i_stay_kept = _t47_pid_path.exists()
+        _t47_seed(424244)
+        _t47_stop.update(pid=424244, alive=True, our=True, raise_lookup=False, stay_alive=False)
+        _i_ok = paths.stop_watcher("w9:t47stop")
+        _i_ok_sig = list(_t47_stop["sig"])
+        _i_ok_gone = not _t47_pid_path.exists()
+    finally:
+        _uncap(_t47_stop_real)
+    check("treelife 47i stop_watcher: nopid None kept; foreign/dead/lookup None+unlink; stay-alive None kept; verified SIGTERM+pid",
+          _i_nopid is None and _i_nopid_sig == [] and _i_nopid_kept
+          and _i_foreign is None and _i_foreign_sig == [] and _i_foreign_gone
+          and _i_dead is None and _i_dead_sig == [] and _i_dead_gone
+          and _i_lookup is None and _i_lookup_sig == [(424245, signal.SIGTERM)] and _i_lookup_gone
+          and _i_stay is None and _i_stay_sig == [(424246, signal.SIGTERM)] and _i_stay_kept
+          and _i_ok == 424244 and _i_ok_sig == [(424244, signal.SIGTERM)] and _i_ok_gone,
+          f"foreign={_i_foreign}/{_i_foreign_sig} dead={_i_dead}/{_i_dead_sig} "
+          f"lookup={_i_lookup}/{_i_lookup_sig} stay={_i_stay}/{_i_stay_sig} ok={_i_ok}/{_i_ok_sig}")
+    _t47_pid_path.unlink(missing_ok=True)
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

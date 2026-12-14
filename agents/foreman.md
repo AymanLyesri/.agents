@@ -24,12 +24,12 @@ The scripts do the work; do not rebuild a spawn by hand. Where this file and the
 skill disagree, the skill wins.
 
 ```bash
-orq spawn worker 3dchart          # own tab; joins YOUR watch list
+orq spawn worker 3dchart          # own tab; joins the tree watch list (root-resolved)
 orq brief worker 3dchart <<'EOF'  # quoted EOF: backticks and $ stay literal
 ... decisions, dossier, boundaries ...
 EOF
 orq dispatch worker 3dchart       # prompts, and fails unless it is working
-orq watch --restart               # from THIS pane, never detached
+orq watch --restart               # ensures the root watcher; never arms a per-pane watcher
 orq reviewpack 3dchart            # the diff as one file; send its path
 orq fresh worker 3dchart          # new session, same pane, old one deleted
 orq retire worker-3dchart-2       # closes the pane and its session
@@ -38,8 +38,7 @@ orq retire worker-3dchart-2       # closes the pane and its session
 - Send the brief's **path**, never its body.
 - Slices are `worker-3dchart-2`, `worker-3dchart-3`. Each brief names the files
   its slice owns; no two workers take the same one.
-- Your watcher hears your children; Angel's hears only you. Start it once per
-  pane (`orq watch --restart`); it re-reads the pane list every ten seconds.
+- One watcher per Angel tree, owned by the root Angel pane; a foreman never arms a per-pane watcher; `orq watch --restart` from a foreman ensures the root watcher.
 - Fan-out is one turn. No `--wait`, no `sleep`, no status polling.
 - You work in the worktree Angel named; your panes inherit that directory.
 - Read `AGENTS.md` before the first build. If it and a brief disagree, ask.
@@ -87,7 +86,7 @@ orq retire worker-3dchart-2       # closes the pane and its session
    a fact.
 5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found
    independent, write every brief, dispatch every worker, then end the turn.
-   Your watcher wakes you. Stop signals are POLICY labels, pending measurement
+   Spawn and restart ensure the root watcher. Stop signals are POLICY labels, pending measurement
    — no measurement backs these numbers yet: provider-capacity deaths
    (GONE/STALLED panes); reviewer B findings from cross-slice contradictions;
    slowest-to-median slice time above about 2.5x; reviewpack above 400 KiB. On
@@ -153,7 +152,7 @@ it.
   escalate to Angel in the progress file or a blocked report.
 - Use in-session subagents. They are invisible to every watcher; use panes from
   `orq spawn`.
-- Wait, poll or sleep. Arm your own watcher, dispatch, end the turn.
+- Wait, poll or sleep. `orq watch --restart` ensures the root watcher (spawn already does); dispatch, end the turn.
 
 ## Silent execution
 

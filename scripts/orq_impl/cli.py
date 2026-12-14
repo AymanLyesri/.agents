@@ -124,6 +124,28 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "command", None) == "watch" and getattr(args, "selftest", False):
             from .selftest import selftest
             return selftest()
+        if (getattr(args, "command", None) == "watch"
+                and (getattr(args, "restart", False) or getattr(args, "stop", False))):
+            paths.refuse_leaf("run the watcher")
+            _pane = args.pane or paths.require_pane()
+            _root = paths.resolve_root(_pane)
+            if args.stop:
+                _caller = paths.self_pane()
+                if _caller:
+                    _caller_root = paths.resolve_root(_caller)
+                    if _caller_root != _caller:
+                        print(f"watch --stop from non-root {_caller} does not stop the tree watcher for root {_caller_root}")
+                        return 1
+            if _root != _pane and args.stop:
+                print(f"watch --stop from non-root {_pane} does not stop the tree watcher for root {_root}")
+                return 1
+            if _root != _pane:
+                print(spawn.ensure_watcher(_pane))
+                try:
+                    print("\n".join(paths._tail_lines(paths.LOG, 4)))
+                except OSError:
+                    print("(no log yet)")
+                return 0
         return args.func(args)
     except paths.OrqError as error:
         print(f"orq: {error}", file=sys.stderr)

@@ -189,20 +189,27 @@ def cmd_status(_args) -> int:
     pane = paths.self_pane()
     ws = paths.self_ws()
     print(f"pane {pane or '-'}  workspace {ws or '-'}")
-    pid = paths.read_pid(pane) if pane else None
-    dead_line = paths.watcher_dead(pane) if pane else None
+    root = paths.resolve_root(pane) if pane else ""
+    pid = paths.read_pid(root) if pane else None
+    dead_line = paths.watcher_dead(root) if pane else None
     if dead_line:
-        print(f"FAIL {dead_line}")
+        suffix = "" if root == pane else f" -> orq watch --restart --pane {root}"
+        print(f"FAIL {dead_line}{suffix}")
     elif pid and paths.pid_alive(pid):
-        print(f"watcher pid {pid} (running)")
-    else:
+        if root == pane:
+            print(f"watcher pid {pid} (running)")
+        else:
+            print(f"watcher pid {pid} (running) for root {root}")
+    elif root == pane:
         print("watcher: not running  -> orq watch --restart")
+    else:
+        print(f"watcher: not running  -> orq watch --restart --pane {root}")
 
     # Single snapshot: fetch once unscoped, partition locally by workspace.
     all_rows = [row for row in paths.agent_rows() if isinstance(row, dict)]
     rows = [row for row in all_rows if not ws or row.get("workspace_id") == ws]
     others = [row for row in all_rows if ws and row.get("workspace_id") != ws]
-    listed = set(paths.read_allow(pane)) if pane else set()
+    listed = set(paths.read_allow(root)) if pane else set()
     reg = registry.load_registry()
     if not isinstance(reg, dict):
         print(f"warning: registry is not an object ({type(reg).__name__}); treating as empty")
@@ -349,13 +356,19 @@ def cmd_doctor(_args) -> int:
         check(False, f"registry: {error}")
 
     if pane:
-        pid = paths.read_pid(pane)
-        dead_line = paths.watcher_dead(pane)
+        root = paths.resolve_root(pane)
+        pid = paths.read_pid(root)
+        dead_line = paths.watcher_dead(root)
         if dead_line:
-            watcher_ok, watcher_label = False, dead_line
+            watcher_label = dead_line if root == pane else f"{dead_line} -> orq watch --restart --pane {root}"
+            watcher_ok = False
         else:
             watcher_ok = bool(pid and paths.pid_alive(pid))
-            watcher_label = f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart"
+            if root == pane:
+                watcher_label = f"watcher pid for {pane} ({pid or 'none'}) -> orq watch --restart"
+            else:
+                watcher_label = (f"watcher pid for {pane} (root {root}) ({pid or 'none'}) "
+                                 f"-> orq watch --restart --pane {root}")
         try:
             caller = paths.caller_role()
         except (paths.OrqError, subprocess.SubprocessError) as error:
@@ -367,7 +380,7 @@ def cmd_doctor(_args) -> int:
             check(watcher_ok, watcher_label)
         else:
             warn(watcher_ok, watcher_label)
-        allow = paths.read_allow(pane)
+        allow = paths.read_allow(root)
         try:
             live_panes = {row["pane_id"] for row in paths.agent_rows()}
         except (paths.OrqError, subprocess.SubprocessError) as error:
@@ -376,12 +389,12 @@ def cmd_doctor(_args) -> int:
             dead = [item for item in allow if item not in live_panes]
             warn(not dead, f"watch list has {len(dead)} dead pane(s) (harmless, pruned by retire)")
         try:
-            subscribed = any(f"[{pane}] subscribed to" in line for line in paths._tail_lines(paths.LOG, 200))
+            subscribed = any(f"[{root}] subscribed to" in line for line in paths._tail_lines(paths.LOG, 200))
         except OSError:
             subscribed = False
-        warn(subscribed, f"watcher log has a subscription for {pane} ({paths.LOG})")
-        _dead_n = dead_letter_count(pane)
-        warn(_dead_n == 0, f"dead-letter wakes for {pane}: {_dead_n} (wake-dead.{paths.pane_slug(pane)}.jsonl)")
+        warn(subscribed, f"watcher log has a subscription for {root} ({paths.LOG})")
+        _dead_n = dead_letter_count(root)
+        warn(_dead_n == 0, f"dead-letter wakes for {root}: {_dead_n} (wake-dead.{paths.pane_slug(root)}.jsonl)")
     check(os.access(paths.TMP, os.W_OK), f"{paths.TMP} writable")
 
     failures = [label for ok, label in checks if not ok]

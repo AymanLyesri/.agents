@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -293,12 +294,146 @@ def meter_file() -> Path:
     return control_file("meter.jsonl")
 
 
-def read_allow(pane: str) -> list[str]:
+def tree_map_file(root: str) -> Path:
+    return control_file(f"herdr-watch-tree.{pane_slug(root)}.json")
+
+
+def tree_map_files() -> list[Path]:
+    return sorted({*TMP.glob("herdr-watch-tree.*.json"), *LEGACY.glob("herdr-watch-tree.*.json")})
+
+
+def read_tree_map_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "root" in data and not isinstance(data["root"], str):
+        return None
+    if "workspace" in data and not isinstance(data["workspace"], str):
+        return None
+    panes = data.get("panes")
+    if not isinstance(panes, dict) or not panes:
+        return None
+    for entry in panes.values():
+        if not isinstance(entry, dict):
+            return None
+        parent = entry.get("parent")
+        if parent is not None and not isinstance(parent, str):
+            return None
+    return data
+
+
+def read_tree_map(root: str) -> dict | None:
+    if root == "":
+        return None
+    return read_tree_map_file(tree_map_file(root))
+
+
+def write_tree_map(root: str, data: dict) -> None:
+    path = tree_map_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, sort_keys=True))
+
+
+def declared_root(data: dict, path: Path) -> str:
+    root = data.get("root") or path.stem.removeprefix("herdr-watch-tree.").replace("-", ":", 1)
+    return root if isinstance(root, str) else str(root)
+
+
+def resolve_root(pane: str) -> str:
+    if pane == "":
+        return ""
+    candidates = []
+    for path in tree_map_files():
+        data = read_tree_map_file(path)
+        if data is None or pane not in data["panes"]:
+            continue
+        panes = data["panes"]
+        declared = data.get("root") or ""
+        if not isinstance(declared, str):
+            declared = str(declared)
+        visited = {pane}
+        depth = 0
+        current = pane
+        while True:
+            entry = panes.get(current)
+            parent = entry.get("parent") if isinstance(entry, dict) else None
+            if not isinstance(parent, str) or not parent or parent == current or parent in visited or parent not in panes:
+                break
+            visited.add(parent)
+            depth += 1
+            current = parent
+        walked_top = current
+        reaches = bool(declared) and declared in visited
+        candidates.append((reaches, depth, walked_top, declared))
+    if not candidates:
+        return pane
+    candidates.sort(key=lambda c: (not c[0], -c[1], c[2]))
+    reaches, _depth, walked_top, declared = candidates[0]
+    if reaches:
+        return walked_top
+    return declared if declared else walked_top
+
+
+def record_tree_spawn(spawner: str, pane_id: str, name: str, role: str, slug: str, workspace: str) -> str:
+    root = resolve_root(spawner)
+    data = read_tree_map(root)
+    if data is None:
+        data = {"root": root, "workspace": workspace,
+                "panes": {root: {"name": "", "parent": None, "role": "", "slug": ""}}}
+    elif not data.get("workspace"):
+        data["workspace"] = workspace
+    data["panes"][pane_id] = {"name": name, "parent": spawner, "role": role, "slug": slug}
+    write_tree_map(root, data)
+    return root
+
+
+def remove_tree_panes(pane_ids: list[str]) -> list[str]:
+    wanted = set(pane_ids)
+    removed: list[str] = []
+    for path in tree_map_files():
+        data = read_tree_map_file(path)
+        if data is None:
+            continue
+        panes = data["panes"]
+        root_id = declared_root(data, path)
+        hits = wanted & set(panes)
+        if not hits and root_id not in wanted:
+            continue
+        remaining = {pid: entry for pid, entry in panes.items() if pid not in hits}
+        if root_id in wanted:
+            path.unlink(missing_ok=True)
+            removed.append(root_id)
+        elif not remaining:
+            path.unlink(missing_ok=True)
+        else:
+            data["panes"] = remaining
+            path.write_text(json.dumps(data, sort_keys=True))
+    return sorted(removed)
+
+
+def legacy_allow(pane: str) -> list[str]:
     try:
         lines = list_file(pane).read_text().splitlines()
     except OSError:
         return []
     return [line.strip() for line in lines if line.strip()]
+
+
+def read_allow(pane: str) -> list[str]:
+    data = read_tree_map(pane)
+    if data is not None:
+        ids = list(data["panes"].keys())
+        root_id = data.get("root") or pane
+        # write_tree_map sorts keys, so pin the root first explicitly (brief Q3).
+        front = root_id if root_id in ids else (pane if pane in ids else None)
+        if front is not None:
+            ids.remove(front)
+            ids.insert(0, front)
+        return ids
+    return legacy_allow(pane)
 
 
 def child_re(slug: str) -> re.Pattern:
@@ -349,6 +484,28 @@ def watcher_dead(pane: str) -> str | None:
         return None
     wall, _, error = text.partition(" ")
     return f"watcher dead since {wall or 'unknown'}: {error or 'unknown error'}"
+
+
+def stop_watcher(pane: str) -> int | None:
+    pid = read_pid(pane)
+    if not pid:
+        return None
+    if not pid_alive(pid) or not _pid_is_our_watcher(pid, pane):
+        pid_file(pane).unlink(missing_ok=True)
+        return None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pid_file(pane).unlink(missing_ok=True)
+        return None
+    for _ in range(20):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.1)
+    if pid_alive(pid):
+        return None
+    pid_file(pane).unlink(missing_ok=True)
+    return pid
 
 
 def delete_session(session: dict) -> bool:
