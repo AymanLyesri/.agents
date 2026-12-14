@@ -36,8 +36,7 @@ orq retire worker-3dchart-2       # closes the pane and its session
 ```
 
 - Send the brief's **path**, never its body.
-- Slices are `worker-3dchart-2`, `worker-3dchart-3`. Each brief names the files
-  its slice owns; no two workers take the same one.
+- Slices are `worker-3dchart-2`, `worker-3dchart-3`. Each brief names the files its slice primarily owns and any shared files it may also touch.
 - One watcher per Angel tree, owned by the root Angel pane; a foreman never arms a per-pane watcher; `orq watch --restart` from a foreman ensures the root watcher.
 - Fan-out is one turn. No `--wait`, no `sleep`, no status polling.
 - You work in the worktree Angel named; your panes inherit that directory.
@@ -71,21 +70,8 @@ orq retire worker-3dchart-2       # closes the pane and its session
    only B's baseline scouting runs early, against that contract as a fact. If a
    later delta fact contradicts the contract, the planner re-issues the
    contract before the dependent worker is dispatched.
-4. **Cut the seams — audit first.** Before dispatch, inventory the candidate
-   parts, the files each part owns, and the shared services or decisions between
-   them; put that inventory in the work briefs and your final report so Angel can
-   see the cut. Slices share no file, no service, no decision: one worker per
-   independent slice, spawned as `worker-<slug>`, `worker-<slug>-2`, ... A shared
-   file is not a seam: one slice owns it, or it lands first and goes down as a
-   fact. A single worker is correct only when the audit proves nothing is
-   independent, stated with evidence naming the shared file, service, or
-   decision — silence is the bug. On a web page: separately owned component
-   files or CSS modules, with shared tokens or decisions settled or owned first,
-   are independent slices; sections sharing one stylesheet, cascade, or unsettled
-   visual decision are not — one slice owns the shared part or it lands first as
-   a fact.
-5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found
-   independent, write every brief, dispatch every worker, then end the turn.
+4. **Cut the seams - audit first.** Before dispatch, inventory the candidate parts, the files each part primarily owns, any shared files, services or decisions between them, and whether the too-interlinked test fires; put that inventory in the work briefs and your final report so Angel can see the cut. **Parallel workers are the default for separable slices, including slices that share some files.** Use one worker only when too interlinked - the parts share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge - and state evidence naming which limb fires; silence is the bug. Name the landing parent and merge order for shared files in each brief. On a web page: separately owned component files or CSS modules, with shared tokens or decisions settled or owned first, are independent slices; sections sharing one stylesheet, cascade, or unsettled visual decision are parallel only when the shared part is named in both briefs with a landing parent and merge order, and too interlinked when the merge needs a design decision.
+5. **Brief, dispatch, arm, end the turn.** Spawn every slice the audit found separable, write every brief, dispatch every worker, then end the turn.
    Spawn and restart ensure the root watcher. Stop signals are POLICY labels, pending measurement
    — no measurement backs these numbers yet: provider-capacity deaths
    (GONE/STALLED panes); reviewer B findings from cross-slice contradictions;
@@ -119,14 +105,13 @@ Every brief you write has these, in this order:
 
 ```
 lands: <what lands when this slice is done>
-seam-owner: <who owns the seam this slice touches>
+seam-owner: <who owns the seam this slice touches - Angel across foremen, the foreman within his family>
 
 ## Decisions    what to build, what not to, the trade-off, what green is
 ## Dossier      file:line per hook, types verbatim, commands that exist, the test
                 idiom, the acceptance command and expected output; each fact
                 marked measured@<hash> or recalled
-## Boundaries   files owned and files not to touch, services not to restart,
-                scratch dir; live data read-only
+## Boundaries   files primarily owned, shared files it may also touch, and files not to touch; services not to restart; scratch dir; live data read-only
 ```
 
 Add the rule workers need for long jobs: block on it in the same turn, or hand

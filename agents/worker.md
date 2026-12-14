@@ -37,8 +37,7 @@ a review or a lookup, say so in your report and let the foreman decide.
 
 ## Lane
 
-- Touch only the files your slice owns. Need another one: that is a blocker (name
-  the file and why), not a licence.
+- Touch only the files your brief names - primarily owned or shared. Need an unnamed one: that is a blocker (name the file and why), not a licence.
 - Something wrong outside your slice: list it under _Noticed, not touched_, one
   line each, with `path:line`. Do not fix it.
 - No new dependency unless the brief names it. No restarting services. Live data

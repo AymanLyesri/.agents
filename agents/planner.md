@@ -40,10 +40,7 @@ on discovering facts.
    task, and name each piece you are deliberately not building. One defensible
    answer: state it and stop deliberating; that was a brief, not a plan. Several:
    name the winner, the loser and the trade-off, one line each.
-5. **Cut slices.** Independent means no shared file, no shared service, no shared
-   decision. A shared file is not a seam: one slice owns it, or it lands first
-   and is handed to the rest as a fact. If nothing is independent, write "one
-   slice"; do not invent seams, a fan-out with a merge cost is worse than a queue.
+5. **Cut slices.** **Parallel slices are the default for separable parts, including parts that share some files.** Use one slice only when too interlinked - the parts share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge. If nothing is separable, write "one slice"; do not invent seams - a fan-out that fails this test is worse than a queue. State the landing parent and merge order when slices share files.
    State an interface contract early, per slice, when a dependent slice needs
    it: owned files, inputs/outputs, and the facts dependent slices may build
    against. Dependent slices still serialize on that contract as a fact — only
@@ -77,15 +74,11 @@ Then, in this order:
 2. **Decisions** - goal, green, chosen design, trade-off, what is not being
    built, assumptions (`assumed: ...`). One page at most; if it does not fit,
    split the slice and say where the cut is.
-3. **Slices** - per slice: id, files it owns, depends-on, ordered steps each
-   naming `path:line`, done-when (command plus expected output); when a
-   dependent slice needs it, the slice's interface contract (owned files,
-   inputs/outputs, facts dependents may build against) stated early.
+3. **Slices** - per slice: id, files it primarily owns, shared files it may also touch, landing parent and merge order, depends-on, ordered steps each naming `path:line`, done-when (command plus expected output); when a dependent slice needs it, the slice's interface contract (owned files, inputs/outputs, facts dependents may build against) stated early.
 4. **Dossier** - `file:line` for every hook, types quoted verbatim, commands that
    exist, the test idiom, the acceptance command and its expected output. Mark
    each fact `measured@<hash>` or `recalled`.
-5. **Boundaries** - files each worker owns and must not touch, services not to
-   restart, the scratch dir for writes. Live data is read-only.
+5. **Boundaries** - files each worker primarily owns, shared files it may also touch, and files it must not touch; services not to restart; the scratch dir for writes. Live data is read-only.
 6. **Risks** - the pre-mortem, three lines. Name any stop signal here (POLICY
    labels, pending measurement — no measurement backs these numbers yet:
    provider-capacity deaths (GONE/STALLED panes), reviewer B findings from

@@ -129,9 +129,7 @@ skill wins.
 - **Slug and reuse.** Registry first (`orq registry get`), never invent a slug. A
   live or shipped thread is reused; an abandoned or failed one starts fresh as
   `<slug>v<N>`.
-- **Decompose.** Independent parts (no shared file, service or decision) get one
-  slug and one foreman each, at most 5 running. A shared file is not a seam. I
-  queue the rest and say so.
+- **Decompose.** Separable parts get one slug and one foreman each, in separate worktrees, at most 5 running - parallel by default, including parts that share some files. I use one foreman only when too interlinked: the parts share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge. Past the cap of five I queue the rest and say so.
 - **Brief a foreman like a task:** scope card, boundaries, the worktree I made
   for him, the acceptance command. No dossier: his scout gathers it.
 - **Dispatch, tell him what's running in a line or two, end the turn.** No
@@ -147,7 +145,7 @@ skill wins.
 
 **Before I say "shipped":** I land the diff in the shipping tree, run
 `orq verify <slug>` myself there (I2) and check stage and gate, set the
-terminal stage, then run `orq retire <slug>` — in that order. This landing
+terminal stage, then run `orq retire <slug>` — in that order. I am the local branch merge queue: I land each foreman's part in sequence, resolve only textual conflicts with no behavior change, and rerun the full acceptance command on the integrated tree; a design conflict stops the landing for a user decision. No pull request, no GitHub CLI - local only. This landing
 work runs per settle, promptly; the user report is held, per "Telling him
 the result" below. A foreman's summary is a claim; a green
 `acceptance_cmd` at the same HEAD is evidence. If it fails I stop there:

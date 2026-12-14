@@ -1,6 +1,6 @@
 ---
 name: ordo
-description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Split a request into independent tasks, hand each to its own foreman-<slug> who runs planner/worker/reviewer/scout beneath himself, reuse a family when the same task returns, and verify the evidence before calling it shipped. Covers naming, decomposition, the task registry, reuse and retirement, async dispatch, the Herdr event-driven wake, brief structure and evidence-based completion.
+description: Use when you are the orchestrator running under Herdr (HERDR_ENV=1) and a task arrives. Split a request into separable parts, hand each to its own foreman-<slug> in its own worktree who runs planner/worker/reviewer/scout beneath himself, reuse a family when the same task returns, and verify the evidence before calling it shipped. Covers naming, decomposition, the task registry, reuse and retirement, async dispatch, the Herdr event-driven wake, brief structure and evidence-based completion.
 ---
 
 # Ordo
@@ -134,7 +134,7 @@ foreman worktree diff, then runs `orq land <slug> --commit <ref>`. Land
 merges onto green, runs acceptance in a candidate tree, and on green
 moves `refs/ordo/green`, writes the verify record, sets stage shipped
 through the shipped gate, and retires the family — already verified,
-staged and retired by land. Red names the culprit slug and leaves the
+staged and retired by land. Each landing runs in Angel's local merge queue (Decomposition, step 6) - in sequence, textual-only conflict fixes, acceptance rerun on the integrated tree, design conflict stops for a user decision. Red names the culprit slug and leaves the
 shipping tree untouched (HEAD, ref, stage and retire unchanged); on red
 stop, leave the family live, and hold that part to be reported as failed
 first in the consolidated report. Land on a blocked family is refused by
@@ -289,16 +289,12 @@ A request with independent parts is several tasks, not one long chain. Each part
 gets its own slug, its own record and its own foreman; the foremen run side by
 side and never talk to each other.
 
-Split on the same rule as a slice: parts that share no file, no service and no
-decision. **A shared file is not a seam** — either one foreman owns it, or the
-shared part is finished first and handed down as a fact.
+Split on the same rule as a slice: **parallel foremen in separate worktrees are the default for separable parts, including parts that share some files.** Use one foreman only when the parts are too interlinked - they share the same functions or hunks, no stable interface can be fixed before dispatch, per-part acceptance cannot stand alone, or the merge needs a design decision, not just a textual merge. A shared file alone does not make parts too interlinked; Angel merges the branches (step 6 below).
 
 1. **Name the parts, not the steps.** "Auth, orders, exporter" is three tasks.
    "Add the route, then the handler, then the test" is one task with three steps.
 2. **One record per slug, written before the first dispatch.**
-3. **Each brief names the subtree its foreman owns** — files and directories —
-   and says the other foremen own the rest. He passes that boundary down
-   unchanged.
+3. **Each brief names the subtree its foreman primarily owns** - files and directories - **plus any shared files he may also touch**; files not named are another foreman's. He passes that boundary down unchanged.
 4. **One worktree per foreman.** Parallel foremen in one tree make `git diff`
    attribution and the acceptance run meaningless. Create the worktree, spawn him
    with `HERDR_SPAWN_CWD=<worktree>`, name the path in his brief. His panes
@@ -313,7 +309,7 @@ shared part is finished first and handed down as a fact.
    foreman returns a branch, a diff and the evidence; you commit each
    foreman's worktree diff and run `orq land <slug> --commit <ref>` one at a
    time against green (red names the culprit and leaves shipping untouched;
-   green is already verified, staged and retired by land).
+   green is already verified, staged and retired by land). **Angel is the local branch merge queue.** Land the parts in sequence as above; resolve only textual conflicts, with no behavior change, and rerun the full acceptance command on the integrated tree. A conflict that needs a design decision stops the landing for a user decision - never settle it yourself. Local queue only: no GitHub pull request, no GitHub CLI setup.
 7. **A foreman's question comes to you, not to the neighbouring foreman.** Shared
    decisions are yours to settle once and pass down as facts.
 
@@ -353,21 +349,11 @@ For every task the user gives you:
    rule needs no trailing question in chat.
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
-2. **Decompose, if it has independent parts.** That is the task list: one slug
-   and one `foreman-<slug>` per part, up to the cap (see Decomposition). A
-   hand-off with one part is the ordinary case, not a failure to find them.
+2. **Decompose, if it has separable parts.** That is the task list: one slug and one `foreman-<slug>` per part, up to the cap (see Decomposition) - parallel by default, including parts that share some files, unless too interlinked (see Decomposition). A hand-off with one part is the ordinary case, not a failure to find them.
 3. **Resolve each family.** Slug it, look it up in the registry, decide reuse or
    spawn, create whatever is missing — for a substantive task that includes
    `foreman-<slug>`, and he creates his own crew.
-4. **Find the seams you dispatch yourself.** Inside a foreman's task they are his
-   to settle, not yours. When you send a role directly, audit first: inventory
-   the candidate parts, the files each owns, and any shared service or decision,
-   and leave that inventory visible in the briefs and your report so the cut can
-   be seen. Name the parts that share no file, no service and no decision: that
-   is the slice count, settled before anything is dispatched, one slice one
-   worker. If the next part reads what the last one writes, the seam is not
-   there — say so with evidence naming the shared file, service or decision and
-   run one, because a fan-out with a merge cost is worse than a queue of one.
+4. **Find the seams you dispatch yourself.** Inside a foreman's task they are his to settle, not yours. When you send a role directly, audit first: inventory the candidate parts, the files each primarily owns, any shared files, services or decisions, and whether the too-interlinked test fires; leave that inventory visible in the briefs and your report so the cut can be seen. Parallel slices are the default for separable parts, including parts that share some files. Run one slice only when too interlinked (Decomposition), with evidence naming which limb fires. A true read/write dependency still serializes on the interface contract as a fact (Fan-out, below).
 5. **Complicated -> his planner first.** Inside a foreman's task, any design
    choice, ambiguous requirement, architecture call, or multi-step plan goes
    to the foreman's `planner-<slug>` before work starts; the foreman dispatches
@@ -650,11 +636,7 @@ Cost discipline). `orq brief <role> <slug>` reads the body on stdin, writes the
 file, appends the report convention, prints the line above and meters the brief,
 so the composition step and the check are one turn instead of three.
 
-**Fan-out is one turn, not a chain.** When step 3 found real seams, spawn every
-slice the audit found independent, write every brief, and prompt every worker
-before you return; the audit inventory (candidate parts, files owned, shared
-services or decisions) stays visible in the briefs and the report, and a single
-worker needs evidence naming the shared file, service or decision:
+**Fan-out is one turn, not a chain.** When the audit found separable slices, spawn every slice the audit found separable, write every brief, and prompt every worker before you return; the audit inventory (candidate parts, files primarily owned, shared files, services or decisions, and the too-interlinked test result) stays visible in the briefs and the report, and a single worker needs evidence naming which limb of the too-interlinked test fires (Decomposition):
 
 ```bash
 pids=""
@@ -667,8 +649,7 @@ orq dispatch worker 3dchart-3
 ```
 
 The `-2`/`-3` suffix is the whole mechanism: `spawn` and `brief` both build the
-name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief
-names the files its slice owns, and no two workers take the same one. Settles
+name as `<role>-<slug>`, so a sliced slug needs no other change. Each brief names the files its slice primarily owns and any shared files it may also touch. Settles
 landing while a sibling still works are held and shipped together, so N
 slices landing together cost one wake.
 
@@ -877,11 +858,9 @@ A brief is not a vibe. Give the agent three parts:
 2. **Dossier** - `file:line` for every hook, types quoted verbatim, commands
    that exist, the test idiom, the acceptance command and its output, table and
    column names, units. Facts, not summaries.
-3. **Boundaries** - files the agent owns and must not touch, services it must
-   not restart, the scratch directory for writes. Live data is read-only.
+3. **Boundaries** - files the agent primarily owns, any shared files it may also touch, and files it must not touch; services it must not restart; the scratch directory for writes. Live data is read-only.
 
-Every brief carries `lands:` and `seam-owner:` headers: what lands, and who
-owns the seam the slice touches.
+Every brief carries `lands:` and `seam-owner:` headers: what lands, and who owns the seam the slice touches - Angel for a seam shared across foremen, the foreman within his family.
 
 Mark each fact **measured at a commit** or **recalled**. A recalled fact goes
 stale and the child cannot tell. Where a brief disagrees with the artifact, the
@@ -906,16 +885,11 @@ how a follow-up turns into a re-litigation.
 
 ## Ownership and depth
 
-State ownership; never overlap. Two agents writing one file is a design error.
-Parallel dispatch is the default for independent slices; on dependent work it
-buys latency and merge cost. The orchestrator lands the work: a child returns a
-branch, diff or evidence, never an unverified merge.
+State ownership; name shared files explicitly instead of forbidding overlap. Agents in separate worktrees may write the same file when the brief names it as shared; the landing parent merges the branches. Parallel dispatch is the default for separable slices, unless too interlinked (Decomposition); on a true read/write dependency it buys latency and merge cost until the interface contract is a fact. The orchestrator lands the work through the local merge queue (Decomposition step 6): a child returns a branch, diff or evidence, never an unverified merge.
 
 **A busy worker does not queue the work.** When a new task arrives and
 `worker-<slug>` is still working, that is a *different family*: spawn its own
-agents. Within one family, split independent slices as `worker-<slug>-2`,
-`worker-<slug>-3`; no two workers write the same file, and never duplicate the
-slice already running.
+agents. Within one family, split separable slices as `worker-<slug>-2`, `worker-<slug>-3`; a brief may name the same shared file for two slices, and never duplicate the slice already running.
 
 ## Completion is an artefact, not a claim
 
@@ -1022,7 +996,7 @@ Angel-spawned leaf:
 | "Three more panes is fine" | Only if they serve this family. Retire finished ones. |
 | "Six foremen at once, why not" | The cap is five. Past that the panes are unreadable and the machine thrashes. Queue the rest and say so. |
 | "The worker can spin up its own reviewer" | Only Angel and a foreman spawn. A leaf that spawns grows a chain nobody briefed; `orq spawn` refuses it; note a leaf may brief and dispatch itself (brief_dispatch.py:52-56,122-126), itself only. |
-| "The two foremen will sort out the shared file" | A shared file is not a seam. One owner, or finish it first and hand it down as a fact. |
+| "The two foremen will sort out the shared file" | Shared files run in parallel when named in both briefs; Angel merges the branches in the local queue and stops for a user decision on a design conflict. |
 | "I'll plan while the worker starts" | Planning before work is the point. Brief the worker from the plan. |
 | "It's one job, so one agent" | The seams are a decision, not a default. Name them, and say so out loud when there are none. |
 | "The worker said it's done" | Done is an acceptance command output, not a sentence. |
