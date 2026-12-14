@@ -1,4 +1,4 @@
-"""Brief/dispatch: report convention, shell rule, cmd_brief, cmd_dispatch, meter.
+"""Brief/dispatch: report convention, cmd_brief, cmd_dispatch, meter.
 
 Extracted from orq.py (batch A).
 """
@@ -13,27 +13,25 @@ from pathlib import Path
 
 from . import paths, registry
 
+# Static ## Shell + report template live in agents/*.md profiles (measured
+# present in all six; sec37 hash in status_doctor.py unchanged). Injected
+# text carries only the dynamic report path/header/log rule below; keeping
+# that profile text there is the ordoprofile dependency.
 def report_convention(report: Path) -> str:
+    progress = report.with_name(report.stem + ".progress.md")
     return (
         "\n## Report\n"
         f"When the work is done or blocked, write your report to {report}:\n"
-        "its first 20 lines are the summary (status, what changed, the\n"
-        "acceptance command and its output, blockers), then the detail.\n"
+        f"Long tasks: milestone commentary in {progress}, not in the report.\n"
+        "Report header, canonical ordered keys, one line each, applicable "
+        "keys only: status: summary: head: tree: worktree: blocker: "
+        "evidence: log:\n"
+        "Caps: status <=80 chars; others <=240 (log/worktree token <=120).\n"
+        "log: name the path holding the full acceptance output (convention: "
+        "<report-stem>.log beside the report; a verify "
+        "OUT/{slug}.verify.log may be cited).\n"
         "The file is the deliverable; do not paste the report into chat.\n"
     )
-
-
-SHELL_RULE = """
-
-## Shell
-
-Every shell command starts with `rtk`: the bare `ls`, `cat`, `rg`, `grep`, `git`
-and `cargo` are denied by this profile's permissions. `rtk ls`, `rtk rg <pat>`,
-`rtk git status`, `rtk cargo test`, `rtk read <file>`. Exact
-bytes - a `test result:` line, a hash, an exit code - come from
-`rtk bypass <cmd>`; never paste a compressed summary as proof. A file you will
-edit is read with the `read` tool and a range, never compressed.
-"""
 
 
 def cmd_brief(args) -> int:
@@ -71,7 +69,6 @@ def cmd_brief(args) -> int:
     # briefed without the convention settles in-pane with nothing to read
     # (scout-stablepairs, 2026-12-05).
     body += report_convention(report)
-    body += SHELL_RULE
     if report.exists():
         report.replace(report.with_suffix(".prev.md"))
     tmp = brief.with_name(f"{brief.name}.{os.getpid()}.tmp")
@@ -162,6 +159,7 @@ def cmd_dispatch(args) -> int:
         reason = (answer.get("error") or {}).get("message") or (proc.stderr or proc.stdout).strip()[:200]
         print(f"prompt failed: {reason}")
         return 1
+    # Dispatch proof poll: bounded synchronous wait <=6s (12 x 0.5s).
     for _ in range(12):
         time.sleep(0.5)
         row = target_row()
@@ -178,6 +176,8 @@ def cmd_dispatch(args) -> int:
 
 
 def meter(body: str, role: str) -> None:
+    if role not in ("planner", "worker"):
+        return  # foreman and every other role are exempt (silent)
     refs = len(re.findall(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+", body))
     quoted = len(re.findall(r"`[^`]+`", body))
     measured = len(re.findall(r"\bmeasured\b", body, re.IGNORECASE))

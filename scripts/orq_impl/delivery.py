@@ -188,6 +188,8 @@ class DeliveryMixin:
                     answer = {}
                 envelope_error = answer.get("error")
                 if proc.returncode == 0 and not envelope_error:
+                    # Bounded synchronous wait <= proof_wait_s (6.0s, watcher.py)
+                    # for turn proof; an unproven clean prompt gets no 2nd prompt.
                     deadline = time.monotonic() + self.proof_wait_s
                     while True:
                         if turn_observed():
@@ -206,7 +208,7 @@ class DeliveryMixin:
             except (paths.OrqError, subprocess.SubprocessError, OSError) as caught:
                 error = str(caught)[:300]
             if attempt == 1:
-                time.sleep(1)
+                time.sleep(1)  # bounded wait between the 2 attempts
         # Queueing is the caller's job (flush/drain_outbox persist the outbox);
         # this seam only reports the outcome.
         paths.log(f"prompt failed: {error}", self.pane)
@@ -219,10 +221,12 @@ class DeliveryMixin:
         exponent = max(0, min(attempts - 1, 4))
         return min(paths.OUTBOX_BACKOFF_CAP_S, paths.OUTBOX_BACKOFF_BASE_S * 2 ** exponent)
 
-    def _save_outbox(self) -> None:
+    def _save_outbox(self) -> bool:
         """Persist the outbox as JSON lines at inbox_path (same wake-inbox name
         via control_file, structured content): message, announced, attempts
-        and next-retry wall time per entry, so a reload loses none of them."""
+        and next-retry wall time per entry, so a reload loses none of them.
+        Returns True iff persisted (or the empty-outbox unlink was done);
+        existing callers ignore the result, migration gates unlink on it."""
         try:
             offset = time.time() - paths.now()  # monotonic -> wall, once per save
             lines = []
@@ -244,39 +248,33 @@ class DeliveryMixin:
                 }))
             if not lines:
                 self.inbox_path.unlink(missing_ok=True)
-                return
+                return True
             tmp = self.inbox_path.with_name(self.inbox_path.name + ".tmp")
             paths.atomic_write(tmp, self.inbox_path, "\n".join(lines) + "\n")
+            return True
         except (OSError, TypeError, ValueError) as error:
             paths.log(f"outbox persist failed: {error}", self.pane)
+            return False
 
-    def _load_outbox(self) -> None:
-        """Reload wakes queued before a restart, so a block that cost us the
-        prompt does not cost us the settle too (scout-exec-clmm, 2026-12-05:
-        prompted while the orchestrator pane was blocked on a question, the
-        wake landed in the inbox, and nothing ever re-sent it).
-
-        Structured JSON-lines entries reload with attempts/backoff/announced
-        intact. Legacy choice: a markdown inbox without that metadata loads
-        as ONE entry holding the whole legacy content, attempts=0, due now
-        (the old "\n---\n" split is ambiguous when a message contains it)."""
-        self.outbox = []
-        try:
-            text = self.inbox_path.read_text(errors="replace")
-        except OSError:
-            return
+    @staticmethod
+    def _parse_outbox_text(text: str, default_recipient, legacy_enq_wall) -> list[dict]:
+        # Shared by _load_outbox (root file) and _migrate_legacy_inboxes
+        # (legacy per-pane files): structured JSON-lines keep their
+        # attempts/backoff/announced/recipient (default=default_recipient);
+        # any bad line makes the whole file ONE legacy entry, attempts=0,
+        # due now, leading "---\n" stripped, enq_wall=legacy_enq_wall.
         lines = [line for line in text.splitlines() if line.strip()]
         if not lines:
-            return
-        structured: list[dict] = []
+            return []
+        structured: list[dict] | None = []
         for line in lines:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
-                structured = None  # type: ignore[assignment]
+                structured = None
                 break
             if not isinstance(entry, dict) or not isinstance(entry.get("message"), str):
-                structured = None  # type: ignore[assignment]
+                structured = None
                 break
             attempts = entry.get("attempts")
             announced = []
@@ -292,24 +290,118 @@ class DeliveryMixin:
                 "announced": announced,
                 "attempts": attempts if isinstance(attempts, int) and attempts > 0 else 0,
                 "next": due,
-                "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else time.time(),
+                "enq_wall": enq_wall if isinstance(enq_wall, (int, float)) else legacy_enq_wall,
                 "recipient": entry.get("recipient") if isinstance(entry.get("recipient"), str)
-                and entry.get("recipient") else self.pane,
+                and entry.get("recipient") else default_recipient,
             })
         if structured is None:
             message = text.strip("\n")
             if message.startswith("---\n"):
                 message = message[4:]
-            if message.strip():
-                structured = [{"message": message, "announced": [], "attempts": 0,
-                               "next": paths.now(), "enq_wall": time.time(), "recipient": self.pane}]
-        self.outbox = structured or []
+            if message == "---" or not message.strip():
+                return []
+            return [{"message": message, "announced": [], "attempts": 0,
+                     "next": paths.now(), "enq_wall": legacy_enq_wall,
+                     "recipient": default_recipient, "_legacy_markdown": True}]
+        return structured
+
+    def _load_outbox(self) -> None:
+        """Reload wakes queued before a restart, so a block that cost us the
+        prompt does not cost us the settle too (scout-exec-clmm, 2026-12-05:
+        prompted while the orchestrator pane was blocked on a question, the
+        wake landed in the inbox, and nothing ever re-sent it).
+
+        Structured JSON-lines entries reload with attempts/backoff/announced
+        intact. Legacy choice: a markdown inbox without that metadata loads
+        as ONE entry holding the whole legacy content, attempts=0, due now
+        (the old "\n---\n" split is ambiguous when a message contains it).
+
+        Physical/logical split: this loads only the one physical root inbox
+        (self.inbox_path); entries carry a logical recipient pane, defaulting
+        to this watcher pane. Legacy per-pane files are folded in by
+        _migrate_legacy_inboxes at startup, not here."""
+        self.outbox = []
+        try:
+            text = self.inbox_path.read_text(errors="replace")
+        except OSError:
+            return
+        # Root legacy path keeps enq=time.time() (unchanged byte-identical).
+        self.outbox = self._parse_outbox_text(text, self.pane, time.time())
         for entry in self.outbox:
+            entry.pop("_legacy_markdown", None)
             entry["message"] = self._ensure_wake_id(
                 entry["message"], entry.get("announced", []), entry.get("enq_wall", time.time()))
         if self.outbox:
             self._save_outbox()
             paths.log(f"reloaded {len(self.outbox)} queued wake(s) from {self.inbox_path}", self.pane)
+
+    def _migrate_legacy_inboxes(self) -> None:
+        # Finding 6 (C-migration): fold every legacy per-foreman inbox
+        # (TMP + LEGACY) into the one physical root inbox, keeping each
+        # entry's logical recipient. Order per file is merge-append-save-
+        # then-unlink: legacy files are unlinked only after the survivors
+        # are durably saved (or nothing was appended), so a crash between
+        # save and unlink re-migrates harmlessly (dedupe below).
+        # Assumption: no legacy per-foreman watcher is alive during
+        # migration (single root watcher invariant).
+        try:
+            root_resolved = self.inbox_path.resolve()
+        except OSError:
+            root_resolved = self.inbox_path
+        files = [p for p in sorted({*paths.TMP.glob("wake-inbox.*.md"),
+                                     *paths.LEGACY.glob("wake-inbox.*.md")})
+                 if p.resolve() != root_resolved]
+        for path in files:
+            try:
+                text = path.read_text(errors="replace")
+            except OSError as error:
+                paths.log(f"legacy inbox unreadable, kept: {path}: {error}", self.pane)
+                continue
+            try:
+                legacy_enq_wall = path.stat().st_mtime
+            except OSError:
+                legacy_enq_wall = time.time()
+            default_recipient = paths.pane_from_slug(
+                path.stem.removeprefix("wake-inbox.")) or self.pane
+            entries = self._parse_outbox_text(text, default_recipient, legacy_enq_wall)
+            unstamped_bodies = [entry["message"] for entry in entries]
+            legacy_flags = [entry.pop("_legacy_markdown", False) for entry in entries]
+            for entry in entries:
+                entry["message"] = self._ensure_wake_id(
+                    entry["message"], entry.get("announced", []),
+                    entry.get("enq_wall", time.time()))
+            seen = {(e.get("recipient") if isinstance(e.get("recipient"), str)
+                     and e.get("recipient") else self.pane, e.get("message"))
+                    for e in self.outbox if isinstance(e.get("message"), str)}
+            seen_bodies = {((e.get("recipient") if isinstance(e.get("recipient"), str)
+                             and e.get("recipient") else self.pane), self._body_of(e.get("message")))
+                           for e in self.outbox if isinstance(e.get("message"), str)}
+            survivors = []
+            for entry, unstamped_body, is_legacy_markdown in zip(entries, unstamped_bodies, legacy_flags):
+                key = (entry.get("recipient"), entry["message"])
+                if key in seen:
+                    continue
+                # D4: legacy-markdown root+shadow duplicates stamp from
+                # different enq_walls (root load time vs shadow mtime), so
+                # stamped dedupe misses them; also dedupe those candidates
+                # on the unstamped body. Structured repeats with a distinct
+                # enq_wall are legit and keep stamped-only dedupe.
+                if is_legacy_markdown and (entry.get("recipient"), unstamped_body) in seen_bodies:
+                    continue
+                seen.add(key)
+                seen_bodies.add((entry.get("recipient"), self._body_of(entry["message"])))
+                survivors.append(entry)
+            self.outbox.extend(survivors)
+            saved = self._save_outbox() if survivors else True
+            if survivors and not saved:
+                paths.log(f"legacy inbox kept (root save failed): {path}", self.pane)
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                paths.log(f"legacy inbox unlink failed, kept: {path}: {error}", self.pane)
+            if survivors:
+                paths.log(f"migrated {len(survivors)} queued wake(s) from legacy inbox {path}", self.pane)
 
     def _announce_preexisting_blocked(self) -> None:
         """A pane blocked before this watcher first ran has no transition to

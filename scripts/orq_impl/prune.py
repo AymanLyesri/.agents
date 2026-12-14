@@ -73,32 +73,128 @@ def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
     return (time.time() * 1000 - newest) / 3_600_000 if newest else float("inf")
 
 
+def _slug_family(value, *, name_form: bool) -> str:
+    """Family slug for ``value`` (D3: one normalisation, two entry points).
+
+    Name form (agent names): strip one leading ``<role>-`` for role in
+    paths.ROLES, then trailing ``-\\d+$``. Bare-slug form (registry/record
+    slugs, already-normalised families): trailing ``-\\d+$`` only -- never
+    strip a role word, so bare ``worker-held`` stays ``worker-held`` and is
+    not conflated with family ``held``.
+    """
+    if not isinstance(value, str):
+        return ""
+    if name_form:
+        for role in paths.ROLES:
+            if value.startswith(f"{role}-"):
+                value = value[len(role) + 1:]
+                break
+    return re.sub(r"-\d+$", "", value)
+
+
+def _family_slug(name: str) -> str:
+    return _slug_family(name, name_form=True)
+
+
+def _bare_slug(value) -> str:
+    return _slug_family(value, name_form=False)
+
+
+def _pending_slugs() -> set[str]:
+    """Family slugs named in any persisted watcher state's pending list.
+
+    Tolerant scan (status_doctor.py:105-124 precedent): TMP+LEGACY
+    herdr-watch-state.*.json, unreadable files ignored, a name may be a
+    bare string or a dict entry's ``name`` (pending persists as a list of
+    dicts; the in-memory dict form is tolerated too).
+    """
+    slugs: set[str] = set()
+    seen: set = set()
+    candidates = []
+    for root in (paths.TMP, paths.LEGACY):
+        try:
+            candidates.extend(root.glob("herdr-watch-state.*.json"))
+        except OSError:
+            continue
+    for path in sorted(set(candidates), key=lambda p: str(p)):
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            payload = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        pending = payload.get("pending")
+        if isinstance(pending, dict):
+            entries: list = [*pending.keys(), *pending.values()]
+        elif isinstance(pending, list):
+            entries = pending
+        else:
+            continue
+        for entry in entries:
+            if isinstance(entry, str):
+                name = entry
+            elif isinstance(entry, dict):
+                name = entry.get("name")
+            else:
+                continue
+            if isinstance(name, str):
+                slug = _family_slug(name) if any(name.startswith(f"{r}-") for r in paths.ROLES) else ""
+                if slug:
+                    slugs.add(slug)
+    return slugs
+
+
 # New in P0-6: the idle-orphan computation cmd_prune used to inline, extracted
 # so manual prune and the watcher sweep (via cmd_prune) share one definition.
-def idle_candidates(rows: list[dict], ws: str, sessions: dict[str, dict], idle_hours: float):
+def idle_candidates(rows: list[dict], ws: str, sessions: dict[str, dict], idle_hours: float,
+                    stages=None, pending_slugs=None):
     """(orphans, untouched) for rows in ws; ws="" means every workspace.
 
     orphans: slug -> rows neither working/blocked nor with a busy sibling in
     scope, idle at least idle_hours. untouched: slugs dropped only for a
-    recent touch. The idle_hours parameter shadows the idle_hours() helper
-    above, so that helper is reached via globals().
+    recent touch or a lease (live foreman owner row, registry stage
+    planning/review, or a watcher-state pending mention; stages and
+    pending_slugs default to no such protection). The idle_hours parameter
+    shadows the idle_hours() helper above, so that helper is reached via
+    globals().
     """
     scoped = [row for row in rows if not ws or row.get("workspace_id") == ws]
     busy = {
-        re.sub(r"-\d+$", "", re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"]))
+        _family_slug(row["name"])
         for row in scoped
         if row.get("agent_status") in ("working", "blocked")
     }
+    # Field-free lease (C-lease): a live foreman owner row at ANY status,
+    # a held registry stage, or a pending watcher mention protects the
+    # whole family. Busy siblings above already exclude their slug.
+    leased = {
+        _family_slug(row["name"])
+        for row in scoped
+        if isinstance(row.get("name"), str) and row["name"].startswith("foreman-")
+    }
+    # stages keys and pending_slugs are bare families already: bare form
+    # only (trailing digits), never a second role-word strip (D3).
+    leased |= {_bare_slug(slug) for slug, stage in (stages or {}).items()
+               if stage in ("planning", "review")}
+    leased |= {_bare_slug(slug) for slug in (pending_slugs or ())}
+    leased.discard("")
     orphans: dict[str, list[dict]] = {}
     for row in scoped:
         if row.get("agent_status") in ("working", "blocked"):
             continue  # busy is not orphaned, whatever the registry says
-        slug = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", row["name"])
-        slug = re.sub(r"-\d+$", "", slug)
+        slug = _family_slug(row["name"])
         if slug not in busy:
             orphans.setdefault(slug, []).append(row)
     untouched = [slug for slug, rows_ in orphans.items()
-                 if globals()["idle_hours"](rows_, sessions) < idle_hours]
+                 if slug in leased
+                 or globals()["idle_hours"](rows_, sessions) < idle_hours]
     for slug in untouched:
         orphans.pop(slug)
     return orphans, untouched
@@ -181,7 +277,13 @@ def cmd_prune(args) -> int:
         reg = {}
     live_agents = {row["name"] for row in paths.agent_rows()}
     agents = paths.agent_rows(prune_ws or None)
-    orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours)
+    # Lease inputs, computed once for both the orphan and ghost decisions:
+    # registry stage keyed by family slug, plus pending watcher mentions.
+    stages = {_bare_slug(slug): (record.get("stage") if isinstance(record, dict) else None)
+              for slug, record in reg.items()}
+    pending_slugs = _pending_slugs()
+    orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours,
+                                          stages=stages, pending_slugs=pending_slugs)
     lingering = [
         slug for slug, record in reg.items()
         if paths.lingering(record, live_agents)
@@ -190,6 +292,12 @@ def cmd_prune(args) -> int:
     now_ms = time.time() * 1000
     for slug in lingering:
         record = reg.get(slug) or {}
+        family = _bare_slug(slug)
+        stage = stages.get(family)
+        if stage is None and isinstance(record, dict):
+            stage = record.get("stage")
+        if stage in ("planning", "review") or family in pending_slugs or slug in pending_slugs:
+            continue  # leased: held stage or a pending watcher mention
         agents_map = record.get("agents") or {} if isinstance(record, dict) else {}
         pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
         recent = False
@@ -226,7 +334,7 @@ def cmd_prune(args) -> int:
                   f"{', ...' if len(names) > 3 else ''}")
         print("  --apply closes them; or be targeted: orq retire <slug>")
     if untouched:
-        print(f"families touched in the last {args.idle_hours:g}h, left alone: "
+        print(f"families leased or touched in the last {args.idle_hours:g}h, left alone: "
               f"{', '.join(sorted(untouched))}")
     if lingering:
         print(f"registry records still marked live with no agent: {', '.join(lingering)}")

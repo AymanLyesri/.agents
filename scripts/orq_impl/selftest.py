@@ -511,6 +511,30 @@ def selftest() -> int:
           and lean_batch_msg.count("summary: Batch item rendered lean.") == 3
           and sorted(n for n, _ in lean_batch_announced) == lean_names[5:],
           f"blocks={lean_batch_msg.count('[herdr event]')} len={len(lean_batch_msg)}")
+    (paths.OUT / "worker-lean-canon.md").write_text(
+        "status: done\n"
+        "summary: Explicit summary, prefix stripped.\n"
+        f"head: {lean_hash}\n"
+        "tree: abcdef1234567\n"
+        "worktree: /tmp/opencode/lean-canon-fixture\n"
+        "evidence: acceptance   passed 305 checks\n"
+        "log: see /tmp/opencode/worker-lean-canon.log for output\n")
+    lean_canon_msg, _ = watcher.compose_wake("worker-lean-canon", "done")
+    lean_canon_lines = lean_canon_msg.split("\n")
+    check("lean canonical header: explicit summary stripped, tree/evidence/log in order",
+          "summary: Explicit summary, prefix stripped." in lean_canon_lines
+          and "summary: summary:" not in lean_canon_msg
+          and "tree: abcdef1234567" in lean_canon_lines
+          and "evidence: acceptance passed 305 checks" in lean_canon_lines
+          and "log: /tmp/opencode/worker-lean-canon.log" in lean_canon_lines
+          and lean_canon_lines.index("summary: Explicit summary, prefix stripped.")
+          < lean_canon_lines.index(f"head: {lean_hash}")
+          < lean_canon_lines.index("tree: abcdef1234567")
+          < lean_canon_lines.index("worktree: /tmp/opencode/lean-canon-fixture")
+          < lean_canon_lines.index("evidence: acceptance passed 305 checks")
+          < lean_canon_lines.index("log: /tmp/opencode/worker-lean-canon.log"),
+          lean_canon_msg.replace("\n", " | "))
+    (paths.OUT / "worker-lean-canon.md").unlink(missing_ok=True)
     for lean_name in lean_names:
         (paths.OUT / f"{lean_name}.md").unlink(missing_ok=True)
 
@@ -1184,6 +1208,28 @@ def selftest() -> int:
               bool(_suffixed_logs) and f"-{os.getpid()}-" in _suffixed_logs[-1].name
               and (paths.OUT / "gatefix.verify.log").exists(),
               f"suffixed={[p.name for p in _suffixed_logs]}")
+        def _help_of(argv):
+            _buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(_buf):
+                    cli.main(argv)
+            except SystemExit:
+                pass
+            return " ".join(_buf.getvalue().split())
+        _vprint_rc, _vprint_out = _capout(lambda: verify.cmd_verify(
+            argparse.Namespace(slug="gatefix", timeout=5)))
+        _vreuse_rc, _vreuse_out = reuse_now(capture=True)
+        _vhead, _vtree = vrec()["head"], vrec()["tree"]
+        check("verify prints exit/head/tree/worktree labels on run and reuse paths",
+              _vprint_rc == 0 and f"verify gatefix: exit 0 head {_vhead} tree {_vtree} worktree {gate_repo}" in _vprint_out
+              and _vreuse_rc == 0 and f"verify gatefix: reuse exit 0 head {_vhead} tree {_vtree} worktree {gate_repo}" in _vreuse_out,
+              f"run={_vprint_out.strip()!r} reuse={_vreuse_out.strip()!r}")
+        _reg_help = _help_of(["registry", "set", "--help"])
+        _verify_help = _help_of(["--help"])
+        check("registry set --force help names last_force + verify-key refusal; verify help names shipping prints",
+              "bypass the shipped gate, recorded as last_force; the verify key is still refused even with --force" in _reg_help
+              and "run acceptance_cmd in the record (shipping) worktree; prints exit/head/tree/worktree" in _verify_help,
+              f"reg={_reg_help!r} verify_help_tail={_verify_help[-200:]!r}")
     finally:
         _uncap(gate_real)
         gate_state.unlink(missing_ok=True)
@@ -1399,6 +1445,55 @@ def selftest() -> int:
           and set(global_orphans) == {"alpha", "beta"},
           f"scoped={sorted(scoped_orphans)} untouched={scoped_untouched} global={sorted(global_orphans)}")
 
+    # C-lease (field-free): a live foreman owner row at any status, a held
+    # registry stage, or a pending mention protects the family in untouched;
+    # foreman-gone + working stage + stale is still an orphan.
+    _lease_rows = [_row("foreman-leaseown", "w9:pLO", "sid-alpha", ws="ws-a"),
+                   _row("worker-leaseown", "w9:pLW", "sid-alpha", ws="ws-a"),
+                   _row("worker-revlease", "w9:pRL", "sid-alpha", ws="ws-a"),
+                   _row("worker-planlease", "w9:pPL", "sid-alpha", ws="ws-a"),
+                   _row("worker-pendlease", "w9:pPeL", "sid-alpha", ws="ws-a"),
+                   _row("worker-worklease", "w9:pWL", "sid-alpha", ws="ws-a")]
+    _lease_orphans, _lease_untouched = prune.idle_candidates(
+        _lease_rows, "ws-a", cand_sessions, 2.0,
+        stages={"revlease": "review", "planlease": "planning", "worklease": "working"},
+        pending_slugs={"pendlease"})
+    _lease_done_rows = [_row("foreman-doneown", "w9:pDO", "sid-alpha", "done", ws="ws-a"),
+                        _row("worker-doneown", "w9:pDW", "sid-alpha", ws="ws-a")]
+    _lease_done_orphans, _lease_done_untouched = prune.idle_candidates(
+        _lease_done_rows, "ws-a", cand_sessions, 2.0)
+    _lease_default_orphans, _lease_default_untouched = prune.idle_candidates(
+        [_row("worker-revlease", "w9:pRL", "sid-alpha", ws="ws-a")], "ws-a", cand_sessions, 2.0)
+    check("idle_candidates lease (new): live idle/done foreman + review/planning stage + pending protected; working+stale orphan; defaults unprotected",
+          set(_lease_orphans) == {"worklease"}
+          and set(_lease_untouched) == {"leaseown", "revlease", "planlease", "pendlease"}
+          and set(_lease_done_orphans) == set() and _lease_done_untouched == ["doneown"]
+          and set(_lease_default_orphans) == {"revlease"} and _lease_default_untouched == [],
+          f"orphans={sorted(_lease_orphans)} untouched={sorted(_lease_untouched)} "
+          f"done_untouched={_lease_done_untouched} default={sorted(_lease_default_orphans)}")
+
+    # D3: one helper, two forms. Bare slug "worker-held" stays "worker-held"
+    # (never strips a role word); agent names foreman-worker-held and
+    # worker-worker-held-2 map to that family; distinct family "held"
+    # (agent worker-held) is not conflated with it by stage or pending.
+    _d3_rows = [_row("worker-worker-held-2", "w9:pD3a", "sid-alpha", ws="ws-a"),
+                _row("worker-held", "w9:pD3b", "sid-alpha", ws="ws-a"),
+                _row("foreman-worker-held", "w9:pD3c", "sid-alpha", ws="ws-a")]
+    _d3_orphans, _d3_untouched = prune.idle_candidates(
+        _d3_rows, "ws-a", cand_sessions, 2.0, stages={"worker-held": "review"})
+    _d3p_orphans, _d3p_untouched = prune.idle_candidates(
+        _d3_rows[:2], "ws-a", cand_sessions, 2.0, pending_slugs={"worker-held"})
+    check("idle_candidates slug forms (D3): bare worker-held stays worker-held; foreman-/worker- agents map there; distinct held not conflated",
+          prune._bare_slug("worker-held") == "worker-held"
+          and prune._bare_slug("worker-held-2") == "worker-held"
+          and prune._family_slug("foreman-worker-held") == "worker-held"
+          and prune._family_slug("worker-worker-held-2") == "worker-held"
+          and prune._family_slug("worker-held") == "held"
+          and set(_d3_orphans) == {"held"} and _d3_untouched == ["worker-held"]
+          and set(_d3p_orphans) == {"held"} and _d3p_untouched == ["worker-held"],
+          f"stage_orphans={sorted(_d3_orphans)} stage_untouched={_d3_untouched} "
+          f"pending_orphans={sorted(_d3p_orphans)} pending_untouched={_d3p_untouched}")
+
     prune_real = _cap((paths, "refuse_leaf"), (prune, "live_session_ids"), (prune, "session_roots"),
                       (prune, "list_sessions"), (paths, "herdr_json"), (registry, "load_registry"),
                       (registry, "registry_update"), (paths, "agent_rows"), (paths, "self_pane"),
@@ -1537,6 +1632,38 @@ def selftest() -> int:
               len(captured) == 2 and captured[0].workspace == "" and captured[0].all_workspaces is True
               and captured[1].workspace == "ws-a" and captured[1].all_workspaces is False,
               f"{[(c.workspace, c.all_workspaces) for c in captured]}")
+
+        # C-lease through cmd_prune (dry-run): stage=review with the foreman
+        # gone is untouched (not orphan, not ghost); a pending watcher
+        # mention protects its ghost; foreman-gone + working + stale (no
+        # sessions stubbed) is still orphan and ghost. A corrupt state file
+        # beside the valid one is ignored.
+        prune_setup(
+            [_row("worker-revfall", "w9:pR", "sid-gone", ws="ws-a"),
+             _row("worker-workfall", "w9:pW", "sid-gone", ws="ws-a")],
+            [], ws_value="ws-a")
+        registry.load_registry = lambda: {
+            "revfall": {"stage": "review", "agents": {}},
+            "workfall": {"stage": "working", "agents": {}},
+            "pendghost": {"stage": "working", "agents": {}},
+            "workghost": {"stage": "working", "agents": {}},
+        }
+        prune_tmp.mkdir(parents=True, exist_ok=True)
+        (prune_tmp / "herdr-watch-state.fake1.json").write_text(json.dumps(
+            {"pending": [{"name": "worker-pendghost"}]}))
+        (prune_tmp / "herdr-watch-state.bad.json").write_text("{not json")
+        rc_lease, text_lease = _capout(lambda: prune.cmd_prune(
+            argparse.Namespace(apply=False, close_orphans=False, older_than=1.0,
+                               idle_hours=2.0, all_workspaces=True)))
+        _lease_lines = text_lease.splitlines()
+        _untouched_line = next((l for l in _lease_lines if l.startswith("families leased")), "")
+        _ghost_line = next((l for l in _lease_lines if l.startswith("registry ghosts")), "")
+        check("cmd_prune lease (new): dry-run lists review-stage protected untouched, pending-mention protected ghost; working+stale still orphan/ghost",
+              rc_lease == 0 and "revfall" in _untouched_line and "workfall" not in _untouched_line
+              and "worker-revfall" not in text_lease and "worker-workfall" in text_lease
+              and "workghost" in _ghost_line and "workfall" in _ghost_line
+              and "revfall" not in _ghost_line and "pendghost" not in _ghost_line,
+              f"untouched={_untouched_line!r} ghosts={_ghost_line!r}")
     finally:
         _uncap(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
@@ -1631,6 +1758,7 @@ def selftest() -> int:
         sys.stdin = io.StringIO(body_text)
 
     try:
+        _meter_real = brief_dispatch.meter
         _set([(paths, "caller_role", lambda: None), (paths, "BRIEFS", bbriefs), (paths, "OUT", bout),
               (brief_dispatch, "meter", lambda body, role: metered.append(body))])
 
@@ -1646,10 +1774,15 @@ def selftest() -> int:
         b_setup(caller_body)
         rc_ok, stdout_text = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         brief_text = bbrief.read_text() if bbrief.exists() else ""
-        check("rewrite rotates report only; brief overwritten via tmp+replace, meter sees caller only",
+        check("rewrite rotates report only; brief overwritten via tmp+replace, meter sees caller only, injection trimmed",
               rc_ok == 0 and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
               and brief_text.startswith(caller_body) and "OLD BRIEF" not in brief_text
-              and "## Report" in brief_text and "Every shell command starts with `rtk`" in brief_text
+              and "## Report" in brief_text and str(breport) in brief_text
+              and "worker-ordofix.progress.md" in brief_text
+              and "Every shell command starts with `rtk`" not in brief_text
+              and not hasattr(brief_dispatch, "SHELL_RULE")
+              and all(k in brief_text for k in ("status:", "summary:", "tree:", "worktree:", "blocker:", "evidence:", "log:"))
+              and "<report-stem>.log beside the report" in brief_text
               and list(bbriefs.glob("*.prev.md")) == [] and list(bbriefs.glob("*.tmp")) == []
               and metered == [caller_body],
               f"rc={rc_ok} prev={list(bbriefs.glob('*.prev.md'))} metered={metered!r}")
@@ -1670,6 +1803,14 @@ def selftest() -> int:
               and bbrief.read_text() == "OLD BRIEF\n" and breport.read_text() == "OLD REPORT\n"
               and sorted(p.name for p in bbriefs.iterdir()) == before_files,
               f"rc={rc_slug} err={err_text.strip()}")
+        meter_outs = []
+        for _mrole in ("planner", "worker", "foreman", "scout", "reviewer", "angel"):
+            _mr, _mt = _capout(lambda r=_mrole: _meter_real("facts a.py:1 b.py:2 c.py:3 measured", r))
+            meter_outs.append((_mrole, "meter:" in _mt))
+        check("meter is planner/worker only; foreman and other roles silent",
+              meter_outs == [("planner", True), ("worker", True), ("foreman", False),
+                             ("scout", False), ("reviewer", False), ("angel", False)],
+              repr(meter_outs))
     finally:
         _uncap(brief_real)
         shutil.rmtree(bbriefs, ignore_errors=True)
@@ -2144,6 +2285,10 @@ def selftest() -> int:
               rc_retire_busy == 1 and rstate["close"] == []
               and "still working or blocked" in out_text,
               f"rc={rc_retire_busy} close={rstate['close']}")
+        _retire_help = _help_of(["retire", "--help"])
+        check("retire --force help names busy bypass only, writes no registry last_force",
+              "close panes even while working/blocked; bypasses the busy refusal only (writes no registry last_force)" in _retire_help,
+              f"retire_help={_retire_help!r}")
     finally:
         _uncap(retire_real)
         shutil.rmtree(retire_tmp, ignore_errors=True)
@@ -3253,6 +3398,20 @@ def selftest() -> int:
               f"[herdr event] worker-wf-missing done - report {paths.OUT / 'worker-wf-missing.md'}",
               "status: done"]
           and not wf_missing_announced, repr(wf_missing_msg))
+    (paths.OUT / "worker-wf-newmeta.md").write_text(
+        "status: done\n"
+        "tree: abcdef1234567\n"
+        "evidence: meta evidence line\n"
+        "log: /tmp/opencode/worker-wf-newmeta.log\n"
+        "Genuine summary after new metadata.\n")
+    wf_newmeta_msg, _wf_newmeta_announced = wf_d.compose_wake("worker-wf-newmeta", "done")
+    check("wakefix D3: fallback summary skips tree/evidence/log metadata, fields extracted",
+          "summary: Genuine summary after new metadata." in wf_newmeta_msg.split("\n")
+          and "tree: abcdef1234567" in wf_newmeta_msg.split("\n")
+          and "evidence: meta evidence line" in wf_newmeta_msg.split("\n")
+          and "log: /tmp/opencode/worker-wf-newmeta.log" in wf_newmeta_msg.split("\n"),
+          wf_newmeta_msg.replace("\n", " | "))
+    (paths.OUT / "worker-wf-newmeta.md").unlink(missing_ok=True)
 
     # 40. orqmod lean hardening (a-e): verdict-first, metadata summary skip,
     # worktree token retry/cap, blocker none/fallback, oversize first block.
@@ -3280,16 +3439,40 @@ def selftest() -> int:
     (paths.OUT / "worker-orqmod-lean-b.md").write_text(
         "status: done\n"
         f"head: {_lean_b_hash}\n"
+        "tree: 1234567abcdef\n"
         "worktree: /tmp/opencode/orqmod-b-fixture\n"
         "blocker: none\n"
+        "evidence: b evidence value\n"
+        "log: /tmp/opencode/orqmod-b.log\n"
         "Genuine summary after metadata.\n")
     _lean_b_msg, _ = watcher.compose_wake("worker-orqmod-lean-b", "done")
     check("orqmod lean: b summary picker skips metadata lines, fields still extracted",
           "summary: Genuine summary after metadata." in _lean_b_msg
           and f"head: {_lean_b_hash}" in _lean_b_msg
-          and "worktree: /tmp/opencode/orqmod-b-fixture" in _lean_b_msg,
+          and "tree: 1234567abcdef" in _lean_b_msg
+          and "worktree: /tmp/opencode/orqmod-b-fixture" in _lean_b_msg
+          and "evidence: b evidence value" in _lean_b_msg
+          and "log: /tmp/opencode/orqmod-b.log" in _lean_b_msg,
           _lean_b_msg.replace("\n", " | "))
     (paths.OUT / "worker-orqmod-lean-b.md").unlink(missing_ok=True)
+
+    (paths.OUT / "worker-orqmod-lean-s.md").write_text(
+        "summary: Explicit first summary.\n"
+        "status: blocked - later status must not win\n"
+        "tree: abcdef1234567\n"
+        "evidence: s evidence\n"
+        "log: /tmp/opencode/orqmod-s.log\n")
+    _lean_s_msg, _ = watcher.compose_wake("worker-orqmod-lean-s", "done")
+    check("orqmod lean: explicit summary verdict-first keeps event status, prefix stripped",
+          "status: done" in _lean_s_msg.split("\n")
+          and "status: blocked" not in _lean_s_msg.split("\n")
+          and "summary: Explicit first summary." in _lean_s_msg.split("\n")
+          and "summary: summary:" not in _lean_s_msg
+          and "tree: abcdef1234567" in _lean_s_msg.split("\n")
+          and "evidence: s evidence" in _lean_s_msg.split("\n")
+          and "log: /tmp/opencode/orqmod-s.log" in _lean_s_msg.split("\n"),
+          _lean_s_msg.replace("\n", " | "))
+    (paths.OUT / "worker-orqmod-lean-s.md").unlink(missing_ok=True)
 
     (paths.OUT / "worker-orqmod-lean-c.md").write_text(
         "status: done\n"
@@ -4070,6 +4253,10 @@ def selftest() -> int:
               and vrec_land.get("dirty") is False and vrec_land.get("timed_out") is False
               and rec.get("stage") == "shipped" and calls == ["landfix"] and stages == ["shipped"],
               f"rc={rc} green={_land_green(repo)} head={new_head} verify={vrec_land} calls={calls} stages={stages} out={out.strip()!r}")
+        check("land: green print names tree/candidate_tree/shipping",
+              f"tree {vrec_land.get('tree')} candidate_tree {vrec_land.get('tree')} shipping {repo}" in out
+              and "green" in out and "staged shipped" in out,
+              f"out={out.strip()!r}")
         check("land: candidate worktree removed after green", _land_worktrees(repo) == 1,
               f"worktrees={_land_worktrees(repo)}")
 
@@ -4666,10 +4853,342 @@ def selftest() -> int:
           f"msg={s46i_msg!r} reloaded={s46i_msg2!r} sent={s46i2_box}")
     s46_clean(s46i2, "w9:s46i")
 
+    # (mig) legacy per-foreman inbox migration (finding 6 / C-migration):
+    # isolated roots rebound so the glob sees only this block's files and
+    # pre-existing fixtures are neither migrated nor disturbed.
+    _mig_root = _iso_tmp / "mig46"
+    _mig_root.mkdir(parents=True, exist_ok=True)
+    (_mig_root / "legacy").mkdir(parents=True, exist_ok=True)
+    _mig_saved = _set([(paths, "TMP", _mig_root), (paths, "LEGACY", _mig_root / "legacy")])
+    try:
+        def s46mig_reset():
+            for _mig_r in (paths.TMP, paths.LEGACY):
+                for _mig_p in _mig_r.glob("wake-inbox.*.md"):
+                    if _mig_p.is_dir():
+                        shutil.rmtree(_mig_p, ignore_errors=True)
+                    else:
+                        _mig_p.unlink(missing_ok=True)
+
+        def s46mig_watcher(label):
+            _mig_w, _mig_box = fake_watcher(label, {}, {}, pane_id="w9:migroot", meter=True)
+            _mig_w._load_outbox()
+            return _mig_w
+
+        # (mig1) structured legacy file: fields kept, recipient derived when
+        # absent, wake-ids stamped, file unlinked after the root save.
+        s46mig_reset()
+        _mig1_w = s46mig_watcher("mig1")
+        _mig1_file = paths.LEGACY / "wake-inbox.w9-foremanmig.md"
+        _mig1_file.write_text("\n".join([
+            json.dumps({"message": "mig structured wake one",
+                        "announced": [["worker-migone", 111]], "attempts": 2,
+                        "next_wall": time.time() - 5, "enq_wall": 1700000000.5,
+                        "recipient": "w9:foremanmig"}),
+            json.dumps({"message": "mig structured wake two", "announced": [],
+                        "attempts": 0, "next_wall": time.time() + 3600,
+                        "enq_wall": 1700000001.5}),
+        ]) + "\n")
+        _mig1_w._migrate_legacy_inboxes()
+        _mig1_rows = []
+        try:
+            _mig1_rows = [json.loads(ln) for ln in _mig1_w.inbox_path.read_text().splitlines() if ln.strip()]
+        except OSError:
+            _mig1_rows = []
+        _mig1_first = _mig1_w.outbox[0] if _mig1_w.outbox else {}
+        _mig1_second = _mig1_w.outbox[1] if len(_mig1_w.outbox) > 1 else {}
+        check("wakemerge 46mig structured: attempts/announced/enq/recipient kept, derived recipient, stamped, unlinked after save",
+              len(_mig1_w.outbox) == 2
+              and _mig1_first.get("recipient") == "w9:foremanmig"
+              and _mig1_first.get("attempts") == 2
+              and _mig1_first.get("announced") == [("worker-migone", 111)]
+              and _mig1_first.get("enq_wall") == 1700000000.5
+              and _mig1_first.get("next", 1e18) <= paths.now() + 1
+              and _mig1_second.get("recipient") == "w9:foremanmig"
+              and _mig1_second.get("enq_wall") == 1700000001.5
+              and _mig1_second.get("next", 0.0) > paths.now() + 3000
+              and all(bool(re.match(r"^wake-id: [0-9a-f]{12}$",
+                                    e.get("message", "").split("\n")[0])) for e in _mig1_w.outbox)
+              and not _mig1_file.exists() and len(_mig1_rows) == 2
+              and [r.get("recipient") for r in _mig1_rows] == ["w9:foremanmig", "w9:foremanmig"],
+              f"outbox={_mig1_w.outbox} rows={_mig1_rows} file_exists={_mig1_file.exists()}")
+        _mig1_w._migrate_legacy_inboxes()
+        check("wakemerge 46mig structured re-run adds zero (file already unlinked)",
+              len(_mig1_w.outbox) == 2, f"outbox_len={len(_mig1_w.outbox)}")
+
+        # (mig2) legacy markdown file: one entry, --- stripped, enq = mtime.
+        s46mig_reset()
+        _mig2_w = s46mig_watcher("mig2")
+        _mig2_file = paths.TMP / "wake-inbox.w9-legmig.md"
+        _mig2_file.write_text("\n---\nlegacy mig wake one\n---\nlegacy mig second line\n")
+        os.utime(_mig2_file, ns=(1700000002000000000, 1700000002000000000))
+        _mig2_w._migrate_legacy_inboxes()
+        _mig2_e = _mig2_w.outbox[0] if _mig2_w.outbox else {}
+        check("wakemerge 46mig legacy-markdown: one entry attempts=0, recipient from filename, enq_wall=file mtime",
+              len(_mig2_w.outbox) == 1 and _mig2_e.get("attempts") == 0
+              and _mig2_e.get("announced") == [] and _mig2_e.get("recipient") == "w9:legmig"
+              and _mig2_e.get("enq_wall") == 1700000002.0
+              and _mig2_e.get("next", 1e18) <= paths.now()
+              and _mig2_e.get("message", "").split("\n", 1)[-1]
+              == "legacy mig wake one\n---\nlegacy mig second line"
+              and not _mig2_file.exists() and _mig2_w.inbox_path.exists(),
+              f"outbox={_mig2_w.outbox} file_exists={_mig2_file.exists()}")
+
+        # (mig3) shadow root: the other root's file for the root pane slug
+        # migrates with recipient = root pane via filename derivation.
+        s46mig_reset()
+        _mig3_w = s46mig_watcher("mig3")
+        _mig3_w.inbox_path = paths.TMP / "wake-inbox.w9-migroot.md"
+        _mig3_file = paths.LEGACY / "wake-inbox.w9-migroot.md"
+        _mig3_file.write_text(json.dumps(
+            {"message": "mig shadow root wake", "announced": [["worker-migsh", 7]],
+             "attempts": 3, "next_wall": time.time() - 5, "enq_wall": 1700000003.5}) + "\n")
+        _mig3_w._migrate_legacy_inboxes()
+        _mig3_e = _mig3_w.outbox[0] if _mig3_w.outbox else {}
+        check("wakemerge 46mig shadow-root: recipient=root pane by filename, attempts kept, shadow unlinked, root file persisted",
+              len(_mig3_w.outbox) == 1 and _mig3_e.get("recipient") == "w9:migroot"
+              and _mig3_e.get("attempts") == 3 and "mig shadow root wake" in _mig3_e.get("message", "")
+              and not _mig3_file.exists() and _mig3_w.inbox_path.exists()
+              and "mig shadow root wake" in _mig3_w.inbox_path.read_text(errors="replace"),
+              f"outbox={_mig3_w.outbox} shadow_exists={_mig3_file.exists()}")
+
+        # (mig4) empty + separator-only files: parse to zero entries,
+        # unlinked, nothing saved. Separator-only ("---\n" / "\n---\n\n")
+        # must not become a spurious "---" wake (D1).
+        s46mig_reset()
+        _mig4_w = s46mig_watcher("mig4")
+        _mig4_a = paths.LEGACY / "wake-inbox.w9-emptymig.md"
+        _mig4_b = paths.TMP / "wake-inbox.w9-blankmig.md"
+        _mig4_c = paths.LEGACY / "wake-inbox.w9-sepmig.md"
+        _mig4_d = paths.TMP / "wake-inbox.w9-sep2mig.md"
+        _mig4_a.write_text("")
+        _mig4_b.write_text("\n\n")
+        _mig4_c.write_text("---\n")
+        _mig4_d.write_text("\n---\n\n")
+        _mig4_w._migrate_legacy_inboxes()
+        check("wakemerge 46mig empty+separator-only: zero entries, files unlinked, no root inbox written, empty save returns True",
+              not _mig4_w.outbox and not _mig4_a.exists() and not _mig4_b.exists()
+              and not _mig4_c.exists() and not _mig4_d.exists()
+              and not _mig4_w.inbox_path.exists() and _mig4_w._save_outbox() is True,
+              f"outbox={_mig4_w.outbox} a={_mig4_a.exists()} b={_mig4_b.exists()} "
+              f"c={_mig4_c.exists()} d={_mig4_d.exists()}")
+
+        # (mig5) unreadable file (a directory where a file is expected):
+        # kept + logged, and migration continues with the readable file.
+        s46mig_reset()
+        _mig5_w = s46mig_watcher("mig5")
+        _mig5_bad = paths.TMP / "wake-inbox.w9-badmig.md"
+        _mig5_bad.mkdir()
+        _mig5_good = paths.LEGACY / "wake-inbox.w9-goodmig.md"
+        _mig5_good.write_text(json.dumps(
+            {"message": "mig readable despite unreadable sibling", "announced": [],
+             "attempts": 0, "enq_wall": 1700000004.5, "recipient": "w9:goodmig"}) + "\n")
+        _mig5_log_before = ""
+        try:
+            _mig5_log_before = paths.LOG.read_text(errors="replace")
+        except OSError:
+            _mig5_log_before = ""
+        _mig5_w._migrate_legacy_inboxes()
+        try:
+            _mig5_log = paths.LOG.read_text(errors="replace")[len(_mig5_log_before):]
+        except OSError:
+            _mig5_log = ""
+        check("wakemerge 46mig unreadable-kept: bad entry stays + logged, readable sibling still migrates",
+              _mig5_bad.is_dir() and not _mig5_good.exists()
+              and len(_mig5_w.outbox) == 1
+              and "mig readable despite unreadable sibling" in _mig5_w.outbox[0].get("message", "")
+              and "legacy inbox unreadable, kept" in _mig5_log,
+              f"bad_is_dir={_mig5_bad.is_dir()} outbox={_mig5_w.outbox} log={_mig5_log.strip()[:200]!r}")
+        s46mig_reset()
+
+        # (mig6) crash window: root save done, unlink skipped. Reconstruct
+        # that state (recreate the legacy file with identical bytes+mtime)
+        # and prove re-migration adds zero with the identical wake-id,
+        # because the legacy enq_wall comes from the file mtime.
+        s46mig_reset()
+        _mig6_w = s46mig_watcher("mig6")
+        _mig6_file = paths.LEGACY / "wake-inbox.w9-crashmig.md"
+        _mig6_file.write_text("\n---\nmig crash window wake\n")
+        os.utime(_mig6_file, ns=(1700000010000000000, 1700000010000000000))
+        _mig6_w._migrate_legacy_inboxes()
+        _mig6_msg1 = _mig6_w.outbox[0].get("message", "") if _mig6_w.outbox else ""
+        _mig6_expected_id = "wake-id: " + hashlib.sha1(
+            "|1700000010.000000|mig crash window wake".encode()).hexdigest()[:12]
+        _mig6_file.write_text("\n---\nmig crash window wake\n")
+        os.utime(_mig6_file, ns=(1700000010000000000, 1700000010000000000))
+        _mig6_w2, _mig6_box2 = fake_watcher("mig6", {}, {}, pane_id="w9:migroot",
+                                            fresh=False, fresh_inbox=False, meter=True)
+        _mig6_w2._load_outbox()
+        _mig6_w2._migrate_legacy_inboxes()
+        check("wakemerge 46mig crash-window re-run: dedupe adds zero, identical wake-id via mtime enq_wall, legacy unlinked",
+              len(_mig6_w2.outbox) == 1
+              and _mig6_w2.outbox[0].get("message", "") == _mig6_msg1
+              and _mig6_msg1.split("\n")[0] == _mig6_expected_id
+              and _mig6_w2.outbox[0].get("enq_wall") == 1700000010.0
+              and _mig6_w2.outbox[0].get("recipient") == "w9:crashmig"
+              and not _mig6_file.exists(),
+              f"first={_mig6_msg1!r} second={_mig6_w2.outbox} file_exists={_mig6_file.exists()}")
+
+        # (mig7) save gate: a failed root save keeps the legacy file; once
+        # the save succeeds the re-run dedupes in memory and unlinks it.
+        s46mig_reset()
+        _mig7_w = s46mig_watcher("mig7")
+        _mig7_file = paths.LEGACY / "wake-inbox.w9-savemig.md"
+        _mig7_file.write_text(json.dumps(
+            {"message": "mig save-gate wake", "announced": [], "attempts": 1,
+             "enq_wall": 1700000005.5, "recipient": "w9:savemig"}) + "\n")
+        _mig7_w._save_outbox = lambda: False
+        _mig7_w._migrate_legacy_inboxes()
+        _mig7_kept = _mig7_file.exists() and len(_mig7_w.outbox) == 1 and not _mig7_w.inbox_path.exists()
+        del _mig7_w.__dict__["_save_outbox"]
+        _mig7_saved = _mig7_w._save_outbox()
+        _mig7_w._migrate_legacy_inboxes()
+        check("wakemerge 46mig save-failed kept: legacy stays when _save_outbox is False; successful save returns True, re-run unlinks",
+              _mig7_kept and _mig7_saved is True and len(_mig7_w.outbox) == 1
+              and not _mig7_file.exists() and _mig7_w.inbox_path.exists(),
+              f"kept={_mig7_kept} saved={_mig7_saved} outbox={_mig7_w.outbox} file_exists={_mig7_file.exists()}")
+
+        # (mig8/B1) structured legacy entry lacking enq_wall: falls back to
+        # the file mtime (legacy_enq_wall), not time.time(), so the wake-id
+        # is the deterministic mtime pin and the crash-window re-migration
+        # (identical bytes+mtime recreated after the save) dedupes to zero.
+        s46mig_reset()
+        _mig8_w = s46mig_watcher("mig8")
+        _mig8_file = paths.LEGACY / "wake-inbox.w9-structcrash.md"
+        _mig8_bytes = json.dumps(
+            {"message": "mig struct no-enq wake", "announced": [], "attempts": 0}) + "\n"
+        _mig8_file.write_text(_mig8_bytes)
+        os.utime(_mig8_file, ns=(1700000011000000000, 1700000011000000000))
+        _mig8_w._migrate_legacy_inboxes()
+        _mig8_msg1 = _mig8_w.outbox[0].get("message", "") if _mig8_w.outbox else ""
+        _mig8_expected_id = "wake-id: " + hashlib.sha1(
+            "|1700000011.000000|mig struct no-enq wake".encode()).hexdigest()[:12]
+        _mig8_file.write_text(_mig8_bytes)
+        os.utime(_mig8_file, ns=(1700000011000000000, 1700000011000000000))
+        _mig8_w2, _mig8_box2 = fake_watcher("mig8", {}, {}, pane_id="w9:migroot",
+                                            fresh=False, fresh_inbox=False, meter=True)
+        _mig8_w2._load_outbox()
+        _mig8_w2._migrate_legacy_inboxes()
+        check("wakemerge 46mig structured-no-enq crash-window: enq_wall=file mtime, wake-id is the mtime sha1 pin, re-run adds zero",
+              len(_mig8_w2.outbox) == 1
+              and _mig8_w2.outbox[0].get("message", "") == _mig8_msg1
+              and _mig8_msg1.split("\n")[0] == _mig8_expected_id
+              and _mig8_w2.outbox[0].get("enq_wall") == 1700000011.0
+              and _mig8_w2.outbox[0].get("recipient") == "w9:structcrash"
+              and not _mig8_file.exists(),
+              f"first={_mig8_msg1!r} second={_mig8_w2.outbox} file_exists={_mig8_file.exists()}")
+
+        # (migloop/D6) loop-start integration (sec19 loop() idiom): a legacy
+        # wake-inbox present before loop() is folded into the root inbox by
+        # the loop-start load->migrate ordering, with the filename-derived
+        # recipient, and unlinked. next_wall far future keeps drain_outbox
+        # (run_timers) from delivering it during the bounded iteration.
+        s46mig_reset()
+        _migloop_w = s46mig_watcher("migloop")
+        _migloop_file = paths.LEGACY / "wake-inbox.w9-loopmig.md"
+        _migloop_file.write_text(json.dumps(
+            {"message": "mig loop-start wake", "announced": [], "attempts": 0,
+             "next_wall": time.time() + 3600, "enq_wall": 1700000012.5}) + "\n")
+        _migloop_ticks: list[int] = []
+
+        def _migloop_tick() -> None:
+            _migloop_ticks.append(1)
+            _migloop_w.stop = True
+
+        _migloop_w.tick = _migloop_tick
+        _migloop_w._sleep = lambda seconds: None
+        _migloop_rc = _migloop_w.loop()
+        _migloop_e = _migloop_w.outbox[0] if _migloop_w.outbox else {}
+        _migloop_rows = []
+        try:
+            _migloop_rows = [json.loads(ln) for ln in _migloop_w.inbox_path.read_text().splitlines() if ln.strip()]
+        except OSError:
+            _migloop_rows = []
+        check("wakemerge 46mig loop-start: legacy file folded into root inbox at loop start with correct recipient, unlinked",
+              _migloop_rc == 0 and len(_migloop_ticks) >= 1
+              and len(_migloop_w.outbox) == 1
+              and _migloop_e.get("recipient") == "w9:loopmig"
+              and "mig loop-start wake" in _migloop_e.get("message", "")
+              and not _migloop_file.exists() and len(_migloop_rows) == 1
+              and _migloop_rows[0].get("recipient") == "w9:loopmig",
+              f"rc={_migloop_rc} ticks={len(_migloop_ticks)} outbox={_migloop_w.outbox} "
+              f"rows={_migloop_rows} file_exists={_migloop_file.exists()}")
+
+        # (mig9/D4) identical legacy-markdown bytes as root inbox and
+        # LEGACY shadow, equal file mtimes: root load stamps enq=time.time()
+        # while the shadow candidate stamps enq=<file mtime>, so stamped
+        # dedupe misses; unstamped-body dedupe for legacy-markdown
+        # candidates keeps the count at 1 and the shadow still unlinks.
+        s46mig_reset()
+        _migd4eq_w = s46mig_watcher("mig9")
+        _migd4eq_w.inbox_path = paths.TMP / "wake-inbox.w9-migroot.md"
+        _migd4eq_bytes = "\n---\nmig d4 shadow wake\n"
+        _migd4eq_w.inbox_path.write_text(_migd4eq_bytes)
+        os.utime(_migd4eq_w.inbox_path, ns=(1700000020000000000, 1700000020000000000))
+        _migd4eq_shadow = paths.LEGACY / "wake-inbox.w9-migroot.md"
+        _migd4eq_shadow.write_text(_migd4eq_bytes)
+        os.utime(_migd4eq_shadow, ns=(1700000020000000000, 1700000020000000000))
+        _migd4eq_w._load_outbox()
+        _migd4eq_w._migrate_legacy_inboxes()
+        _migd4eq_rows = []
+        try:
+            _migd4eq_rows = [json.loads(ln) for ln in _migd4eq_w.inbox_path.read_text().splitlines() if ln.strip()]
+        except OSError:
+            _migd4eq_rows = []
+        check("wakemerge 46mig d4-shadow-equal-mtimes: identical markdown root+shadow dedupes to count=1 for recipient, shadow unlinked, no legacy flag persisted",
+              len([e for e in _migd4eq_w.outbox if e.get("recipient") == "w9:migroot"]) == 1
+              and len(_migd4eq_w.outbox) == 1
+              and not _migd4eq_shadow.exists() and _migd4eq_w.inbox_path.exists()
+              and all("_legacy_markdown" not in r for r in _migd4eq_rows) and len(_migd4eq_rows) == 1,
+              f"outbox={_migd4eq_w.outbox} rows={_migd4eq_rows} shadow_exists={_migd4eq_shadow.exists()}")
+
+        # (mig10/D4) same identical markdown bytes, shadow mtime differs
+        # (+3600s): body dedupe still keeps the count at 1.
+        s46mig_reset()
+        _migd4diff_w = s46mig_watcher("mig10")
+        _migd4diff_w.inbox_path = paths.TMP / "wake-inbox.w9-migroot.md"
+        _migd4diff_bytes = "\n---\nmig d4 shadow wake\n"
+        _migd4diff_w.inbox_path.write_text(_migd4diff_bytes)
+        os.utime(_migd4diff_w.inbox_path, ns=(1700000020000000000, 1700000020000000000))
+        _migd4diff_shadow = paths.LEGACY / "wake-inbox.w9-migroot.md"
+        _migd4diff_shadow.write_text(_migd4diff_bytes)
+        os.utime(_migd4diff_shadow, ns=(1700003620000000000, 1700003620000000000))
+        _migd4diff_w._load_outbox()
+        _migd4diff_w._migrate_legacy_inboxes()
+        check("wakemerge 46mig d4-shadow-differing-mtimes: identical markdown root+shadow (+3600s shadow mtime) dedupes to count=1 for recipient, shadow unlinked",
+              len([e for e in _migd4diff_w.outbox if e.get("recipient") == "w9:migroot"]) == 1
+              and len(_migd4diff_w.outbox) == 1
+              and not _migd4diff_shadow.exists() and _migd4diff_w.inbox_path.exists(),
+              f"outbox={_migd4diff_w.outbox} shadow_exists={_migd4diff_shadow.exists()}")
+
+        # (mig11/D4 guard) a structured legacy entry with the same body
+        # text as an existing entry but a distinct enq_wall is a legit
+        # repeat: body dedupe applies only to legacy-markdown candidates,
+        # so this one is appended (count increases by one).
+        s46mig_reset()
+        _migd4st_w = s46mig_watcher("mig11")
+        _migd4st_w.inbox_path = paths.TMP / "wake-inbox.w9-migroot.md"
+        _migd4st_w.inbox_path.write_text("\n---\nmig d4 structured guard wake\n")
+        os.utime(_migd4st_w.inbox_path, ns=(1700000020000000000, 1700000020000000000))
+        _migd4st_shadow = paths.LEGACY / "wake-inbox.w9-migroot.md"
+        _migd4st_shadow.write_text(json.dumps(
+            {"message": "mig d4 structured guard wake", "announced": [], "attempts": 0,
+             "enq_wall": 1700000030.5, "recipient": "w9:migroot"}) + "\n")
+        _migd4st_w._load_outbox()
+        _migd4st_w._migrate_legacy_inboxes()
+        check("wakemerge 46mig d4-structured-guard: structured repeat with distinct enq_wall is not body-deduped, appended count=2, shadow unlinked",
+              len([e for e in _migd4st_w.outbox if e.get("recipient") == "w9:migroot"]) == 2
+              and len(_migd4st_w.outbox) == 2
+              and any(e.get("enq_wall") == 1700000030.5 for e in _migd4st_w.outbox)
+              and not _migd4st_shadow.exists(),
+              f"outbox={_migd4st_w.outbox} shadow_exists={_migd4st_shadow.exists()}")
+    finally:
+        _uncap(_mig_saved)
+        shutil.rmtree(_mig_root, ignore_errors=True)
+
     # (j)-(l) status <slug>: verdict table, queue seed/read-only, unknown/invalid.
     s46st = {"rows": [], "reg": {}}
 
-    def s46_status_call(slug, stage, pane_status, has_report):
+    def s46_status_call(slug, stage, pane_status, has_report, report_status="done"):
         s46st["rows"] = ([] if pane_status is None else [
             {"name": f"foreman-{slug}", "pane_id": "w9:s46p", "workspace_id": "w9",
              "agent_status": pane_status}])
@@ -4678,7 +5197,7 @@ def selftest() -> int:
         report_path.unlink(missing_ok=True)
         (paths.LEGACY / "out" / f"foreman-{slug}.md").unlink(missing_ok=True)
         if has_report:
-            report_path.write_text("status: done\nqueued-case report\n")
+            report_path.write_text(f"status: {report_status}\nqueued-case report\n")
         try:
             return _capout(lambda: status_doctor.cmd_status(argparse.Namespace(slug=slug)))
         finally:
@@ -4690,16 +5209,27 @@ def selftest() -> int:
     ])
     try:
         for _s46_slug, _s46_stage, _s46_pstatus, _s46_report, _s46_expected in (
-                ("s46aa1", "working", None, True, "finished"),
-                ("s46bb2", "review", "idle", False, "finished"),
+                ("s46aa1", "working", None, True, "unknown"),
+                ("s46bb2", "review", "idle", False, "not finished"),
                 ("s46cc3", "shipped", "working", False, "not finished"),
                 ("s46dd4", "working", "idle", False, "not finished"),
-                ("s46ee5", "shipped", None, False, "unknown")):
+                ("s46ee5", "shipped", None, False, "unknown"),
+                ("s46ff6", "working", "done", True, "finished"),
+                ("s46gg7", "shipped", "idle", False, "finished"),
+                ("s46jj0", "working", "working", True, "not finished")):
             _s46_rc, _s46_out = s46_status_call(_s46_slug, _s46_stage, _s46_pstatus, _s46_report)
             check(f"wakemerge 46j status verdict {_s46_slug} -> {_s46_expected}",
                   _s46_rc == 0 and f"status for {_s46_slug}:" in _s46_out
                   and f"verdict: {_s46_expected}" in _s46_out and f"stage: {_s46_stage}" in _s46_out,
                   f"out={_s46_out!r}")
+        _s46_rc_b, _s46_out_b = s46_status_call("s46hh8", "shipped", "idle", True, "blocked - waiting")
+        _s46_rc_p, _s46_out_p = s46_status_call("s46ii9", "shipped", "blocked", True, "done")
+        _s46_rc_e, _s46_out_e = s46_status_call("s46kk1", "shipped", "idle", True, "error - boom")
+        check("wakemerge 46j status verdict blocked overrides shipped/done (token and pane)",
+              _s46_rc_b == 0 and "verdict: not finished" in _s46_out_b
+              and _s46_rc_p == 0 and "verdict: not finished" in _s46_out_p
+              and _s46_rc_e == 0 and "verdict: not finished" in _s46_out_e,
+              f"blocked_token={_s46_out_b!r} pane_blocked={_s46_out_p!r} error_token={_s46_out_e!r}")
         # (k) queue seed: fresh, then stale; both read-only.
         s46q_slug = "s46queue"
         s46q_target = f"foreman-{s46q_slug}"
@@ -4813,7 +5343,7 @@ def selftest() -> int:
             lambda: status_doctor.cmd_status(argparse.Namespace(slug=s46d_slug)))
         check("wakemerge 46j de-numbered slug: effective slug for pane/report/stage (base task)",
               _s46d_rc == 0 and f"status for {s46d_slug}:" in _s46d_out
-              and "verdict: finished" in _s46d_out
+              and "verdict: not finished" in _s46d_out
               and f"pane: foreman-{s46d_effective} idle" in _s46d_out
               and "stage: review" in _s46d_out
               and f"foreman-{s46d_effective}.md (missing)" in _s46d_out
@@ -5741,6 +6271,45 @@ def selftest() -> int:
           f"lookup={_i_lookup}/{_i_lookup_sig} stay={_i_stay}/{_i_stay_sig} ok={_i_ok}/{_i_ok_sig}")
     _t47_pid_path.unlink(missing_ok=True)
 
+    # (j) C-tree: write_tree_map is atomic (sibling .{pid}.tmp replaced, none
+    #     left) and round-trips; tree_map_lock is a real TMP flock: a second
+    #     LOCK_NB probe blocks while held, succeeds after release (finally
+    #     in the contextmanager closes the fd).
+    _t47j_root = "w9:t47jroot"
+    _t47j_data = {"root": _t47j_root, "workspace": "ws47j",
+                  "panes": {_t47j_root: _t47_entry(None)}}
+    paths.write_tree_map(_t47j_root, _t47j_data)
+    _t47j_path = paths.tree_map_file(_t47j_root)
+    _t47j_leftovers = [p.name for p in _t47j_path.parent.iterdir()
+                       if p.name.startswith(f".{_t47j_path.name}.") and p.name.endswith(".tmp")]
+    _t47k_root = "w9:t47kroot"
+    _t47k_lock_path = paths.TMP / f"herdr-watch-tree.{paths.pane_slug(_t47k_root)}.lock"
+    _t47k_blocked = False
+    _t47k_after = False
+    with paths.tree_map_lock(_t47k_root):
+        _t47k_probe = _t47k_lock_path.open("a")
+        try:
+            try:
+                fcntl.flock(_t47k_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                _t47k_blocked = True
+        finally:
+            _t47k_probe.close()
+    _t47k_probe2 = _t47k_lock_path.open("a")
+    try:
+        try:
+            fcntl.flock(_t47k_probe2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _t47k_after = True
+        except OSError:
+            _t47k_after = False
+    finally:
+        _t47k_probe2.close()
+    check("treelife 47j tree lock+atomic: write leaves no .tmp sibling and round-trips; lock held blocks LOCK_NB probe, release allows",
+          paths.read_tree_map(_t47j_root) == _t47j_data and _t47j_leftovers == []
+          and _t47k_blocked and _t47k_after
+          and _t47k_lock_path.parent == paths.TMP,
+          f"leftovers={_t47j_leftovers} blocked={_t47k_blocked} after={_t47k_after} lock={_t47k_lock_path}")
+
     # 49. chainwake: registration-at-dispatch chains in the tree map; the
     # watcher stamps pending by chain.recipient (here a non-root foreman
     # under the root watcher, proving both dispatch levels), completes on
@@ -6256,6 +6825,52 @@ def selftest() -> int:
           and cw_derived_new is not None and cw_derived_new not in (cw_cid1, cw_cid2, cw_cid3)
           and (cw_derived_chains.get(cw_derived_new or "", {}).get("members") == [tr_b3]),
           f"join={cw_derived_join} want={cw_cid3} new={cw_derived_new}")
+
+    # C-tree locked RMW (D5): spy on paths.tree_map_lock -- the spy sets an
+    # Event before delegating to the real lock, so the proof that
+    # register_chain_dispatch actually takes the lock is deterministic (not
+    # join(timeout) timing): while main holds the lock, event fired + thread
+    # alive + no cid; then release and it succeeds re-reading under the lock.
+    import threading as _threading47
+    cw_lock_result: dict = {}
+
+    def _cw_lock_run():
+        try:
+            cw_lock_result["cid"] = paths.register_chain_dispatch(tr_fa, tr_a1, working={tr_a1})
+        except Exception as _cw_lock_exc:  # noqa: BLE001 - asserted below, not swallowed
+            cw_lock_result["err"] = _cw_lock_exc
+
+    _cw_real_lock = paths.tree_map_lock
+    cw_lock_attempted = _threading47.Event()
+
+    def _cw_spy_lock(root):
+        cw_lock_attempted.set()
+        return _cw_real_lock(root)
+
+    cw_lock_thread = None
+    cw_lock_waited = False
+    try:
+        with _cw_real_lock(tr_root):
+            paths.tree_map_lock = _cw_spy_lock
+            cw_lock_thread = _threading47.Thread(target=_cw_lock_run, daemon=True)
+            cw_lock_thread.start()
+            cw_lock_attempted.wait(timeout=5)
+            cw_lock_waited = (cw_lock_attempted.is_set()
+                              and cw_lock_thread.is_alive()
+                              and "cid" not in cw_lock_result)
+    finally:
+        paths.tree_map_lock = _cw_real_lock
+    if cw_lock_thread is not None:
+        cw_lock_thread.join(timeout=5)
+    cw_lock_chains = (paths.read_tree_map(tr_root) or {}).get("chains") or {}
+    check("chainwake registration waits on pre-held tree lock then succeeds (C-tree)",
+          cw_lock_waited and cw_lock_thread is not None and not cw_lock_thread.is_alive()
+          and cw_lock_result.get("cid") is not None and "err" not in cw_lock_result
+          and any(rec.get("members") == [tr_a1] for rec in cw_lock_chains.values()
+                  if isinstance(rec, dict)),
+          f"waited={cw_lock_waited} attempted={cw_lock_attempted.is_set()} "
+          f"alive={cw_lock_thread.is_alive() if cw_lock_thread is not None else None} "
+          f"result={cw_lock_result!r}")
 
     # legacy: no tree map at all keeps today's sibling hold exactly.
     cw_w, cw_box = tr_watcher("cwlegacy", {

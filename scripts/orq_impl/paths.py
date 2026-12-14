@@ -6,6 +6,8 @@ __file__ here is scripts/orq_impl/paths.py, so SKILL is parents[2] and ENTRY
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -262,6 +264,12 @@ def pane_slug(pane: str) -> str:
     return pane.replace(":", "-")
 
 
+def pane_from_slug(slug: str) -> str:
+    # Inverse of pane_slug for the first dash only (declared_root precedent):
+    # "w9-foreman-x" -> "w9:foreman-x".
+    return slug.replace("-", ":", 1)
+
+
 def control_file(name: str) -> Path:
     """A per-pane control file: the legacy one while it exists, else the new root.
 
@@ -348,7 +356,28 @@ def read_tree_map(root: str) -> dict | None:
 def write_tree_map(root: str, data: dict) -> None:
     path = tree_map_file(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, sort_keys=True))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    atomic_write(tmp, path, json.dumps(data, sort_keys=True))
+
+
+@contextlib.contextmanager
+def tree_map_lock(root: str):
+    # Mirrors registry_lock (registry.py:52-68): writer path only, lock
+    # failure raises OrqError, never proceeds unlocked. Lock file always
+    # under TMP (canonical), never LEGACY, even for a legacy map file.
+    # Callers never hold the registry lock while taking this lock.
+    lock_path = TMP / f"herdr-watch-tree.{pane_slug(root)}.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("a")
+    except OSError as error:
+        raise OrqError(f"tree map lock unavailable ({lock_path}: {error})") from error
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as error:
+            raise OrqError(f"tree map lock unavailable ({lock_path}: {error})") from error
+        yield
 
 
 def declared_root(data: dict, path: Path) -> str:
@@ -393,15 +422,16 @@ def resolve_root(pane: str) -> str:
 
 def record_tree_spawn(spawner: str, pane_id: str, name: str, role: str, slug: str, workspace: str) -> str:
     root = resolve_root(spawner)
-    data = read_tree_map(root)
-    if data is None:
-        data = {"root": root, "workspace": workspace,
-                "panes": {root: {"name": "", "parent": None, "role": "", "slug": ""}}}
-    elif not data.get("workspace"):
-        data["workspace"] = workspace
-    data["panes"][pane_id] = {"name": name, "parent": spawner, "role": role, "slug": slug}
-    write_tree_map(root, data)
-    return root
+    with tree_map_lock(root):
+        data = read_tree_map(root)
+        if data is None:
+            data = {"root": root, "workspace": workspace,
+                    "panes": {root: {"name": "", "parent": None, "role": "", "slug": ""}}}
+        elif not data.get("workspace"):
+            data["workspace"] = workspace
+        data["panes"][pane_id] = {"name": name, "parent": spawner, "role": role, "slug": slug}
+        write_tree_map(root, data)
+        return root
 
 
 def register_chain_dispatch(recipient: str, pane_id: str, *,
@@ -420,72 +450,81 @@ def register_chain_dispatch(recipient: str, pane_id: str, *,
     if cap <= 0:
         return None
     root = resolve_root(recipient)
-    data = read_tree_map(root)
-    if data is None:
+    # Unlocked pre-check (re-validated under the lock below): no map or a
+    # non-child pane returns None without deriving the working set.
+    _pre = read_tree_map(root)
+    _pre_panes = _pre.get("panes") if isinstance(_pre, dict) else None
+    _pre_entry = _pre_panes.get(pane_id) if isinstance(_pre_panes, dict) else None
+    if not isinstance(_pre_entry, dict) or _pre_entry.get("parent") != recipient:
         return None
-    panes = data.get("panes")
-    entry = panes.get(pane_id) if isinstance(panes, dict) else None
-    if not isinstance(entry, dict) or entry.get("parent") != recipient:
-        return None
-    now = time.time()
-    raw_chains = data.get("chains")
-    chains = raw_chains if isinstance(raw_chains, dict) else {}
-
-    def _valid(rec):
-        return (isinstance(rec, dict) and isinstance(rec.get("recipient"), str)
-                and isinstance(rec.get("members"), list)
-                and all(isinstance(m, str) for m in rec["members"])
-                and isinstance(rec.get("cap_wall"), (int, float))
-                and not isinstance(rec.get("cap_wall"), bool))
-
-    # Detach this pane from any existing chain of this recipient (a pane is
-    # in at most one chain per recipient); drop now-empty chains.
-    for cid in list(chains):
-        rec = chains[cid]
-        if _valid(rec) and rec["recipient"] == recipient and pane_id in rec["members"]:
-            rec["members"] = [m for m in rec["members"] if m != pane_id]
-            if not rec["members"]:
-                del chains[cid]
-    # GC this recipient's expired chains.
-    for cid in list(chains):
-        rec = chains[cid]
-        if _valid(rec) and rec["recipient"] == recipient and rec["cap_wall"] <= now:
-            del chains[cid]
     if working is None:
         # Best-effort derive from the same live rows watchstate uses
         # (pane_id / agent_status); failure => empty => create, never join.
+        # Derived BEFORE the tree lock so a slow snapshot never holds it.
         try:
             working = {row.get("pane_id") for row in snapshot_agents()
                        if isinstance(row, dict) and row.get("agent_status") == "working"
                        and isinstance(row.get("pane_id"), str)}
         except Exception:
             working = set()
-    join_id = None
-    join_created = None
-    for cid, rec in chains.items():
-        if not _valid(rec) or rec["recipient"] != recipient or rec["cap_wall"] <= now:
-            continue
-        if any(m in working for m in rec["members"]):
-            created = rec.get("created_wall")
-            created = created if isinstance(created, (int, float)) else 0.0
-            if join_id is None or created < join_created:
-                join_id, join_created = cid, created
-    if join_id is not None:
-        chains[join_id]["members"].append(pane_id)
+    with tree_map_lock(root):
+        data = read_tree_map(root)
+        if data is None:
+            return None
+        panes = data.get("panes")
+        entry = panes.get(pane_id) if isinstance(panes, dict) else None
+        if not isinstance(entry, dict) or entry.get("parent") != recipient:
+            return None
+        now = time.time()
+        raw_chains = data.get("chains")
+        chains = raw_chains if isinstance(raw_chains, dict) else {}
+
+        def _valid(rec):
+            return (isinstance(rec, dict) and isinstance(rec.get("recipient"), str)
+                    and isinstance(rec.get("members"), list)
+                    and all(isinstance(m, str) for m in rec["members"])
+                    and isinstance(rec.get("cap_wall"), (int, float))
+                    and not isinstance(rec.get("cap_wall"), bool))
+
+        # Detach this pane from any existing chain of this recipient (a pane is
+        # in at most one chain per recipient); drop now-empty chains.
+        for cid in list(chains):
+            rec = chains[cid]
+            if _valid(rec) and rec["recipient"] == recipient and pane_id in rec["members"]:
+                rec["members"] = [m for m in rec["members"] if m != pane_id]
+                if not rec["members"]:
+                    del chains[cid]
+        # GC this recipient's expired chains.
+        for cid in list(chains):
+            rec = chains[cid]
+            if _valid(rec) and rec["recipient"] == recipient and rec["cap_wall"] <= now:
+                del chains[cid]
+        join_id = None
+        join_created = None
+        for cid, rec in chains.items():
+            if not _valid(rec) or rec["recipient"] != recipient or rec["cap_wall"] <= now:
+                continue
+            if any(m in working for m in rec["members"]):
+                created = rec.get("created_wall")
+                created = created if isinstance(created, (int, float)) else 0.0
+                if join_id is None or created < join_created:
+                    join_id, join_created = cid, created
+        if join_id is not None:
+            chains[join_id]["members"].append(pane_id)
+            data["chains"] = chains
+            write_tree_map(root, data)
+            return join_id
+        base = f"{pane_slug(recipient)}-{int(now * 1000)}"
+        cid = base
+        suffix = 2
+        while cid in chains:
+            cid = f"{base}-{suffix}"
+            suffix += 1
+        chains[cid] = {"recipient": recipient, "members": [pane_id],
+                       "created_wall": now, "cap_wall": now + cap}
         data["chains"] = chains
         write_tree_map(root, data)
-        return join_id
-    base = f"{pane_slug(recipient)}-{int(now * 1000)}"
-    cid = base
-    suffix = 2
-    while cid in chains:
-        cid = f"{base}-{suffix}"
-        suffix += 1
-    chains[cid] = {"recipient": recipient, "members": [pane_id],
-                   "created_wall": now, "cap_wall": now + cap}
-    data["chains"] = chains
-    write_tree_map(root, data)
-    return cid
+        return cid
 
 
 def remove_tree_panes(pane_ids: list[str]) -> list[str]:
@@ -495,37 +534,44 @@ def remove_tree_panes(pane_ids: list[str]) -> list[str]:
         data = read_tree_map_file(path)
         if data is None:
             continue
-        panes = data["panes"]
-        root_id = declared_root(data, path)
-        hits = wanted & set(panes)
-        raw_chains = data.get("chains") if isinstance(data.get("chains"), dict) else {}
-        chain_hits = any(isinstance(rec, dict) and isinstance(rec.get("members"), list)
-                         and wanted & {m for m in rec["members"] if isinstance(m, str)}
-                         for rec in raw_chains.values())
-        if not hits and root_id not in wanted and not chain_hits:
-            continue
-        remaining = {pid: entry for pid, entry in panes.items() if pid not in hits}
-        if root_id in wanted:
-            path.unlink(missing_ok=True)
-            removed.append(root_id)
-        elif not remaining:
-            path.unlink(missing_ok=True)
-        else:
-            data["panes"] = remaining
-            if isinstance(data.get("chains"), dict):
-                chains = {}
-                for cid, rec in data["chains"].items():
-                    if isinstance(rec, dict) and isinstance(rec.get("members"), list):
-                        members = [m for m in rec["members"]
-                                   if not isinstance(m, str) or m not in wanted]
-                        if members:
-                            rec = dict(rec)
-                            rec["members"] = members
+        # Per-file lock keyed by the declared root; the read that keys it is
+        # only a hint, so re-read under the lock before modify/write/unlink.
+        with tree_map_lock(declared_root(data, path)):
+            data = read_tree_map_file(path)
+            if data is None:
+                continue
+            panes = data["panes"]
+            root_id = declared_root(data, path)
+            hits = wanted & set(panes)
+            raw_chains = data.get("chains") if isinstance(data.get("chains"), dict) else {}
+            chain_hits = any(isinstance(rec, dict) and isinstance(rec.get("members"), list)
+                             and wanted & {m for m in rec["members"] if isinstance(m, str)}
+                             for rec in raw_chains.values())
+            if not hits and root_id not in wanted and not chain_hits:
+                continue
+            remaining = {pid: entry for pid, entry in panes.items() if pid not in hits}
+            if root_id in wanted:
+                path.unlink(missing_ok=True)
+                removed.append(root_id)
+            elif not remaining:
+                path.unlink(missing_ok=True)
+            else:
+                data["panes"] = remaining
+                if isinstance(data.get("chains"), dict):
+                    chains = {}
+                    for cid, rec in data["chains"].items():
+                        if isinstance(rec, dict) and isinstance(rec.get("members"), list):
+                            members = [m for m in rec["members"]
+                                       if not isinstance(m, str) or m not in wanted]
+                            if members:
+                                rec = dict(rec)
+                                rec["members"] = members
+                                chains[cid] = rec
+                        else:
                             chains[cid] = rec
-                    else:
-                        chains[cid] = rec
-                data["chains"] = chains
-            path.write_text(json.dumps(data, sort_keys=True))
+                    data["chains"] = chains
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                atomic_write(tmp, path, json.dumps(data, sort_keys=True))
     return sorted(removed)
 
 
