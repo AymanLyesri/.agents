@@ -114,9 +114,11 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         # cap expiry (fire_wall) first, else sibling-cleared for that bucket.
         for recipient, entries in list(self._pending_buckets().items()):
             # Chained entries first, per chain: blocked/gone flushes the
-            # whole arrived chain at once; a completed set flushes as one;
-            # otherwise only the chain cap (fire_wall) flushes the arrived
-            # subset. A stamp whose record vanished is due-only.
+            # arrived subset at once; a completed set flushes as one;
+            # metered overflow leftovers (fire_wall stamped due at
+            # watchmachine.py:306) follow up next tick. Chained entries
+            # otherwise carry fire_wall=None and never flush on time; a
+            # vanished record's stamp is due only when metered.
             records = self._chain_records()
             chain_ids = sorted({entry["chain"] for entry in entries
                                 if isinstance(entry, dict)
@@ -131,7 +133,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
                     self.flush("blocked", recipient, chain=cid)
                 elif cid in records and self._chain_complete(cid):
                     self.flush("chain-complete", recipient, chain=cid)
-                elif any(isinstance(entry.get("fire_wall"), (int, float))
+                elif any(entry.get("metered") and isinstance(entry.get("fire_wall"), (int, float))
                          and entry["fire_wall"] <= time.time() for entry in chain_entries):
                     self.flush("cap", recipient, chain=cid)
             # Unchained subset keeps the legacy cap/sibling-cleared logic,

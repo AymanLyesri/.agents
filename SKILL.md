@@ -695,15 +695,22 @@ honest.
   under one parent is registered as one chain (a dependent child needed
   before the next dispatch is a chain of one and wakes at its barrier as
   today), and the parent receives ONE merged wake when the predetermined
-  set completes — no early wake while sibling members are outstanding.
-  A blocked/gone member flushes its chain's arrived subset at once;
-  `HERDR_WATCH_CHAIN_CAP_MS` (default 120000, 120 s) flushes the arrived
-  subset as one at the cap (later settles wake again), while `0` stops new
-  chain registration (legacy sibling hold for new settles; in-flight chains
-  finish under their existing cap). With no tree map or no chain
-  registration the legacy sibling hold is unchanged, and
-  `ORQ_HOLD_SCOPE=all` applies to unregistered settles only — chain rules
-  supersede it for registered members. Unchained, with no same-family
+  set completes — no early wake while sibling members are outstanding,
+  however long they take: there is no time cap on a registered chain's
+  flush, only completion or a blocked/gone member releases it. The kept
+  exception is metered overflow leftovers from a flush that already
+  happened following up on the next tick — a rate-limit follow-up, not a
+  time cap on the chain.
+  `HERDR_WATCH_CHAIN_CAP_MS` (default 120000, 120 s) bounds only the join
+  window: a dispatch joins an unexpired chain of its recipient iff a
+  member is proven working, joining never extends the window, and `0`
+  stops new chain registration entirely (legacy sibling hold for new
+  settles). A blocked/gone member flushes its chain's arrived subset at
+  once; members still outstanding settle afterwards and complete the
+  chain's residual wake. With no tree map or no chain registration the
+  legacy sibling hold is unchanged, and `ORQ_HOLD_SCOPE=all` applies to
+  unregistered settles only — chain rules supersede it for registered
+  members. Unchained, with no same-family
   sibling `working`, a settle flushes immediately; with a same-family
   sibling still `working`, it is held up to the cap
   (policy default 120 s, `HERDR_WATCH_HOLD_MAX_MS`; `0` = kill-switch, old

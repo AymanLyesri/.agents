@@ -66,10 +66,10 @@ def _hold_max_s() -> float:
 
 
 def _chain_cap_s() -> float:
-    # policy: chain-complete wake cap, default 120s; env
+    # policy: chain join window, default 120s; env
     # HERDR_WATCH_CHAIN_CAP_MS int ms >=0 (0 stops new chain registration,
-    # legacy sibling hold for new settles; in-flight chains finish under
-    # their existing cap); invalid/negative -> default, via _hold_max_s idiom.
+    # legacy sibling hold for new settles; in-flight chains finish by
+    # completion, no flush cap); invalid/negative -> default, via _hold_max_s idiom.
     try:
         ms = _envnum("HERDR_WATCH_CHAIN_CAP_MS", 120000)
     except ValueError:
@@ -494,11 +494,6 @@ def register_chain_dispatch(recipient: str, pane_id: str, *,
                 rec["members"] = [m for m in rec["members"] if m != pane_id]
                 if not rec["members"]:
                     del chains[cid]
-        # GC this recipient's expired chains.
-        for cid in list(chains):
-            rec = chains[cid]
-            if _valid(rec) and rec["recipient"] == recipient and rec["cap_wall"] <= now:
-                del chains[cid]
         join_id = None
         join_created = None
         for cid, rec in chains.items():

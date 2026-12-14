@@ -6313,9 +6313,12 @@ def selftest() -> int:
     # 49. chainwake: registration-at-dispatch chains in the tree map; the
     # watcher stamps pending by chain.recipient (here a non-root foreman
     # under the root watcher, proving both dispatch levels), completes on
-    # the predetermined member set, and flushes chain-scoped on
-    # blocked/gone/cap. HERDR_WATCH_CHAIN_CAP_MS 0 stops new registration
-    # (legacy for new settles; in-flight chains finish under their cap).
+    # the predetermined member set with no time cap: completion flushes
+    # merged, blocked/gone flushes the arrived subset, and metered
+    # overflow leftovers follow up on the next tick.
+    # HERDR_WATCH_CHAIN_CAP_MS bounds only the join window; 0 stops new
+    # registration (legacy for new settles; in-flight chains hold until
+    # complete or blocked/gone).
     def cw_data(chains, extra=None):
         _d = tr_map_data(extra=extra)
         _d["chains"] = chains
@@ -6409,8 +6412,37 @@ def selftest() -> int:
           and "[herdr event] worker-tra-2 gone" in cw_box[0] and not cw_w.pending,
           f"pre={cw_pre} box={len(cw_box)}")
 
-    # cap flushes the arrived subset only; the later settle completes the
-    # residual as a NEW wake and the capped settle is never re-shipped.
+    # blocked past the join window: held past cap (no time flush), a
+    # blocked member flushes the arrived subset at once, and the
+    # residual completes on the last member.
+    cw_report("worker-tra-3")
+    cw_w, cw_box = tr_watcher("cwholdblk", cw_panes({
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b3: tr_entry("worker-tra-3", "working")}),
+        cw_data({"cwholdblk1": cw_rec(tr_fa, [tr_a1, tr_a2, tr_b3], cap_s=0.3)},
+                extra=cw_extra_a3))
+    cw_w.ingest(tr_a1, "idle")
+    time.sleep(0.45)
+    cw_w.run_timers()
+    cw_held = (len(cw_box), sorted(cw_w.pending))
+    cw_w.ingest(tr_a2, "blocked")
+    cw_mid = len(cw_box)
+    cw_w.ingest(tr_b3, "idle")
+    cw_joined = "\n\n".join(cw_box)
+    check("chainhold blocked past cap flushes arrived subset at once, residual completes",
+          cw_held == (0, ["worker-tra"]) and cw_mid == 1 and len(cw_box) == 2
+          and "[herdr event] worker-tra " in cw_box[0]
+          and "[herdr event] worker-tra-2 blocked" in cw_box[0]
+          and "worker-tra-3" not in cw_box[0]
+          and "[herdr event] worker-tra-3 " in cw_box[1]
+          and all(cw_joined.count(f"[herdr event] {n} ") == 1
+                  for n in ("worker-tra", "worker-tra-2", "worker-tra-3"))
+          and not cw_w.pending,
+          f"held={cw_held} mid={cw_mid} box={len(cw_box)}")
+
+    # late settle past the join window: no time flush of the arrived
+    # subset; held until the last member, then one merged wake.
     cw_w, cw_box = tr_watcher("cwcap", cw_panes({
         tr_a1: tr_entry("worker-tra", "working"),
         tr_a2: tr_entry("worker-tra-2", "working")}),
@@ -6419,18 +6451,20 @@ def selftest() -> int:
     cw_pre = len(cw_box)
     time.sleep(0.45)
     cw_w.run_timers()
-    cw_at_cap = (len(cw_box), list(cw_w.chain_flushed.get("cwcap1") or []))
+    cw_held = (len(cw_box), sorted(cw_w.pending), cw_w.flush_at)
     cw_w.ingest(tr_a2, "idle")
     cw_joined = "\n\n".join(cw_box)
-    check("chainwake cap flushes arrived only; later settle new wake, no duplicate",
-          cw_pre == 0 and cw_at_cap == (1, [tr_a1]) and len(cw_box) == 2
+    check("chainhold late settle past cap held, one merged wake at last member",
+          cw_pre == 0 and cw_held == (0, ["worker-tra"], None) and len(cw_box) == 1
+          and "[herdr event] worker-tra " in cw_box[0]
+          and "[herdr event] worker-tra-2 " in cw_box[0]
           and cw_joined.count("[herdr event] worker-tra ") == 1
           and cw_joined.count("[herdr event] worker-tra-2 ") == 1
           and not cw_w.pending,
-          f"at_cap={cw_at_cap} box={len(cw_box)}")
+          f"held={cw_held} box={len(cw_box)}")
 
-    # treeless tick after a partial (cap) flush must not prune the flushed
-    # accounting: the residual still completes promptly when the tree returns.
+    # treeless tick past the join window: the held chain is retained
+    # (no prune, no flush) and completes when the tree returns.
     cw_w, cw_box = tr_watcher("cwtreeless", cw_panes({
         tr_a1: tr_entry("worker-tra", "working"),
         tr_a2: tr_entry("worker-tra-2", "working")}),
@@ -6438,21 +6472,22 @@ def selftest() -> int:
     cw_w.ingest(tr_a1, "idle")
     time.sleep(0.45)
     cw_w.run_timers()
-    cw_tl_at_cap = (len(cw_box), list(cw_w.chain_flushed.get("cwtreeless1") or []))
+    cw_tl_held = (len(cw_box), sorted(cw_w.pending))
     cw_w.tree = None
     cw_w.run_timers()
-    cw_tl_retained = list(cw_w.chain_flushed.get("cwtreeless1") or [])
+    cw_tl_retained = (len(cw_box), sorted(cw_w.pending))
     cw_w.reload_tree()
     cw_w.ingest(tr_a2, "idle")
-    check("chainwake treeless tick after partial flush retains flushed accounting",
-          cw_tl_at_cap == (1, [tr_a1]) and cw_tl_retained == [tr_a1]
-          and len(cw_box) == 2
-          and "[herdr event] worker-tra-2 " in cw_box[1]
-          and "worker-tra " not in cw_box[1] and not cw_w.pending,
-          f"at_cap={cw_tl_at_cap} retained={cw_tl_retained} box={len(cw_box)}")
+    check("chainhold treeless tick past cap retains held chain",
+          cw_tl_held == (0, ["worker-tra"]) and cw_tl_retained == (0, ["worker-tra"])
+          and len(cw_box) == 1
+          and "[herdr event] worker-tra " in cw_box[0]
+          and "[herdr event] worker-tra-2 " in cw_box[0] and not cw_w.pending,
+          f"held={cw_tl_held} retained={cw_tl_retained} box={len(cw_box)}")
 
-    # cap flush -> restart -> residual: chain_flushed survives save/load, so
-    # the last member's settle wakes once for the residual only, no re-ship.
+    # past-cap restart: the held entry stays held across save/load.
+    # The saved state is rewritten to the pre-fix shape (fire_wall and
+    # flush_wall = past cap_wall) so restore-clearing is what holds it.
     cw_caprst_rec = cw_rec(tr_fa, [tr_a1, tr_a2], cap_s=0.3)
     cw_src, cw_src_box = tr_watcher("cwcaprst", cw_panes({
         tr_a1: tr_entry("worker-tra", "working"),
@@ -6461,33 +6496,45 @@ def selftest() -> int:
     cw_src.ingest(tr_a1, "idle")
     time.sleep(0.45)
     cw_src.run_timers()
-    cw_caprst_src = (len(cw_src_box), list(cw_src.chain_flushed.get("cwcaprst1") or []))
-    cw_caprst_saved = (json.loads(cw_src.state_path.read_text())
-                       .get("chain_flushed") or {}).get("cwcaprst1")
+    cw_caprst_src = (len(cw_src_box), sorted(cw_src.pending))
+    cw_payload = json.loads(cw_src.state_path.read_text())
+    cw_saved_chain = next((e.get("chain") for e in cw_payload.get("pending", [])
+                           if e.get("name") == "worker-tra"), None)
+    for _e in cw_payload.get("pending", []):
+        if _e.get("name") == "worker-tra":
+            _e["fire_wall"] = time.time() - 10
+    cw_payload["flush_wall"] = time.time() - 10
+    cw_src.state_path.write_text(json.dumps(cw_payload))
     cw_dst, cw_dst_box = fake_watcher("cwcaprst", {}, {}, pane_id=tr_root, fresh=False,
                                       allow=[tr_root, tr_fa, tr_a1, tr_a2], meter=True,
                                       refresh="none", coalesce=0.05, hold_max=10.0)
     tr_write_map(cw_dst, cw_data({"cwcaprst1": cw_caprst_rec}))
     cw_dst.reload_tree()
     cw_dst._load_state()
-    cw_caprst_restored = list((cw_dst.chain_flushed or {}).get("cwcaprst1") or [])
     cw_dst.panes = {tr_root: tr_entry("angel-root", "idle"),
                     tr_fa: tr_entry("foreman-tra", "idle"),
                     tr_a1: tr_entry("worker-tra", "idle"),
                     tr_a2: tr_entry("worker-tra-2", "working")}
     cw_dst.reconcile()
+    cw_restored = sorted(cw_dst.pending)
+    cw_restored_wall = (cw_dst.pending.get("worker-tra") or {}).get("fire_wall")
+    cw_restored_flush = cw_dst.flush_at
+    cw_dst.run_timers()
+    cw_after_timers = len(cw_dst_box)
     cw_dst.ingest(tr_a2, "idle")
     cw_caprst_joined = "\n\n".join([*cw_src_box, *cw_dst_box])
-    check("chainwake cap-flush restart residual wakes once, no re-ship",
-          cw_caprst_src == (1, [tr_a1]) and cw_caprst_saved == [tr_a1]
-          and cw_caprst_restored == [tr_a1] and len(cw_dst_box) == 1
+    check("chainhold restart with past-cap entry stays held, completes once",
+          cw_caprst_src == (0, ["worker-tra"]) and cw_saved_chain == "cwcaprst1"
+          and cw_restored == ["worker-tra"] and cw_restored_wall is None
+          and cw_restored_flush is None and cw_after_timers == 0
+          and len(cw_dst_box) == 1 and cw_dst.test_recipients == [tr_fa]
+          and "[herdr event] worker-tra " in cw_dst_box[0]
           and "[herdr event] worker-tra-2 " in cw_dst_box[0]
-          and "worker-tra " not in cw_dst_box[0]
           and cw_caprst_joined.count("[herdr event] worker-tra ") == 1
           and cw_caprst_joined.count("[herdr event] worker-tra-2 ") == 1
           and not cw_dst.pending,
-          f"src={cw_caprst_src} saved={cw_caprst_saved} restored={cw_caprst_restored} "
-          f"box={len(cw_dst_box)}")
+          f"src={cw_caprst_src} saved_chain={cw_saved_chain} restored={cw_restored} "
+          f"wall={cw_restored_wall} flush_at={cw_restored_flush} box={len(cw_dst_box)}")
 
     # residual after a blocked flush: flushed accounting lets the last
     # working member complete the residual promptly, with no re-ship.
@@ -6580,8 +6627,9 @@ def selftest() -> int:
           and not cw_dst.pending,
           f"pre={cw_pre} restored={cw_restored_n} box={len(cw_dst_box)}")
 
-    # quiet: a quiet settle (no pane_id) stamps by name, is held while the
-    # chain is incomplete, and fires a cap flush at the chain cap.
+    # quiet: a quiet settle (no pane_id) stamps by name, is held past the
+    # join window while the chain is incomplete (no time deadline), and
+    # completes with the other member as one wake.
     cw_w, cw_box = tr_watcher("cwquiet", {
         tr_root: tr_entry("angel-root", "idle"),
         tr_fa: tr_entry("foreman-tra", "idle"),
@@ -6593,17 +6641,21 @@ def selftest() -> int:
     cw_w.arm_stall("foreman-tra")
     cw_w.handle_stall("foreman-tra")
     cw_q_entry = cw_w.pending.get("foreman-tra", {})
-    cw_q_held = (len(cw_box), cw_q_entry.get("chain"),
-                 round(cw_q_entry.get("fire_wall", 0) - cw_q_entry.get("enq_wall", 0), 2)
-                 if isinstance(cw_q_entry.get("fire_wall"), (int, float)) else None)
+    cw_q_held = (len(cw_box), cw_q_entry.get("chain"), cw_q_entry.get("fire_wall"))
     time.sleep(0.75)
     cw_w.run_timers()
-    check("chainwake quiet held while chain incomplete, fires at cap",
-          cw_q_held[0] == 0 and cw_q_held[1] == "cwquiet1"
-          and cw_q_held[2] is not None and abs(cw_q_held[2] - 0.6) < 0.3
+    cw_q_after = (len(cw_box), sorted(cw_w.pending))
+    # tr_fb settles working->idle with a fresh report so ingest speaks.
+    cw_report("foreman-trb")
+    cw_w.panes[tr_fb] = tr_entry("foreman-trb", "working")
+    cw_w.ingest(tr_fb, "idle")
+    check("chainhold quiet held past join window, completes at last member",
+          cw_q_held == (0, "cwquiet1", None)
+          and cw_q_after == (0, ["foreman-tra"])
           and len(cw_box) == 1 and cw_w.test_recipients == [tr_root]
-          and "quiet" in cw_box[0] and "foreman-tra" in cw_box[0] and not cw_w.pending,
-          f"held={cw_q_held} box={len(cw_box)} recipients={cw_w.test_recipients}")
+          and "quiet" in cw_box[0] and "foreman-tra" in cw_box[0]
+          and "[herdr event] foreman-trb " in cw_box[0] and not cw_w.pending,
+          f"held={cw_q_held} after={cw_q_after} box={len(cw_box)} recipients={cw_w.test_recipients}")
 
     # working-again: the popped member no longer counts; its re-settle
     # re-stamps and the chain completes when the last member settles.
@@ -6749,8 +6801,9 @@ def selftest() -> int:
 
     # registration: a burst joins the live chain (cap not extended), a
     # dispatch with nobody from the chain working starts a new chain, an
-    # expired chain is GC'd and never joined, wrong-parent registers
-    # nothing, and HERDR_WATCH_CHAIN_CAP_MS=0 stops new registration.
+    # expired chain is never joined but its record is retained,
+    # wrong-parent registers nothing, and HERDR_WATCH_CHAIN_CAP_MS=0
+    # stops new registration.
     cw_reg_path = paths.tree_map_file(tr_root)
     cw_reg_path.parent.mkdir(parents=True, exist_ok=True)
     cw_reg_path.write_text(json.dumps(tr_map_data(extra=cw_extra_a3)))
@@ -6798,10 +6851,43 @@ def selftest() -> int:
           and ((cw_map2b.get("chains") or {}).get(cw_cid2 or "", {}).get("members") == [tr_b3])
           and cw_cid3 is not None and cw_cid3 not in (cw_cid1, cw_cid2)
           and (cw_chains3.get(cw_cid3 or "", {}).get("members") == [tr_a1])
-          and cw_cid1 not in cw_chains3 and cw_cid2 not in cw_chains3
+          and (cw_chains3.get(cw_cid1 or "", {}).get("members") == [tr_a2]
+               and cw_chains3.get(cw_cid1 or "", {}).get("cap_wall") == _now - 10
+               and cw_chains3.get(cw_cid2 or "", {}).get("members") == [tr_b3]
+               and cw_chains3.get(cw_cid2 or "", {}).get("cap_wall") == _now - 10)
           and cw_wrong is None and cw_kill is None
           and (cw_kill_map.get("chains") or {}) == cw_chains3 and cw_env_ok,
           f"cid1={cw_cid1} cid2={cw_cid2} cid3={cw_cid3} kill={cw_kill} env_ok={cw_env_ok}")
+
+    # registration after expiry must not GC a held chain's record: a
+    # same-recipient registration past cap_wall leaves the expired
+    # record in place and the held chain completes at its last member.
+    # The registration map is restored afterwards for the cases below.
+    cw_gc_saved_map = cw_reg_path.read_text()
+    cw_w, cw_box = tr_watcher("cwholdgc", cw_panes({
+        tr_a1: tr_entry("worker-tra", "working"),
+        tr_a2: tr_entry("worker-tra-2", "working"),
+        tr_b3: tr_entry("worker-tra-3", "working")}),
+        cw_data({"cwholdgc1": cw_rec(tr_fa, [tr_a1, tr_a2], cap_s=0.3)},
+                extra=cw_extra_a3))
+    cw_w.ingest(tr_a1, "idle")
+    time.sleep(0.45)
+    cw_w.run_timers()
+    cw_gc_held = (len(cw_box), sorted(cw_w.pending))
+    cw_gc_new = paths.register_chain_dispatch(tr_fa, tr_b3, working={tr_b3})
+    cw_gc_rec = ((paths.read_tree_map(tr_root) or {}).get("chains") or {}).get("cwholdgc1") or {}
+    cw_w.reload_tree()
+    cw_w.ingest(tr_a2, "idle")
+    cw_gc_done = (len(cw_box), sorted(cw_w.pending))
+    cw_reg_path.write_text(cw_gc_saved_map)
+    check("chainhold registration after expiry does not GC held chain record",
+          cw_gc_held == (0, ["worker-tra"]) and cw_gc_new is not None
+          and cw_gc_new != "cwholdgc1"
+          and cw_gc_rec.get("members") == [tr_a1, tr_a2]
+          and cw_gc_done == (1, []) and cw_w.test_recipients == [tr_fa]
+          and "[herdr event] worker-tra " in cw_box[0]
+          and "[herdr event] worker-tra-2 " in cw_box[0],
+          f"held={cw_gc_held} new={cw_gc_new} members={cw_gc_rec.get('members')} done={cw_gc_done}")
 
     # derived working set: working=None (the cmd_dispatch path) reads the
     # stubbed snapshot_agents rows, filters agent_status == "working", and

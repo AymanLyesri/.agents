@@ -187,7 +187,9 @@ class WatchMachineMixin:
         if walls:
             self.flush_at = min(walls) - (time.time() - paths.now())
         else:
-            self.flush_at = paths.now() if self.pending else None
+            self.flush_at = paths.now() if any(
+                isinstance(e, dict) and e.get("name") and not e.get("chain")
+                for e in self.pending.values()) else None
 
     def flush(self, reason: str = "immediate", recipient=None, chain=None) -> None:
         buckets = self._pending_buckets()
@@ -312,7 +314,8 @@ class WatchMachineMixin:
         if chain is not None and not leftovers:
             # Drop the flushed accounting only once every member is shipped
             # (pending union flushed covers the record); a partial flush
-            # (cap/blocked/gone) keeps it so the residual can complete.
+            # (blocked/gone/complete or metered-overflow follow-up, shipped
+            # as reason "cap") keeps it so the residual can complete.
             rec = self._chain_records().get(chain)
             if rec is not None:
                 done = self._chain_pending_pids(chain) | set(
@@ -335,7 +338,8 @@ class WatchMachineMixin:
         chain_rec = self._chain_records().get(cid) if cid else None
         if cid and chain_rec is not None:
             entry["chain"] = cid
-            entry["fire_wall"] = chain_rec["cap_wall"]
+            # no flush cap: held until chain completes or blocked/gone; overflow leftovers re-stamp due at _flush_bucket
+            entry["fire_wall"] = None
         else:
             cid = None
         self.pending[name] = entry
@@ -359,8 +363,7 @@ class WatchMachineMixin:
         if cid:
             # Chained settles supersede the legacy sibling hold (incl.
             # ORQ_HOLD_SCOPE=all): held until the predetermined set is
-            # complete (pending stamped union already-flushed), bounded by
-            # the chain cap in fire_wall.
+            # complete (pending stamped union already-flushed); no time cap.
             if self._chain_complete(cid):
                 self.flush("chain-complete", recipient, chain=cid)
             else:

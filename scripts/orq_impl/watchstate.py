@@ -305,6 +305,9 @@ class WatchStateMixin:
                 }
                 if isinstance(entry.get("chain"), str) and entry.get("chain"):
                     rebuilt["chain"] = entry["chain"]
+                    # legacy past cap_wall must not fire after restart; metered overflow leftovers stay due
+                    if not entry.get("metered"):
+                        rebuilt["fire_wall"] = None
                 restored.append(rebuilt)
         self._restored_pending = restored
         flush_wall = payload.get("flush_wall")
@@ -417,10 +420,17 @@ class WatchStateMixin:
             now_wall = time.time()
             candidates = [entry["fire_wall"] for entry in valid
                           if isinstance(entry.get("fire_wall"), (int, float))]
-            if isinstance(flush_wall, (int, float)):
+            # A legacy flush_wall may be a chained cap_wall: it must not
+            # schedule a chained-only hold (no time deadline, no spin).
+            timed = any(not e.get("chain") or e.get("metered") for e in valid)
+            if timed and isinstance(flush_wall, (int, float)):
                 candidates.append(flush_wall)
-            target_wall = min(candidates) if candidates else now_wall
-            self.flush_at = paths.now() + (target_wall - now_wall)  # past = fire on next timers
+            if candidates:
+                self.flush_at = paths.now() + (min(candidates) - now_wall)  # past = fire on next timers
+            elif timed:
+                self.flush_at = paths.now()  # past = fire on next timers
+            else:
+                self.flush_at = None
         dropped = len(entries) - len(valid) - len(deferred)
         if dropped or deferred:
             paths.log(f"restored pending: kept {len(valid)}, dropped {dropped}, "
