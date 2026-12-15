@@ -1223,7 +1223,7 @@ def selftest() -> int:
         set_field("acceptance_cmd", json.dumps("true"))
         verify_now()
 
-        # P2-6 stage enum: warn-on-write only (canonical list at SKILL.md:86-87).
+        # P2-6 stage enum: warn-on-write only (canonical list at ORCHESTRATION.md Task families).
         _stage_warn_text = _capboth(lambda: set_field("stage", json.dumps("dropped_unmeasurable")))[2]
         _stage_after = registry.load_registry()["gatefix"]["stage"]
         _legacy_data = registry.load_registry()
@@ -3225,49 +3225,46 @@ def selftest() -> int:
           f"early_warn={f'WARN {_tail_label}' in tail_doc_early} "
           f"missing_warn={f'WARN {_tail_label}' in tail_doc_missing}")
 
-    # 37. P2-3 doctor shell-block hash WARN (never FAIL): real six identical
-    #     -> OK; a mutated temp copy -> WARN naming the profile. Helper-level
-    #     plus full doctor runs under stubbed pane/registry globals.
-    shell_real_hashes, shell_real_bad = status_doctor._shell_block_state(paths.AGENTS)
-    shell_tmp = paths.TMP / "selftest-shell-agents"
+    # 37. P2-3 doctor shared-shell-rule hash WARN (never FAIL): real SKILL.md
+    #     -> OK; a mutated temp copy -> WARN naming it. Helper-level plus full
+    #     doctor runs under stubbed pane/registry globals.
+    shell_real_hashes, shell_real_bad = status_doctor._shell_block_state(paths.SKILL)
+    shell_tmp = paths.TMP / "selftest-shell-skill"
     shutil.rmtree(shell_tmp, ignore_errors=True)
     shell_tmp.mkdir(parents=True, exist_ok=True)
-    for _role in (*paths.ROLES, "angel"):
-        shutil.copy(paths.AGENTS / f"{_role}.md", shell_tmp / f"{_role}.md")
-    _worker_text = (shell_tmp / "worker.md").read_text()
-    _sh_start = _worker_text.index("## Shell")
-    _sh_nxt = _worker_text.find("\n## ", _sh_start)
-    _sh_end = _sh_nxt if _sh_nxt >= 0 else len(_worker_text)
-    _sh_seg = _worker_text[_sh_start:_sh_end].replace("rtk", "XXX", 1)
-    (shell_tmp / "worker.md").write_text(_worker_text[:_sh_start] + _sh_seg + _worker_text[_sh_end:])
+    _skill_text = (paths.SKILL / "SKILL.md").read_text()
+    _sh_start = _skill_text.index("1. **Shell reads.**")
+    _sh_nxt = _skill_text.find("\n2. ", _sh_start)
+    _sh_end = _sh_nxt if _sh_nxt >= 0 else len(_skill_text)
+    (shell_tmp / "SKILL.md").write_text(_skill_text[:_sh_start] + _skill_text[_sh_end + 1:])
     shell_mut_hashes, shell_mut_bad = status_doctor._shell_block_state(shell_tmp)
 
     shell_real_globals = _cap((paths, "caller_role"), (paths, "self_pane"), (paths, "self_ws"),
                               (paths, "read_pid"), (paths, "watcher_dead"), (paths, "pid_alive"),
                               (paths, "agent_rows"), (registry, "load_registry"), (paths, "read_allow"),
-                              (paths, "resolve_root"), (paths, "AGENTS"))
-    shell_agents_real = paths.AGENTS
+                              (paths, "resolve_root"))
+    shell_skill_real = paths.SKILL
     try:
         _doctor_stubs("worker")
-        def _doctor_shell_run(agents_root):
-            paths.AGENTS = agents_root
+        def _doctor_shell_run(skill_root):
+            paths.SKILL = skill_root
             return _capout(lambda: status_doctor.cmd_doctor(None))[1]
-        shell_doc_real = _doctor_shell_run(shell_agents_real)
+        shell_doc_real = _doctor_shell_run(shell_skill_real)
         shell_doc_mut = _doctor_shell_run(shell_tmp)
     finally:
         _uncap(shell_real_globals)
+        paths.SKILL = shell_skill_real
         shutil.rmtree(shell_tmp, ignore_errors=True)
-    check("doctor shell-block hash: real six identical -> OK; mutated temp copy -> WARN names it",
-          len(shell_real_hashes) == 6 and shell_real_bad == []
-          and len(set(shell_real_hashes.values())) == 1
-          and shell_mut_bad == ["worker"]
-          and "OK   shell-block sha256 identical across six profiles" in shell_doc_real
-          and "WARN shell-block sha256 identical across six profiles: worker divergent/missing" in shell_doc_mut
-          and "FAIL shell-block" not in shell_doc_real + shell_doc_mut,
+    check("doctor shared shell rule: real SKILL.md -> OK; missing-rule copy -> WARN names it",
+          len(shell_real_hashes) == 1 and shell_real_bad == []
+          and shell_mut_hashes == {} and shell_mut_bad == ["SKILL"]
+          and "OK   shared shell rule present in SKILL.md" in shell_doc_real
+          and "WARN shared shell rule present in SKILL.md: SKILL missing" in shell_doc_mut
+          and "FAIL shared shell" not in shell_doc_real + shell_doc_mut,
           f"real_bad={shell_real_bad} mut_bad={shell_mut_bad} "
           f"real_hash={next(iter(shell_real_hashes.values()), '')[:8]} "
-          f"doc_real_ok={'OK   shell-block sha256 identical' in shell_doc_real} "
-          f"doc_mut_warn={'WARN shell-block sha256 identical across six profiles: worker' in shell_doc_mut}")
+          f"doc_real_ok={'OK   shared shell rule present in SKILL.md' in shell_doc_real} "
+          f"doc_mut_warn={'WARN shared shell rule present in SKILL.md: SKILL missing' in shell_doc_mut}")
 
     # 38. P2-6 prune-dedupe evidence: manual cmd_prune capture vs the
     #     sweep_idle Namespace capture (S6 pattern, section 23 stubs reused)

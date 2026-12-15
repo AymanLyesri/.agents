@@ -16,7 +16,7 @@ import sys
 from . import paths
 
 
-# Canonical stages, SKILL.md:86-87: planning -> working -> review ->
+# Canonical stages, ORCHESTRATION.md "Task families": planning -> working -> review ->
 # shipped | abandoned | retired. Warn-on-write only; reads never warn/refuse.
 STAGES = ("planning", "working", "review", "shipped", "abandoned", "retired")
 

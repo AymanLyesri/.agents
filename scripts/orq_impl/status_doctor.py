@@ -262,33 +262,28 @@ def cmd_status(_args) -> int:
 
 
 def _shell_block_span(text: str) -> str | None:
-    """The `## Shell...` heading span to the next heading, trailing newlines
-    stripped (normalisation for the doctor hash check)."""
-    match = re.search(r"^## Shell.*$", text, re.MULTILINE)
+    """The shared `1. **Shell reads.**` rule span in SKILL.md (up to the next
+    numbered item), trailing newlines stripped (normalisation for the doctor
+    hash check)."""
+    match = re.search(r"^1\. \*\*Shell reads\.\*\*", text, re.MULTILINE)
     if not match:
         return None
-    nxt = re.search(r"^## ", text[match.end():], re.MULTILINE)
+    nxt = re.search(r"^2\. ", text[match.end():], re.MULTILINE)
     end = match.end() + nxt.start() if nxt else len(text)
     return text[match.start():end].rstrip("\n")
 
 
 def _shell_block_state(root: Path) -> tuple[dict[str, str], list[str]]:
-    """(sha256 per profile, divergent/missing profile names) over the six
-    agent profiles in root; missing/unreadable/no-shell-block counts bad."""
-    roles = (*paths.ROLES, "angel")
+    """(sha256 of the shared shell rule, bad source names) over SKILL.md in
+    root; a missing/unreadable shell rule counts bad."""
     hashes: dict[str, str] = {}
-    for role in roles:
-        try:
-            span = _shell_block_span((root / f"{role}.md").read_text())
-        except OSError:
-            span = None
-        if span is not None:
-            hashes[role] = hashlib.sha256(span.encode()).hexdigest()
-    if not hashes:
-        return hashes, list(roles)
-    ref = next(hashes[role] for role in roles if role in hashes)
-    bad = [role for role in roles if hashes.get(role) != ref]
-    return hashes, bad
+    try:
+        span = _shell_block_span((root / "SKILL.md").read_text())
+    except OSError:
+        span = None
+    if span is not None:
+        hashes["SKILL"] = hashlib.sha256(span.encode()).hexdigest()
+    return hashes, ([] if hashes else ["SKILL"])
 
 
 def cmd_doctor(_args) -> int:
@@ -327,16 +322,17 @@ def cmd_doctor(_args) -> int:
         except Exception as error:
             check(False, f"pi version ({error})")
     DOCTOR_ROLES = (*paths.ROLES, "angel")
-    missing_rtk = []
     for role in DOCTOR_ROLES:
         try:
-            text = (paths.AGENTS / f"{role}.md").read_text()
+            (paths.AGENTS / f"{role}.md").read_text()
         except OSError as error:
             check(False, f"{role}.md profile read ({error})")
-            continue
-        if "rtk " not in text:
-            missing_rtk.append(role)
-    warn(not missing_rtk, f"role profiles without an rtk rule: {', '.join(missing_rtk) or 'none'}")
+    try:
+        _skill_text = (paths.SKILL / "SKILL.md").read_text()
+    except OSError as error:
+        _skill_text = ""
+        warn(False, f"SKILL.md readable ({error})")
+    warn("rtk " in _skill_text, "shared SKILL.md carries the rtk rule")
 
     check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
     check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")
@@ -378,9 +374,9 @@ def cmd_doctor(_args) -> int:
             warn(False, "herdr pi integration: status unavailable")
     except Exception as error:
         warn(False, f"herdr pi integration: status unavailable ({error})")
-    _shell_hashes, _shell_bad = _shell_block_state(paths.AGENTS)
-    warn(not _shell_bad, "shell-block sha256 identical across six profiles"
-         + (f": {', '.join(_shell_bad)} divergent/missing" if _shell_bad
+    _shell_hashes, _shell_bad = _shell_block_state(paths.SKILL)
+    warn(not _shell_bad, "shared shell rule present in SKILL.md"
+         + (f": {', '.join(_shell_bad)} missing" if _shell_bad
             else f" ({next(iter(_shell_hashes.values()))[:8]})"))
 
     try:

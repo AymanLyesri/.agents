@@ -13,8 +13,8 @@ from pathlib import Path
 
 from . import paths, registry
 
-# Static ## Shell + report template live in agents/*.md profiles (measured
-# present in all six; sec37 hash in status_doctor.py unchanged). Injected
+# Shared shell rule lives in SKILL.md (hashed by status_doctor.py) and the
+# report templates live in agents/*.md profiles. Injected
 # text carries only the dynamic report path/header/log rule below; keeping
 # that profile text there is the ordoprofile dependency.
 def report_convention(report: Path) -> str:
