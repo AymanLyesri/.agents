@@ -334,8 +334,13 @@ def cmd_doctor(_args) -> int:
         warn(False, f"SKILL.md readable ({error})")
     warn("rtk " in _skill_text, "shared SKILL.md carries the rtk rule")
     _fm = _skill_text.split("---", 2)
-    check(len(_fm) >= 3 and "\nname: " in _fm[1] and "\ndescription: " in _fm[1],
-          "SKILL.md frontmatter has name and description")
+    _fm_ok = len(_fm) >= 3 and "\nname: " in _fm[1] and "\ndescription: " in _fm[1]
+    for _line in (_fm[1].splitlines() if len(_fm) >= 3 else []):
+        if _line.startswith("description: "):
+            _val = _line[len("description: "):]
+            if ": " in _val and _val[:1] not in ("'", '"'):
+                _fm_ok = False
+    check(_fm_ok, "SKILL.md frontmatter has name and description with YAML-safe values")
 
     check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
     check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")

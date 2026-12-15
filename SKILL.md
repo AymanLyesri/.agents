@@ -1,6 +1,6 @@
 ---
 name: ordo
-description: Core procedure shared by every ordo role running under Herdr (HERDR_ENV=1): role rules, orq commands, briefs, report convention and role profiles; orchestrator routing, decomposition, task families, dispatch and watcher, model pins, landing and review gate live in ORCHESTRATION.md beside this file. Use when a task arrives in ordo.
+description: Core procedure shared by every ordo role running under Herdr (HERDR_ENV=1), covering role rules, orq commands, briefs, report convention and role profiles. Orchestrator routing, decomposition, task families, dispatch and watcher, model pins, landing and review gate live in ORCHESTRATION.md beside this file. Use when a task arrives in ordo.
 ---
 
 # Ordo
