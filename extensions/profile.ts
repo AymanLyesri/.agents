@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -83,6 +84,9 @@ export function agentsDirCandidates(): string[] {
 			}
 		}
 	} catch {}
+	// (6) well-known install location, last so the sibling lookups win when they work
+	const home = process.env.HOME || homedir();
+	if (home) out.push(join(home, ".agents", "skills", "ordo", "agents"));
 	return out;
 }
 
