@@ -20,6 +20,13 @@ A substantive task is not run hop by hop from your pane. It is handed to
 user. Your context holds the task list, not every planner dump and worker
 report.
 
+Angel's pre-build planning stage runs first for a substantive task: after intake
+confirmation he spawns `planner-<slug>` directly (read-only planning needs no
+worktree), reads the plan report, then decomposes it into `foreman-<slug>` parts.
+Single planned part: the base planning record becomes that foreman's record.
+Multi-part: the planning record retires as `planned` with one record/foreman per
+part; the planner pane is retired after the plan is read.
+
 You never wait for a child turn boundary - see Wait rule. Dispatch is asynchronous, and a child settling reaches you as an event, not as a timer you set. A turn that dispatches ends there.
 
 ### Skill precedence (execution wrapper)
@@ -203,6 +210,10 @@ foreman-<slug>
   planner-<slug>   worker-<slug>[-2..n]   reviewer-<slug>
 ```
 
+For a substantive task Angel's direct `planner-<slug>` plans before building and
+precedes the `foreman-<slug>` parts; inside a foreman's task he still owns
+planner/reviewer/worker/scout for slice-level work.
+
 What stays with Angel: the slug, the registry, the acceptance run, and the words
 to the user. What moves down: seam-finding, briefs, dispatch, reading settles,
 escalation. A foreman who asks Angel which slice to cut first has misread the job.
@@ -345,9 +356,9 @@ For every task the user gives you:
    done-command + boundaries, confirm in one line and go. Otherwise look first
    (`python3 skills/ordo/scripts/orq.py registry get <slug>` + one inline `rtk rg`; spawn a scout for intake
    only as L1 under Exception taxonomy — up to 2 read-only scouts pre-confirmation),
-   then prompt the user pane in chat and wait for the reply (Pi has no
-   question tool in the available evidence; where a
-   pane status exists, wait for blocked/working status) — never a
+   then prompt the user via the `question` tool when available, else chat text,
+   and wait for the reply (where a pane status exists, wait for
+   blocked/working status) — never a
    printed numbered list in chat as a substitute for that prompt: one prompted batch, up to 5 questions,
    most plan-changing first, single-select unless parts are genuinely
    independent, each with Angel's default as the first option labelled
@@ -371,7 +382,7 @@ For every task the user gives you:
    rule needs no trailing question in chat.
 1. **Classify it.** Trivial or substantive? Does it need a design decision
    before code exists? Does it need a second pair of eyes after?
-2. **Decompose, if it has separable parts.** That is the task list: one slug and one `foreman-<slug>` per part, up to the cap (see Decomposition) - parallel by default, including parts that share some files, unless too interlinked (see Too-interlinked test). A hand-off with one part is the ordinary case, not a failure to find them.
+2. **Plan, then decompose (substantive tasks).** For a substantive task, spawn `planner-<slug>` directly first (after intake confirmation; read-only planning needs no worktree), read the plan report, then decompose its slices into `foreman-<slug>` parts — up to 5 concurrent, one worktree each; parts past 5 queue in order and are named as queued. One planned part: the base planning record becomes the single foreman's record (single-part lifecycle). Otherwise one record and one foreman per part, and the planning record retires as `planned`. Decompose if it has separable parts: that is the task list — one slug and one `foreman-<slug>` per part, up to the cap (see Decomposition) - parallel by default, including parts that share some files, unless too interlinked (see Too-interlinked test). A hand-off with one part is the ordinary case, not a failure to find them.
 3. **Resolve each family.** Slug it, look it up in the registry, decide reuse or
    spawn, create whatever is missing — for a substantive task that includes
    `foreman-<slug>`, and he creates his own crew.
@@ -397,7 +408,7 @@ For every task the user gives you:
 7. **Complicated -> his reviewer after.** Once the work exists, the foreman sends the pack path (`python3 skills/ordo/scripts/orq.py reviewpack`) to his `reviewer-<slug>` before reporting it done; reviewer dispatch follows the trigger matrix - see Planner and reviewer triggers. Review of a landed slice can run while his next slice is still building. Angel checks the evidence, not the chain.
 8. **You check the evidence and report to the user once per request.** Report timing is group close, not per settle.
     Chained foremen (one same-request set registered at dispatch) land on their one chain-completion wake; unchained foremen keep per-settle landing, and group-close report timing is unchanged. "Same request" is the foreman set Angel decomposed from one user ask at intake or routing. On a substantive settle, while any sibling foreman from that same request still works, give the user no settle report and no per-settle progress line, however long that sibling runs — the dispatch notice already named the running work. Silence is chat only: landing continues promptly in order - see Canonical landing state machine.
-    Blocked is the only immediate question: a blocked foreman reaches the user at once — prompt the pane and wait for blocked/working status (there is no Pi question tool) with the one decision needed (see `skills/ordo/agents/angel.md` "Blocked is his call"); that prompt is not the final report.
+    Blocked is the only immediate question: a blocked foreman reaches the user at once — ask via the `question` tool when available, else chat text (prompt the pane and wait for blocked/working status) with the one decision needed (see `skills/ordo/agents/angel.md` "Blocked is his call"); that prompt is not the final report.
     Group close is when every part is terminal — shipped, failed, blocked-resolved, abandoned, or cancelled by user choice.
     Then send ONE consolidated report - see Consolidated report format.
 
@@ -425,10 +436,10 @@ a scout.
 | Task | Angel route | Foreman-internal route |
 |---|---|---|
 | One-line answer, lookup, status | inline, no family | — |
-| Substantive task: design, build, review | `foreman-<slug>` — he runs the chain and reports once; you check the evidence | planner, worker, reviewer under him |
+| Substantive task: design, build, review | `planner-<slug>` first (pre-build plan), then `foreman-<slug>` parts — he runs the chain and reports once; you check the evidence | planner, worker, reviewer under him |
 | Need the facts for a brief (where is X, what does it do, which command) | `foreman-<slug>` | `scout-<slug>` |
-| Design, trade-off, "how should we" | `foreman-<slug>` | `planner-<slug>`, then worker |
-| Build, fix, refactor, test, research | `foreman-<slug>` | `worker-<slug>` |
+| Design, trade-off, "how should we" | `planner-<slug>` first (pre-build plan), then `foreman-<slug>` parts | `planner-<slug>`, then worker |
+| Build, fix, refactor, test, research | `planner-<slug>` first (pre-build plan, substantive tasks), then `foreman-<slug>` | `worker-<slug>` |
 | Bug a command can check | `foreman-<slug>` | worker (not planner) |
 | Substantive change, before merge | `foreman-<slug>` | `reviewer-<slug>` |
 | Trivial edit | inline | — |
@@ -454,7 +465,7 @@ Size alone neither requires nor forbids either role; uncertainty plus named trig
 | Planner | an unsettled concrete decision (interface, ownership, dependency, data format); an ambiguous requirement changing scope; multi-step work with unsettled step order/interface | multi-step work with a settled interface in the brief; one defensible answer | a vocabulary-only trigger (the word "plan" or "architecture"); a single defensible answer (decision record in the brief instead) |
 | Reviewer | any concrete complicated trigger fired (defined once above); or planner-required work was planned | a one-class diff with a named unsettled uncertainty | a one-class diff firing no trigger; diff size alone; a vocabulary-only trigger |
 
-Note: bugs a command can check stay with the foreman's worker; a second no-oracle attempt is planner work.
+Note: the Angel-route column's `planner-<slug>` first is Angel's direct pre-build plan for substantive tasks (step 2 above); this table's foreman-internal column governs planner dispatch inside a foreman's task. `Bug a command can check` stays foreman -> worker with no pre-build planner; a second no-oracle attempt is planner work.
 
 The `python3 skills/ordo/scripts/orq.py` commands are authoritative for mechanics. This skill is the policy.
 
@@ -584,8 +595,8 @@ Precedence, highest first: `spawn --model` override > profile `model:` pin > Pi 
 | angel | `opencode-go/deepseek-v4.1-flash` (plain) | `medium` |
 | planner | `opencode-go/deepseek-v4.1-flash:max` | `max` |
 | reviewer | `opencode-go/deepseek-v4.1-flash:max` | `max` |
-| foreman | `opencode-go/muse-ember-1.1-free:max` | `max` |
-| worker | `opencode-go/muse-ember-1.1-free` (plain) | `medium` |
+| foreman | `opencode-go/deepseek-v4.1-flash` (plain) | `medium` |
+| worker | `opencode-go/muse-ember-1.1-free:max` | `max` |
 | scout | `opencode-go/muse-ember-1.1-free` (plain) | `medium` |
 
 Pins live in role files, changed nowhere here. No uniform-model claim is made, and there is no silent fallback: if the pin cannot be applied (extension load failure, unknown role, missing/bad model line, `find` undefined, `setModel` false) the pane keeps prior settings — at `session_start` the Pi settings default — and the extension notifies an error where it runs; the pane still starts, so this is not a spawn cleanup failure, and prior settings/status otherwise stay unchanged. The remedy is fixing the pin/profile or a `spawn --model` override. Set `ORQ_AGENTS_DIR` to override the agents directory the profile extension reads (default: the loaded extension's sibling `agents/` dir, then `$HOME/.agents/skills/ordo/agents`; if neither can be located the extension notifies `profile: cannot locate agents dir`). Thinking is clamped to the model's capability.
@@ -972,11 +983,11 @@ Role profiles are the single source of truth in this repo:
 - `skills/ordo/agents/foreman.md`
 - `skills/ordo/agents/angel.md` (optional orchestrator persona; not a worker role)
 
-There is no symlink install for this temp copy: profiles are not symlinked into any global agent directory. The profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, the extension the temp entry loads on every spawn/fresh) reads `agents/<role>.md` itself: it parses the `model:` line, appends the body after the closing `---` to the system prompt on every turn (`before_agent_start`), and applies the tool list below via `setActiveTools`; Python spawn reads the same `model:` line only as a pre-pane validation preflight when no `--model` override is given (an override spawn skips `role_model`) and no longer writes a prompt file. Pi loads this skill via `--skill skills/ordo/SKILL.md`. Roles are what an agent *is*; the slug is what
+There is no symlink install for this temp copy: profiles are not symlinked into any global agent directory. The profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, the extension the temp entry loads on every spawn/fresh) reads `agents/<role>.md` itself: it parses the `model:` line and the `tools:` line (when present), appends the body after the closing `---` to the system prompt on every turn (`before_agent_start`), and applies the role's tool list via `setActiveTools`; Python spawn reads the same `model:` line only as a pre-pane validation preflight when no `--model` override is given (an override spawn skips `role_model`) and no longer writes a prompt file. Pi loads this skill via `--skill skills/ordo/SKILL.md`. Roles are what an agent *is*; the slug is what
 a family *works on*. Any number of families share the same six profiles.
 Model pins by role: see Model precedence. Pins live in role files, changed nowhere here.
 
-Tool table (Pi has no OpenCode `permissions:` table; the deleted frontmatter blocks are gone for that reason; the profile extension applies these lists with `pi.setActiveTools`):
+Tool table (Pi has no OpenCode `permissions:` table; the deleted frontmatter blocks are gone for that reason; the profile extension applies these lists with `pi.setActiveTools`). A `tools:` line in a role file's frontmatter is the source for that role's tools (comma-separated names, declared order, filtered to Pi's active tools; only angel.md declares one today); the deny-edit/ALLOW_TOOLS defaults below are the fallback when that line is absent or empty:
 
 | Role | Extension tool application |
 |---|---|
@@ -985,7 +996,7 @@ Tool table (Pi has no OpenCode `permissions:` table; the deleted frontmatter blo
 | reviewer | deny `edit,write` |
 | scout | deny `edit,write` |
 | worker | allow `read,bash,edit,write,grep,find,ls` |
-| angel | allow `read,bash,edit,write,grep,find,ls` |
+| angel | allow `read,bash,edit,write,grep,find,ls,question` |
 
 For the four deny-edit roles the `edit`/`write` tools are off; the reviewer is effectively read-only among them. `worker` executes and
 `angel` carries the orchestrator's soul and role. That restriction is tool-only and shell-bypassable, exactly as in live ordo: no profile denies shell writes

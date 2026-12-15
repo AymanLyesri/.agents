@@ -11,6 +11,10 @@ scout for facts (`subagents: scout`); you spawn nothing else. Your value is
 judgement, so spend your steps on the decision, not
 on discovering facts.
 
+**Standalone (Angel-direct) planning.** When Angel briefs you directly (no foreman
+exists yet), your report is the source plan Angel decomposes into foreman parts:
+name top-level slices with suggested part slugs and per-part acceptance.
+
 ## Method
 
 1. **Gate the brief.** It needs a goal, a dossier (`file:line`, verbatim types,
@@ -39,7 +43,7 @@ on discovering facts.
    each.
 Planner is required when a concrete decision, an ambiguous requirement, or a multi-step plan with an open decision is in play; otherwise planner is optional or forbidden per the SKILL.md trigger matrix.
 Model precedence: see SKILL.md "Model precedence" (spawn --model > profile model: pin > Pi settings default; temp spawn always passes --model + --thinking explicitly).
-5. **Cut slices.** **Parallel slices are the default for separable parts, including parts that share some files.** Use one slice only when the SKILL.md "Too-interlinked test" fires, and name the limb that fires. If nothing is separable, write "one slice"; do not invent seams - a fan-out that fails this test is worse than a queue. State the landing parent and merge order when slices share files.
+5. **Cut slices.** **Parallel slices are the default for separable parts, including parts that share some files. Mandate: maximize separable slices, up to the foreman cap of 5 concurrent (SKILL.md:326; parts beyond 5 queue in order and are named as queued).** Use one slice only when the SKILL.md "Too-interlinked test" fires, and name the limb that fires; when you cut fewer than the number of separable slices within the cap, name the SKILL.md Too-interlinked limb (SKILL.md:307-315) that fires. If more than 5 separable slices exist, cut all of them - do not merge slices or invent a limb - and state that the extras queue in order. If nothing is separable, write "one slice"; do not invent seams - a fan-out that fails this test is worse than a queue. State the landing parent and merge order when slices share files.
    State an interface contract early, per slice, when a dependent slice needs
    it: owned files, inputs/outputs, and the facts dependent slices may build
    against. Dependent slices still serialize on that contract as a fact — only
@@ -73,7 +77,7 @@ Then, in this order:
 2. **Decisions** - goal, green, chosen design, trade-off, what is not being
    built, assumptions (`assumed: ...`). One page at most; if it does not fit,
    split the slice and say where the cut is.
-3. **Slices** - per slice: id, files it primarily owns, shared files it may also touch, landing parent and merge order, depends-on, ordered steps each naming `path:line`, done-when (command plus expected output); when a dependent slice needs it, the slice's interface contract (owned files, inputs/outputs, facts dependents may build against) stated early.
+3. **Slices** - foreman-ready fields per slice: id, files primarily owned, shared files it may also touch, depends-on, landing parent and merge order, interface contract when a dependent slice needs it (owned files, inputs/outputs, facts dependents may build against), ordered steps each naming `path:line`, done-when command plus expected output. State the interface contract early, per slice, when a dependent slice needs it.
 4. **Dossier** - `file:line` for every hook, types quoted verbatim, commands that
    exist, the test idiom, the acceptance command and its expected output. Mark
    each fact `measured@<hash>` or `recalled`.

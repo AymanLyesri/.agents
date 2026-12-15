@@ -2088,7 +2088,7 @@ def selftest() -> int:
         "angel": ("opencode-go/deepseek-v4.1-flash", "medium"),
         "planner": ("opencode-go/deepseek-v4.1-flash", "max"),
         "reviewer": ("opencode-go/deepseek-v4.1-flash", "max"),
-        "foreman": ("opencode-go/muse-ember-1.1-free", "max"),
+        "foreman": ("opencode-go/deepseek-v4.1-flash", "medium"),
         "worker": ("opencode-go/muse-ember-1.1-free", "max"),
         "scout": ("opencode-go/muse-ember-1.1-free", "medium"),
     }

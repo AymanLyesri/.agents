@@ -49,7 +49,8 @@ export function parseModel(rawInput: string) {
 	return { provider, id, level };
 }
 
-export function toolsForRole(role: string, activeTools: string[]): string[] {
+export function toolsForRole(role: string, activeTools: string[], declared?: string[]): string[] {
+	if (declared && declared.length) return declared.filter((n) => activeTools.includes(n));
 	if (DENY_EDIT_ROLES.includes(role)) return activeTools.filter((n) => n !== "edit" && n !== "write");
 	return [...ALLOW_TOOLS];
 }
@@ -129,8 +130,20 @@ export default function profileExtension(pi: PiLike) {
 		let text: string;
 		try { text = readFileSync(join(dir, `${role}.md`), "utf8"); }
 		catch { return fail(`profile: missing agents/${role}.md`); }
-		const m = text.split("\n").find((l) => /^model:\s*/.test(l));
+		const allLines = text.split("\n");
+		let fmLines: string[] = [];
+		if (allLines.length && allLines[0].trim() === "---") {
+			const close = allLines.findIndex((l, i) => i > 0 && l.trim() === "---");
+			if (close > 0) fmLines = allLines.slice(1, close);
+		}
+		const m = fmLines.find((l) => /^model:\s*/.test(l));
 		if (!m) return fail(`profile: no model: line in agents/${role}.md`);
+		const t = fmLines.find((l) => /^tools:\s*/.test(l));
+		let declared: string[] | undefined;
+		if (t) {
+			const parsedTools = t.replace(/^tools:\s*/, "").split(",").map((s) => s.trim()).filter(Boolean);
+			if (parsedTools.length) declared = parsedTools;
+		}
 		let parsed: ReturnType<typeof parseModel>;
 		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
 		catch { return fail(`profile: bad model line in agents/${role}.md`); }
@@ -141,7 +154,7 @@ export default function profileExtension(pi: PiLike) {
 			if (!ok) return fail(`profile: model unavailable ${parsed.provider}/${parsed.id}`);
 			pi.setThinkingLevel(parsed.level);
 		}
-		pi.setActiveTools(toolsForRole(role, pi.getActiveTools()));
+		pi.setActiveTools(toolsForRole(role, pi.getActiveTools(), declared));
 		activeRole = role;
 		activeBody = stripFrontmatter(text);
 		ctx.ui.setStatus("profile", `profile: ${role}`);
