@@ -1,6 +1,8 @@
 # Ordo — orchestration procedure
 
-Orchestrator-only half of Ordo. Read `SKILL.md` first (shared role rules, token budget, orq commands, briefs), then this file. Angel and foreman read both; leaf roles do not read this file.
+_File budget: 36 KB (~9,000 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
+
+Orchestrator-only half of Ordo. Read `SKILL.md` first (shared role rules, orq commands, briefs), then this file. Angel and foreman read both; leaf roles do not read this file.
 
 ## Contract
 
@@ -240,4 +242,3 @@ The closed list of Angel->leaf exceptions; everything else substantive goes thro
 | "It'll wake me"                                             | Only if the root watcher is armed; check `herdr-watch.log`.                         |
 | "Provisional report, tell the user it's done"               | Reports land at close only; the shipped gate decides.                               |
 | "Dispatch the worker myself" / "use an in-session subagent" | Closed list only (Exception taxonomy); children are real panes via `spawn`.         |
-| "The report is a bit long, fine"                            | Over cap means pointer, then split (Token budget).                                  |

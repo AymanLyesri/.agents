@@ -1,12 +1,14 @@
 # Ordo
 
+_File budget: 16 KB (~4,000 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
+
 Core procedure shared by every role. Orchestrator-only procedure — the Angel contract, task families and registry, routing, decomposition, spawn/dispatch and the watcher, model pins, landing, review gate, exception taxonomy, red flags — is in `ORCHESTRATION.md` beside this file: Angel and foreman read both; leaf roles (planner, worker, reviewer, scout) read this file only.
 
 **Skill precedence.** Ordo stages (intake, planning, working, review, verify-at-landing) win over another skill's step order. Read another skill only for domain work no stage covers (Pi: read its `SKILL.md`, or `/skill:<name>` if Pi lists it).
 
 ## Shared role rules (every role)
 
-Read this section and Token budget before your first tool call. Role profiles hold only what is role-specific.
+Read this section before your first tool call. Role profiles hold only what is role-specific.
 
 1. **Shell reads.** Prefix with `rtk` (inside the ssh command on a remote host); no bare `ls`/`cat`/`rg`/`grep`/`git`/`cargo`. Proof (hashes, tests, exit codes) uses `rtk bypass <cmd>`; a compressed summary is never proof. The `read` tool is unfiltered: ranges only, never edit from a compressed view. Run `git status` before settling; a shell write outside your report path is a finding.
 2. **Silent execution.** No prose between tool calls. Allowed text: tool calls, the report file, a brief-named progress file, and one final message of at most 3 lines. Prompting the parent pane and waiting for blocked/working status is a block signal, not narration (Pi has no question tool; only Angel has one).
@@ -18,46 +20,21 @@ Read this section and Token budget before your first tool call. Role profiles ho
    worktree: <pwd>
    blocker: <none | one line, narrowed to one choice>
    ```
-   A role may add fields (reviewer: `verdict:` after `status:`).
+   A role may add fields (reviewer: `verdict:` after `status:`). Command output in a report is the last 100 lines, failures first; the full log goes to the brief's scratch dir and is cited by path.
 4. **Reads.** Start from the brief; its dossier is measured fact. Range-first (`offset`/`limit`), batch greps with alternation. Skip `node_modules`, vendor, `target`, `dist`, build output, lockfiles, generated code, other families' plans, and "understand the codebase" greps unless the brief names them. Where code and brief disagree, the code wins and the wrong fact is the briefer's.
 5. **Facts.** Mark each fact `measured@<hash>` or `recalled`. A recalled fact that matters gets measured.
 6. **Tool truth.** Deny-edit roles (foreman, planner, reviewer, scout) have `edit`/`write` off, but Pi has no shell deny and no per-action permission table: shell writes (`rm`/`mv`/`sed -i`/`tee`/`>`, herdr typed through `bash`) stay instruction-enforced. The only shell write allowed is the brief/report redirect (worker: its owned files plus the report).
 7. **Spawn rights** come from the profile `subagents:` line (Angel: `foreman,planner`; foreman: `planner,reviewer,worker,scout`; worker/planner/reviewer: `scout`; scout: none). `orq.py spawn` refuses anything else, and a named caller spawns only inside its own family. A leaf may brief and dispatch itself only.
 8. **Model.** Pins and overrides: `ORCHESTRATION.md` Model precedence. **Ponytail:** read its `SKILL.md` (or `/skill:ponytail` if listed) before work that changes code: the smallest change that fully solves it.
-9. **Budgets.** Every artifact obeys Token budget.
 
-## Token budget
+## Steps are the bill
 
-POLICY, unmeasured, enforced by instruction. Caps are ceilings, not targets. Estimate tokens as bytes / 4.
+Every tool call re-sends the whole role context. So:
 
-| Item                                                                 | Cap (tokens) | About                |
-| -------------------------------------------------------------------- | ------------ | -------------------- |
-| One tool output entering context                                     | 2,000        | 8 KB, 200 lines      |
-| Leaf final chat message                                              | 100          | 3 lines              |
-| Angel work message (intake batch, dispatch notice, blocked question) | 400          | 1.6 KB               |
-| Brief: scout / reviewer                                              | 500          | 2 KB                 |
-| Brief: foreman (from Angel)                                          | 1,000        | 4 KB                 |
-| Brief: worker / planner                                              | 1,500        | 6 KB                 |
-| Settled-so-far paragraph                                             | 600          | 2.4 KB               |
-| Report: scout                                                        | 1,500        | 6 KB, about 60 lines |
-| Report: worker / foreman                                             | 2,000        | 8 KB                 |
-| Report: reviewer                                                     | 2,500        | 10 KB                |
-| Report: planner                                                      | 3,000        | 12 KB                |
-| Angel consolidated report                                            | 800          | 3.2 KB               |
-| Tool calls per turn, scout/planner/reviewer                          | 15 calls     |                      |
-| Session context before `fresh`                                       | 60,000       | or 2 slices          |
-
-Rules:
-
-- **Self-check.** Run `rtk wc -c` on a brief before dispatch and a report before settle; bytes / 4 must not exceed the cap. `brief` prints sizes but never blocks.
-- **Over cap.** (1) Replace payload with pointer `path:start-end`. (2) Cut narration and adjectives. (3) Still over: the slice is too big. Planner or foreman splits it; a worker or leaf reports `blocked` with the proposed cut. Never raise a cap inside a brief.
-- **Never cut:** the header, acceptance output tail, Unknowns, Deferred. Command output in a report is the last 100 lines, failures first; the full log goes to the brief's scratch dir and is cited by path.
-- **Call cap reached** (read-only roles): write the report with open items under Unknowns, or `status: blocked`.
-- **Steps are the bill.** Every tool call re-sends the whole role context. So:
-  1. Facts from scout, judgement from planner: a brief with `file:line` makes planning a few steps; "look around" makes it twenty. No dossier: scout first.
-  2. Reviewer gets the pack path and exact questions, never diff text or the tree.
-  3. A role that carried two or more slices gets `orq.py fresh <role> <slug>` plus a settled-so-far paragraph.
-  4. Do not spend a role on a decision you can defend (one answer, three lines of config, five greps = a brief; a one-class diff = a worker pass).
+1. Facts from scout, judgement from planner: a brief with `file:line` makes planning a few steps; "look around" makes it twenty. No dossier: scout first.
+2. Reviewer gets the pack path and exact questions, never diff text or the tree.
+3. A role that carried two or more slices gets `orq.py fresh <role> <slug>` plus a settled-so-far paragraph.
+4. Do not spend a role on a decision you can defend (one answer, three lines of config, five greps = a brief; a one-class diff = a worker pass).
 
 ## Vocabulary discipline
 
@@ -106,7 +83,7 @@ A brief is a file (see `ORCHESTRATION.md` Dispatch). Three parts, with `lands:` 
 
 Zero `path:line` refs and zero quoted spans means rescout first (the meter warns, never blocks). If a plan disagrees with the code, correct it and name each correction. If the decisions no longer fit one page, split the slice.
 
-A reused agent already holds the thread: brief the delta only, never replay a plan to its author. Settled so far (within the cap; no tool output or logs): _Decisions taken_; _Facts_ (one `path:line` each); _Acceptance status_ (command, last result); _Open risks and unknowns_; _Tried and failed_.
+A reused agent already holds the thread: brief the delta only, never replay a plan to its author. Settled so far (no tool output or logs): _Decisions taken_; _Facts_ (one `path:line` each); _Acceptance status_ (command, last result); _Open risks and unknowns_; _Tried and failed_.
 
 ## Scout
 
