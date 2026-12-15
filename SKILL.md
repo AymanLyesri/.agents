@@ -1,3 +1,8 @@
+---
+name: ordo
+description: Core procedure shared by every ordo role running under Herdr (HERDR_ENV=1): role rules, orq commands, briefs, report convention and role profiles; orchestrator routing, decomposition, task families, dispatch and watcher, model pins, landing and review gate live in ORCHESTRATION.md beside this file. Use when a task arrives in ordo.
+---
+
 # Ordo
 
 _File budget: 16 KB (~4,000 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
