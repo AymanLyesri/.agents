@@ -379,6 +379,64 @@ def selftest() -> int:
     check("reconciliation wakes on a missed settle", len(sent) == before_rec + 1,
           f"{len(sent) - before_rec} prompt(s)")
 
+    # 13b. _deliver's freshness refresh must not clobber the event baseline:
+    # a working->done settle in the snapshot taken while another wake is being
+    # delivered stays visible to reconcile (scout-t3vm, 2026-12-15 13:31Z).
+    clob_seq = {"foreman-clob": 1}
+    clob_w, _clob_box = fake_watcher("clob", clob_seq, {}, pane_id="w9:pClob",
+                                     allow=["w9:pClob", "w9:pClobChild"],
+                                     refresh="none", deliver="keep",
+                                     coalesce=None, hold_max=None)
+    clob_w.panes = {
+        "w9:pClob": {"name": "foreman-clob", "status": "idle", "named": True},
+        "w9:pClobChild": {"name": "worker-clob", "status": "working", "named": True},
+    }
+    clob_prompts: list = []
+    clob_real_run = paths.run
+
+    def clob_effect(cmd):
+        clob_seq["foreman-clob"] += 1
+
+    paths.run = _fake_run(clob_prompts,
+                          stdout='{"result": {"agent": {"pane_id": "w9:pClob"}}}',
+                          effect=clob_effect)
+
+    def clob_snap() -> None:
+        clob_w.panes["w9:pClobChild"]["status"] = "done"
+
+    clob_w.refresh = clob_snap
+    clob_msgs: list = []
+    try:
+        clob_result = clob_w._deliver("wake while child settles")
+        clob_baseline_child = clob_w.panes["w9:pClobChild"]["status"]
+
+        def clob_deliver(message, recipient=None):
+            clob_msgs.append(message)
+            return "delivered"
+
+        clob_w.deliver = clob_deliver
+        clob_w.reconcile()
+    finally:
+        paths.run = clob_real_run
+    check("deliver refresh preserves event baseline; next reconcile catches settle",
+          clob_result == "delivered" and clob_baseline_child == "working"
+          and len(clob_msgs) == 1 and "worker-clob" in clob_msgs[0],
+          f"result={clob_result} baseline={clob_baseline_child} msgs={len(clob_msgs)}")
+
+    # 13c. a fresh unseen report still wakes when the working edge was missed
+    # (baseline already done, e.g. duplicate done event or snapshot gap).
+    (paths.OUT / "worker-missed.md").write_text("# worker-missed\n\nresult\n")
+    seed("w9:pMiss", "worker-missed", "done")
+    before_miss = len(sent)
+    watcher.ingest("w9:pMiss", "done")
+    check("missed working edge: fresh report on duplicate done wakes once",
+          len(sent) == before_miss + 1 and "worker-missed" in sent[-1],
+          f"{len(sent) - before_miss} prompt(s)")
+    watcher.ingest("w9:pMiss", "done")
+    check("missed working edge: already-announced report stays quiet",
+          len(sent) == before_miss + 1, f"{len(sent) - before_miss} prompt(s)")
+    (paths.OUT / "worker-missed.md").unlink(missing_ok=True)
+
     # 14. a report is announced once, not on every later step.
     seed("w9:pS", "foreman-report2", "working")
     watcher.ingest("w9:pS", "working")

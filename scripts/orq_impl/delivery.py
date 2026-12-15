@@ -136,6 +136,19 @@ class DeliveryMixin:
         except OSError as error:
             paths.log(f"meter delivery append failed: {error}", self.pane)
 
+    def _fresh_panes(self):
+        """Read a live snapshot for delivery freshness without clobbering the
+        event baseline in self.panes. self.refresh() used to overwrite
+        panes[pid].status directly; a working->done settle that landed while
+        another wake was being delivered was swallowed and never announced
+        (scout-t3vm, 2026-12-15). tick()/reconcile() own baseline diffing."""
+        baseline = {pid: dict(entry) for pid, entry in self.panes.items()}
+        try:
+            self.refresh()
+            return {pid: dict(entry) for pid, entry in self.panes.items()}
+        finally:
+            self.panes = baseline
+
     def _deliver(self, message: str, recipient=None) -> str:
         target = recipient if isinstance(recipient, str) and recipient else self.pane
         # Deferral is delivery, not holding: a working own pane cannot take
@@ -144,11 +157,11 @@ class DeliveryMixin:
         # Fresh snapshot first: cached panes may be stale/absent, and the
         # gate + before-snapshots below must be taken after this refresh.
         try:
-            self.refresh()
+            fresh = self._fresh_panes()
         except Exception as error:
             paths.log(f"delivery deferred: refresh failed: {error}", self.pane)
             return "busy"
-        own = self.panes.get(target) or {}
+        own = fresh.get(target) or {}
         if not own.get("status") or own.get("status") == "unknown":
             paths.log(f"delivery deferred: own pane {target} status unknown", self.pane)
             return "busy"
@@ -164,10 +177,10 @@ class DeliveryMixin:
             if before_seq is not None and seq is not None and seq > before_seq:
                 return True
             try:
-                self.refresh()
+                fresh = self._fresh_panes()
             except Exception:
                 return False
-            status = (self.panes.get(target) or {}).get("status")
+            status = (fresh.get(target) or {}).get("status")
             # Status proof needs a known before-status: observed "working"
             # with before unknown is a pre-existing turn, not proof. Only
             # the seq branch above may prove in that case (defence in depth;

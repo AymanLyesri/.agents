@@ -452,7 +452,7 @@ def cmd_watch(args) -> int:
         print(f"stopped watcher {pid}")
         return 0
     if args.restart:
-        pane = args.pane or paths.require_pane()
+        pane = paths.resolve_root(args.pane or paths.require_pane())
         if _restart_watcher(pane):
             print(spawn.ensure_watcher(pane))
         else:

@@ -434,12 +434,22 @@ class WatchMachineMixin:
         return record is not None and record.get("stage") == "shipped"
 
     def should_speak(self, previous: str, status: str, name: str) -> bool | str:
-        if previous == status:
-            return False
         if status == "blocked":
-            return True
-        if not (status in ("idle", "done") and previous == "working"):
+            return previous != status
+        if status not in ("idle", "done"):
             return False
+        if previous == status:
+            # Duplicate settle event (socket repeats done, or the working edge
+            # was never observed). Still speak when an unseen report exists:
+            # the report is the settle evidence (scout-t3vm, 2026-12-15).
+            if name in self.pending:
+                return False
+            report = self.fresh_report(name)
+            if not report:
+                return False
+            if name.startswith("foreman-"):
+                self.report_at_work[name] = report["mtime"]
+            return True
         if name.startswith("foreman-"):
             if self.shipped_family(name):
                 # A family that closed itself is not "between steps". Deliver
@@ -453,8 +463,13 @@ class WatchMachineMixin:
                     return True
                 return False
             if not self.fresh_report(name):
-                return paths.HOLD
-        return True
+                return paths.HOLD if previous == "working" else False
+            return True
+        if previous == "working":
+            return True
+        # Missed working edge: baseline was idle/done while the agent ran; a
+        # fresh unseen report is the settle evidence.
+        return bool(self.fresh_report(name))
 
     def clear_stall(self, name: str) -> None:
         self.stalls.pop(name, None)
