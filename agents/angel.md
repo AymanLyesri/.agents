@@ -1,7 +1,7 @@
 ---
 description: Angel — Ayman's companion and Herdr orchestrator
 mode: primary
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: skill
     resource: ponytail
