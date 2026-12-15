@@ -22,12 +22,12 @@ def cmd_fresh(args) -> int:
         raise paths.OrqError(f"no such agent: {name} (spawn it instead)")
     if row.get("agent_status") in ("working", "blocked"):
         raise paths.OrqError(f"refusing: {name} is {row.get('agent_status')}; reset it between slices, not during one")
-    model = spawn.role_model(role)
-    old_sid = (row.get("agent_session") or {}).get("value")
-    sid = spawn.create_session(role, model, name)
+    spawn.role_model(role)  # bare preflight: fails before old-session deletion
+    old_sid = registry.agent_sid(name, row)
+    sid = spawn.new_sid()
+    argv = spawn.pi_argv(role, name, row["pane_id"], None, sid)
     try:
-        paths.herdr_json("agent", "start", name, "--kind", "opencode", "--pane", row["pane_id"],
-                   "--timeout", "60000", "--", "--session", sid)
+        paths.herdr_json(*argv[1:])
     except Exception:
         try:
             paths.delete_session({"id": sid, "directory": row.get("cwd")})
@@ -35,6 +35,20 @@ def cmd_fresh(args) -> int:
             print(f"warning: failed to delete new session {sid} after attach failure", file=sys.stderr)
         raise
     print(f"reset {name} -> new session, pane {row['pane_id']}")
+
+    def _record_sid(registry_data):
+        changed = False
+        for record in registry_data.values():
+            if isinstance(record, dict) and isinstance(record.get("agents"), dict) \
+                    and name in record["agents"] and isinstance(record["agents"][name], dict):
+                record["agents"][name]["sid"] = sid
+                changed = True
+        return changed
+
+    try:
+        registry.registry_update(_record_sid)
+    except paths.OrqError as error:
+        print(f"warning: registry sid update failed for {name}: {error}", file=sys.stderr)
 
     # A reset that leaves the old transcript behind leaks a session per slice,
     # and the whole point of the reset is that the old context stops being paid.
@@ -133,7 +147,7 @@ def cmd_retire(args) -> int:
         still_live = live_session_ids()
         gone = 0
         for row in rows:
-            sid = (row.get("agent_session") or {}).get("value")
+            sid = registry.agent_sid(row["name"], row)
             if not sid or sid in still_live:
                 continue
             if paths.delete_session({"id": sid, "directory": row.get("cwd")}):

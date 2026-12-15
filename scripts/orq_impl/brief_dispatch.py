@@ -43,15 +43,14 @@ def cmd_brief(args) -> int:
         return 2
     name = f"{role}-{slug}"
     caller = paths.caller_role()
-    if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
+    if caller is not None and caller not in ("angel", *paths.ROLES):
         print(f"refusing: unknown caller role {caller!r} does not brief agents.")
         return 1
-    if caller in paths.LEAF_ROLES:
-        own = next((row.get("name") for row in paths.agent_rows() if row.get("pane_id") == paths.self_pane()), "")
-        if name != own:
-            print(f"refusing: {caller} is a leaf and does not brief another agent. "
-                  f"Only {' and '.join(paths.SPAWNERS)} brief; report the need upward.")
-            return 1
+    if caller is not None and not paths.caller_may_manage(caller, paths.caller_name(), name):
+        allowed = ", ".join(paths.subagents_of(caller)) or "none"
+        print(f"refusing: {caller} cannot brief {name}; its profile lists subagents: "
+              f"{allowed}. Report the need upward.")
+        return 1
     if sys.stdin.isatty():
         print(f"body on stdin: orq brief {role} {slug} < draft.md")
         return 2
@@ -108,18 +107,15 @@ def cmd_dispatch(args) -> int:
                      if row.get("name") == name), None)
 
     caller = paths.caller_role()
-    if caller is not None and caller not in ("angel", "foreman") and caller not in paths.LEAF_ROLES:
+    if caller is not None and caller not in ("angel", *paths.ROLES):
         print(f"refusing: unknown caller role {caller!r} does not dispatch. "
-              f"Only angel and foreman dispatch; report the need upward.")
+              "Report the need upward.")
         return 1
-    if caller in paths.LEAF_ROLES:
-        own = next((row.get("name")
-                    for row in checked(paths.agent_rows(paths.self_ws() or None))
-                    if row.get("pane_id") == paths.self_pane()), "")
-        if name != own:
-            print(f"refusing: {caller} is a leaf and does not drive another agent. "
-                  f"Only {' and '.join(paths.SPAWNERS)} dispatch; report the need upward.")
-            return 1
+    if caller is not None and not paths.caller_may_manage(caller, paths.caller_name(), name):
+        allowed = ", ".join(paths.subagents_of(caller)) or "none"
+        print(f"refusing: {caller} cannot dispatch {name}; its profile lists subagents: "
+              f"{allowed}. Report the need upward.")
+        return 1
     brief = paths.input_file(paths.BRIEFS, f"{name}.md")
     if not brief.exists():
         print(f"no brief: {brief}\n  write it first: orq brief {args.role} {args.slug}")

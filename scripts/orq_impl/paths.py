@@ -21,12 +21,22 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[2]
 AGENTS = SKILL / "agents"
 ENTRY = Path(__file__).resolve().parents[1] / "orq.py"  # resolved shim path
-# The control plane lives on durable storage; only the watcher log stays in
-# /tmp. LEGACY is the fallback root for files written before the move, so the
-# watcher running now keeps working until it restarts.
-TMP = Path(os.environ.get("ORQ_TMP") or Path.home() / ".local/state/angel")
-LEGACY = Path("/tmp/opencode")
-LOG = LEGACY / "herdr-watch.log"
+# Pi copy isolation: state root is ORDO_PI_TMP (never the live ORQ_TMP),
+# defaulting to an isolated temp root. An explicit absolute value resolving
+# to (or inside) the live Angel state dir, or a relative value, is refused
+# at import instead of writing there.
+_RAW_TMP = os.environ.get("ORDO_PI_TMP")
+TMP = Path(_RAW_TMP).expanduser() if _RAW_TMP else Path("/tmp/opencode/ordopi-state")
+if _RAW_TMP and not TMP.is_absolute():
+    raise SystemExit(
+        "orq: refusing ORDO_PI_TMP relative path (must be absolute); "
+        "unset ORDO_PI_TMP or point it at an isolated temp root")
+if _RAW_TMP and TMP.resolve().is_relative_to((Path.home() / ".local/state/angel").resolve()):
+    raise SystemExit(
+        "orq: refusing ORDO_PI_TMP pointing at the live Angel state dir; "
+        "unset ORDO_PI_TMP or point it at an isolated temp root")
+LEGACY = TMP
+LOG = TMP / "herdr-watch.log"
 OUT = TMP / "out"
 BRIEFS = TMP / "briefs"
 REVIEWS = TMP / "review"
@@ -34,11 +44,19 @@ STATE = TMP / "tasks.json"
 SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
 ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
 # The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
-# A leaf that spawns is how a worker grows its own chain and a pane nobody
-# briefed appears. `orq spawn` refuses it; the agent name carries the role.
+# What a role may spawn comes from the `subagents:` line in agents/<role>.md;
+# `orq spawn` refuses anything else. The agent name carries the role.
 SPAWNERS = ("angel", "foreman")
 LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
 SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
+
+# Tier-1 status contract: only these backend statuses pass through verbatim;
+# anything else becomes internal "unknown" (never a faked "working").
+TIER1_STATUSES = frozenset({"working", "idle", "done", "blocked"})
+
+
+def tier1_status(status) -> str:
+    return status if status in TIER1_STATUSES else "unknown"
 
 def _envnum(name: str, default: float) -> float:
     raw = os.environ.get(name, default)
@@ -243,6 +261,49 @@ def caller_role() -> str | None:
     if not name:
         return None
     return name.split("-", 1)[0] or None
+
+
+def subagents_of(role: str) -> tuple[str, ...]:
+    """Roles `<role>` may spawn, from the `subagents:` line in agents/<role>.md.
+
+    A missing line/file or `none` means the role spawns nothing.
+    """
+    try:
+        text = (AGENTS / f"{role}.md").read_text()
+    except OSError:
+        return ()
+    found = re.search(r"^subagents:\s*(.+)$", text, re.MULTILINE)
+    if not found:
+        return ()
+    raw = found.group(1).strip()
+    if raw.lower() in ("", "none", "-"):
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def caller_may_manage(caller: str | None, caller_name: str | None, target_name: str) -> bool:
+    """Whether `caller` may brief/dispatch `target_name`.
+
+    Angel and unnamed panes manage any name. Any other role manages its own
+    name and `<role>-<slug>` for a role in its profile `subagents:` line,
+    inside its own family (a trailing slice `-N` ignored).
+    """
+    if caller is None or caller == "angel":
+        return True
+    if caller not in ROLES:
+        return False
+    if caller_name and target_name == caller_name:
+        return True
+    role = target_name.split("-", 1)[0]
+    if role not in subagents_of(caller):
+        return False
+
+    def family_of(value: str) -> str:
+        return re.sub(r"-\d+$", "", value)
+
+    c_slug = caller_name.split("-", 1)[1] if caller_name and "-" in caller_name else ""
+    t_slug = target_name.split("-", 1)[1] if "-" in target_name else ""
+    return family_of(c_slug) == family_of(t_slug)
 
 
 def refuse_leaf(action: str) -> None:
@@ -667,8 +728,79 @@ def stop_watcher(pane: str) -> int | None:
     return pid
 
 
+def pi_sessions_dir() -> Path:
+    return TMP / "pi-sessions"
+
+
+def pi_prompts_dir() -> Path:
+    return TMP / "prompts"
+
+
+# Same sid shapes prune accepts (prune._SID_RE): dashed uuid or uuid4hex.
+_SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")
+
+
+def _valid_sid(sid) -> bool:
+    return isinstance(sid, str) and bool(_SID_RE.fullmatch(sid))
+
+
+def _filename_sid(path: Path) -> str:
+    name = path.name[: -len(".jsonl")] if path.name.endswith(".jsonl") else path.name
+    return name.rsplit("_", 1)[-1]
+
+
+def _first_line_id(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(65536).decode(errors="replace").strip()
+        data = json.loads(first) if first else None
+    except (OSError, ValueError):
+        return None
+    return data.get("id") if isinstance(data, dict) and isinstance(data.get("id"), str) else None
+
+
+def pi_session_files() -> list[Path]:
+    root = pi_sessions_dir()
+    if not root.is_dir():
+        return []
+    return sorted(p for p in root.rglob("*") if p.is_file())
+
+
+def pi_session_file(sid: str | None) -> Path | None:
+    """Session file for exact sid token: filename last segment, then first-line id."""
+    if not _valid_sid(sid):
+        return None
+    files = pi_session_files()
+    for path in files:
+        if _filename_sid(path) == sid:
+            return path
+    for path in files:
+        if _first_line_id(path) == sid:
+            return path
+    return None
+
+
+def pi_session_size(sid: str | None) -> int:
+    path = pi_session_file(sid)
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def delete_session(session: dict) -> bool:
-    directory = session.get("directory")
-    cwd = Path(directory) if directory and Path(directory).is_dir() else None
-    proc = run(["opencode", "session", "delete", session["id"]], timeout=120, cwd=cwd)
-    return proc.returncode == 0
+    """Unlink pi-session file(s) matching the exact sid token; missing = success."""
+    sid = session.get("id") if isinstance(session, dict) else None
+    if not _valid_sid(sid):
+        return False
+    root_matches = [p for p in pi_session_files()
+                    if _filename_sid(p) == sid or _first_line_id(p) == sid]
+    ok = True
+    for path in root_matches:
+        try:
+            path.unlink()
+        except OSError:
+            ok = False
+    return ok

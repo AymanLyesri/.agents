@@ -545,6 +545,10 @@ class WatchMachineMixin:
     def ingest(self, pane_id: str | None, status: str | None, from_snapshot: bool = False) -> None:
         if not pane_id or not status or pane_id == self.pane:
             return
+        if status not in paths.TIER1_STATUSES:
+            if status != "unknown":
+                paths.log(f"{pane_id}: backend status {status!r} -> unknown (tier1)", self.pane)
+            status = "unknown"
         known = self.panes.get(pane_id)
         if known is None:
             if not from_snapshot:

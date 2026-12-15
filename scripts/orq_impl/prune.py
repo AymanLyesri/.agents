@@ -22,41 +22,109 @@ from . import paths, registry
 def live_session_ids() -> set[str]:
     ids: set[str] = set()
     for row in paths.agent_rows():
-        sid = (row.get("agent_session") or {}).get("value")
+        sid = registry.agent_sid(row.get("name") or "", row)
         if sid:
             ids.add(sid)
     return ids
 
 
 def session_roots() -> list[Path]:
-    """Sessions are stored per project directory, so the sweep needs every root."""
-    roots = {Path.home(), paths.SKILL.parent}
+    """Pi sessions live in one place: {TMP}/pi-sessions."""
+    root = paths.pi_sessions_dir()
+    return [root] if root.is_dir() else []
+
+
+_SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")
+
+
+def _ts_ms(value) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value * 1000) if value < 10_000_000_000 else int(value)
+    if isinstance(value, str) and value:
+        try:
+            return _ts_ms(float(value))
+        except ValueError:
+            pass
+        try:
+            import datetime
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return int(parsed.timestamp() * 1000)
+        except ValueError:
+            return None
+    return None
+
+
+def _registry_sid_names() -> dict[str, str]:
+    """sid -> agent name from the registry (agent_sid's inverse mapping)."""
     try:
-        for record in registry.load_registry().values():
-            if record.get("worktree"):
-                roots.add(Path(record["worktree"]))
+        reg = registry.load_registry()
     except paths.OrqError:
-        pass
-    for row in paths.agent_rows():
-        if row.get("cwd"):
-            roots.add(Path(row["cwd"]))
-    return sorted(root for root in roots if root.is_dir())
+        return {}
+    names: dict[str, str] = {}
+    for record in reg.values():
+        if not isinstance(record, dict) or not isinstance(record.get("agents"), dict):
+            continue
+        for name, entry in record["agents"].items():
+            if not isinstance(entry, dict):
+                continue
+            for key in ("sid", "session_id", "session", "id"):
+                value = entry.get(key)
+                if isinstance(value, str) and value:
+                    names.setdefault(value, name)
+                    break
+    return names
+
+
+def _parse_pi_session(path: Path, sid_to_name: dict[str, str] | None = None) -> dict | None:
+    # Title/name come only from the first-line JSON header (name/title) or
+    # the registry sid->name mapping; never scan the prompt body (its role
+    # examples would be mistaken for this session's agent name).
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(65536).decode(errors="replace").strip()
+        stat = path.stat()
+    except OSError as error:
+        paths.log(f"prune: skipping unreadable pi session {path}: {error}", paths.self_pane())
+        return None
+    data = {}
+    try:
+        parsed = json.loads(first) if first else None
+        if isinstance(parsed, dict):
+            data = parsed
+    except ValueError:
+        data = {}
+    sid = None
+    for key in ("id", "sessionId", "session_id", "sessionID"):
+        if isinstance(data.get(key), str) and data[key]:
+            sid = data[key]
+            break
+    if not sid:
+        token = path.name[: -len(".jsonl")] if path.name.endswith(".jsonl") else path.name
+        token = token.rsplit("_", 1)[-1]
+        sid = token if _SID_RE.fullmatch(token) else None
+    if not sid:
+        paths.log(f"prune: skipping unparseable pi session {path}", paths.self_pane())
+        return None
+    cwd = next((data[k] for k in ("cwd", "directory", "workdir") if isinstance(data.get(k), str)), "")
+    title = next((data[k] for k in ("name", "title") if isinstance(data.get(k), str) and data[k]), "")
+    if not title:
+        if sid_to_name is None:
+            sid_to_name = _registry_sid_names()
+        title = sid_to_name.get(sid, "")
+    created = _ts_ms(data.get("timestamp") or data.get("created")) or int(stat.st_mtime * 1000)
+    return {"id": sid, "title": title, "directory": cwd, "cwd": cwd,
+            "created": created, "updated": int(stat.st_mtime * 1000), "path": str(path)}
 
 
 def list_sessions(root: Path) -> list[dict]:
-    try:
-        proc = paths.run(["opencode", "session", "list", "--format", "json", "-n", "100000"],
-                   timeout=120, cwd=root)
-    except subprocess.SubprocessError as error:
-        paths.log(f"session list failed in {root}: {error}", paths.self_pane())
-        return []
-    if proc.returncode != 0:
-        return []
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return []
-    return data if isinstance(data, list) else []
+    """Scan {TMP}/pi-sessions (root kept for caller compatibility)."""
+    sid_to_name = _registry_sid_names()
+    sessions = []
+    for path in paths.pi_session_files():
+        parsed = _parse_pi_session(path, sid_to_name)
+        if parsed is not None:
+            sessions.append(parsed)
+    return sessions
 
 
 AGENT_SESSION = re.compile(r"^(foreman|planner|worker|reviewer|scout)-[a-z0-9]+(-\d+)?$")
@@ -65,7 +133,7 @@ AGENT_SESSION = re.compile(r"^(foreman|planner|worker|reviewer|scout)-[a-z0-9]+(
 def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
     """Hours since anything in this family last did a thing."""
     newest = max(
-        ((sessions.get((row.get("agent_session") or {}).get("value")) or {})
+        ((sessions.get(registry.agent_sid(row.get("name") or "", row)) or {})
          .get("updated") or 0)
         for row in rows_
     )
@@ -375,7 +443,7 @@ def cmd_prune(args) -> int:
             if paths.run(["herdr", "pane", "close", row["pane_id"]], timeout=30).returncode == 0:
                 closed += 1
                 closed_any = True
-                sid = (row.get("agent_session") or {}).get("value")
+                sid = registry.agent_sid(row["name"], row)
                 if sid:
                     orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
         if closed_any:  # B-4: all skipped/failed rows must not retire the slug

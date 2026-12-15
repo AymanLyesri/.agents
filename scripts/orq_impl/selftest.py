@@ -1325,30 +1325,40 @@ def selftest() -> int:
             return str(error)
         return None
 
-    check("spawn ownership: None and angel may spawn any role/family",
+    check("spawn ownership: None may spawn any role/family; angel only foreman/planner",
           spawn_refusal(None, "foreman", "ordofix") is None
           and spawn_refusal(None, "worker", "otherfam") is None
           and spawn_refusal("angel", "foreman", "ordofix") is None
-          and spawn_refusal("angel", "worker", "otherfam") is None)
+          and spawn_refusal("angel", "planner", "otherfam") is None
+          and spawn_refusal("angel", "worker", "ordofix") is not None
+          and spawn_refusal("angel", "scout", "ordofix") is not None)
     check("spawn ownership: foreman same-family allow incl slug-2 slice both ways",
           spawn_refusal("foreman-ordofix", "worker", "ordofix") is None
           and spawn_refusal("foreman-ordofix", "worker", "ordofix-2") is None
           and spawn_refusal("foreman-ordofix-2", "scout", "ordofix") is None
-          and spawn_refusal("foreman-ordofix-2", "reviewer", "ordofix-2") is None)
+          and spawn_refusal("foreman-ordofix-2", "reviewer", "ordofix-2") is None
+          and spawn_refusal("foreman-ordofix", "planner", "ordofix") is None)
     check("spawn ownership: foreman cross-family refused",
           spawn_refusal("foreman-ordofix", "worker", "otherfam") is not None
           and spawn_refusal("foreman-ordofix-2", "worker", "otherfam-2") is not None)
     check("spawn ownership: foreman spawning foreman refused",
           spawn_refusal("foreman-ordofix", "foreman", "ordofix") is not None)
-    check("spawn ownership: leaf caller refused with refuse_leaf wording",
-          all(spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") is not None
-              and "is a leaf role and cannot spawn agents" in
-              (spawn_refusal(f"{leaf}-ordofix", "worker", "ordofix") or "")
-              for leaf in paths.LEAF_ROLES))
+    check("spawn ownership: worker/planner/reviewer may spawn scout same-family only",
+          all(spawn_refusal(f"{role}-ordofix", "scout", "ordofix") is None
+              and spawn_refusal(f"{role}-ordofix-2", "scout", "ordofix-2") is None
+              and spawn_refusal(f"{role}-ordofix", "scout", "otherfam") is not None
+              and spawn_refusal(f"{role}-ordofix", "worker", "ordofix") is not None
+              for role in ("worker", "planner", "reviewer")))
+    check("spawn ownership: scout refused with leaf wording",
+          spawn_refusal("scout-ordofix", "scout", "ordofix") is not None
+          and "is a leaf role and cannot spawn agents" in
+          (spawn_refusal("scout-ordofix", "scout", "ordofix") or ""))
+    check("spawn ownership: unknown caller role refused",
+          spawn_refusal("stranger-ordofix", "scout", "ordofix") is not None)
 
     spawn_real_globals = _cap((paths, "caller_name"), (paths, "caller_role"), (paths, "self_pane"),
                               (paths, "agent_rows"), (paths, "run"), (paths, "herdr_json"),
-                              (paths, "require_pane"), (spawn, "role_model"), (spawn, "create_session"))
+                              (paths, "require_pane"), (spawn, "role_model"), (spawn, "new_sid"))
     try:
         paths.self_pane = lambda: "w9:pOwn"
         paths.agent_rows = lambda *a, **k: [
@@ -1358,13 +1368,13 @@ def selftest() -> int:
               paths.caller_name() == "foreman-ordofix" and paths.caller_role() == "foreman")
 
         creates: list = []
-        mint_calls: list = []
+        sid_calls: list = []
 
-        def stub_create(role, model, name, cwd=None):
-            mint_calls.append((role, model, name, cwd))
+        def stub_sid():
+            sid_calls.append(1)
             return "stub-sid"
 
-        spawn.create_session = stub_create
+        spawn.new_sid = stub_sid
         fake_run = _fake_run(creates)
 
         def fake_herdr(*a, **k):
@@ -1383,7 +1393,7 @@ def selftest() -> int:
         except paths.OrqError as error:
             refused = str(error)
         check("spawn gate-first: cross-family refusal makes zero create calls",
-              refused is not None and creates == [] and mint_calls == [], f"refused={refused!r} creates={creates} mint={mint_calls}")
+              refused is not None and creates == [] and sid_calls == [], f"refused={refused!r} creates={creates} sid_calls={sid_calls}")
 
         require_calls: list = []
 
@@ -1394,8 +1404,8 @@ def selftest() -> int:
         paths.require_pane = counting_require_pane
         rc, out_text = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
-              rc == 0 and require_calls == [] and mint_calls == [] and "session:" in out_text,
-              f"rc={rc} require_calls={len(require_calls)} mint={mint_calls}")
+              rc == 0 and require_calls == [] and sid_calls == [1] and "--kind pi" in out_text and "--session-id stub-sid" in out_text,
+              f"rc={rc} require_calls={len(require_calls)} sid_calls={sid_calls} out={out_text!r}")
 
         role_model_calls: list = []
 
@@ -1410,8 +1420,9 @@ def selftest() -> int:
         role_model_calls.clear()
         _fb_rc, out_text2 = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn --model override wins over role file; absent falls back to role_model",
-              "--model test/model-x" in override_out and override_calls == []
-              and "--model stub/role-model" in out_text2 and role_model_calls == ["worker"],
+              "--model test/model-x --thinking medium" in override_out and "--kind pi" in override_out and override_calls == []
+              and "--profile-keep-model" in override_out and "--profile worker" in override_out
+              and "--profile worker" in out_text2 and "--model" not in out_text2 and role_model_calls == ["worker"],
               f"override={override_out!r} override_calls={override_calls} "
               f"fallback={out_text2!r} calls={role_model_calls}")
         empty_refused = None
@@ -1819,15 +1830,15 @@ def selftest() -> int:
     # 26. P1-9: registry-write failure inside spawn's cleanup try -> cleanup,
     #     OrqError exit 1 via main, no "spawned" print; success control.
     spawn9_real = _cap((paths, "caller_role"), (paths, "caller_name"), (paths, "agent_rows"),
-                       (spawn, "role_model"), (spawn, "create_session"), (paths, "require_pane"), (paths, "run"),
+                       (spawn, "role_model"), (spawn, "new_sid"), (paths, "require_pane"), (paths, "run"),
                        (paths, "herdr_json"), (paths, "delete_session"), (registry, "registry_update"),
                        (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (paths, "self_ws"),
                        (time, "sleep"))
     s_tmp = paths.TMP / "selftest-spawn-p19-tmp"
     sstate: dict = {}
 
-    def s_create(role, model, name, cwd=None):
-        sstate["mint"].append((role, model, name))
+    def s_sid():
+        sstate["sid"].append(1)
         return "stub-sid"
 
     s_run = _fake_run(lambda: sstate["run"],
@@ -1853,13 +1864,13 @@ def selftest() -> int:
         shutil.rmtree(s_tmp, ignore_errors=True)
         s_tmp.mkdir(parents=True, exist_ok=True)
         sstate.clear()
-        sstate.update(run=[], herdr=[], deleted=[], watched=[], mint=[], agent_ok=True, registry_calls=0, registry_data=None)
+        sstate.update(run=[], herdr=[], deleted=[], watched=[], sid=[], agent_ok=True, registry_calls=0, registry_data=None)
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
         _set([(paths, "caller_role", lambda: None), (paths, "caller_name", lambda: None),
-              (paths, "agent_rows", lambda *a, **k: []), (spawn, "role_model", lambda role: "stub-model"),
-              (spawn, "create_session", s_create),
+              (paths, "agent_rows", lambda *a, **k: []), (spawn, "role_model", lambda role: "stub/model-x"),
+              (spawn, "new_sid", s_sid),
               (paths, "require_pane", lambda: "w9:pOwn"), (paths, "run", s_run),
               (paths, "herdr_json", s_herdr),
               (paths, "delete_session", lambda session: sstate["deleted"].append(session) or True),
@@ -1895,12 +1906,24 @@ def selftest() -> int:
               and (paths.read_tree_map("w9:pOwn") or {}).get("workspace") == "ws-spawn"
               and paths.read_allow("w9:pSibling") == ["w9:pStay"]
               and reg.get("stage") == "working"
-              and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker",
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker"
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("sid") == "stub-sid",
               f"rc={rc_spawn_ok} out={out_text.strip()!r} reg={reg}")
-        check("cleanstart: fresh spawn mints once via create_session, never opencode run",
-              sstate.get("mint") == [("worker", "stub-model", "worker-ordofix")]
-              and not any(c[:2] == ["opencode", "run"] for c in sstate["run"]),
-              f"mint={sstate.get('mint')} run={sstate['run']}")
+        _start_cmds = [c for c in sstate["run"] if c[:3] == ["herdr", "agent", "start"]]
+        check("cleanstart: fresh spawn generates sid once, pi argv with no initial message",
+              sstate.get("sid") == [1]
+              and len(_start_cmds) == 1
+              and _start_cmds[0][_start_cmds[0].index("--kind") + 1] == "pi"
+              and _start_cmds[0][_start_cmds[0].index("-e") + 1] == str(paths.SKILL / "extensions" / "profile.ts")
+              and _start_cmds[0].count("-e") == 2
+              and _start_cmds[0][_start_cmds[0].index("-e", _start_cmds[0].index("-e") + 1) + 1] == str(paths.SKILL / "extensions" / "question.ts")
+              and _start_cmds[0][_start_cmds[0].index("--profile") + 1] == "worker"
+              and _start_cmds[0][_start_cmds[0].index("--session-id") + 1] == "stub-sid"
+              and "--model" not in _start_cmds[0] and "--thinking" not in _start_cmds[0]
+              and "--tools" not in _start_cmds[0] and "--exclude-tools" not in _start_cmds[0]
+              and "--append-system-prompt" not in _start_cmds[0]
+              and not any("opencode" in tok or tok == "serve" for c in sstate["run"] for tok in c),
+              f"sid={sstate.get('sid')} start={_start_cmds}")
 
         # D6: timing logs on the spawn success path (paths.log capture).
         _timing_log: list[str] = []
@@ -1912,9 +1935,9 @@ def selftest() -> int:
         finally:
             paths.log = _real_timing_log
         _timing_lines = [line for line in _timing_log if line.startswith("spawn timing ")]
-        check("spawn timing (D6): mint/split-move/start lines logged on success",
+        check("spawn timing (D6): sid/split-move/start lines logged on success",
               rc_timing == 0 and "spawned worker-ordofix" in out_timing
-              and [line.split()[2] for line in _timing_lines] == ["mint", "split-move", "start"]
+              and [line.split()[2] for line in _timing_lines] == ["sid", "split-move", "start"]
               and all(line.split(": ", 1)[-1].endswith("s") for line in _timing_lines),
               f"rc={rc_timing} timing={_timing_lines}")
 
@@ -1929,187 +1952,289 @@ def selftest() -> int:
               and closed_attach == [["herdr", "pane", "close", "w9:pNew"]]
               and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
               and paths.read_allow("w9:pOwn") == []
-              and sstate.get("mint") == [("worker", "stub-model", "worker-ordofix")],
-              f"rc={rc_attach} err={err_text.strip()!r} closed={closed_attach} deleted={sstate['deleted']}")
+              and sstate.get("sid") == [1],
+              f"rc={rc_attach} err={err_text.strip()!r} closed={closed_attach} deleted={sstate['deleted']} sid={sstate.get('sid')}")
 
         s_setup(ok=True)
         paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix"}]
         rc_exists, out_text = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
-        check("cleanstart: exists path returns 0 with zero mint/run calls",
+        check("cleanstart: exists path returns 0 with zero sid/run calls",
               rc_exists == 0 and "exists: worker-ordofix" in out_text
-              and sstate.get("mint") == [] and sstate["run"] == [],
-              f"rc={rc_exists} out={out_text.strip()!r} mint={sstate.get('mint')} run={sstate['run']}")
+              and sstate.get("sid") == [] and sstate["run"] == [],
+              f"rc={rc_exists} out={out_text.strip()!r} sid={sstate.get('sid')} run={sstate['run']}")
 
         spawn_src = Path(spawn.__file__).read_text()
-        check("cleanstart: spawn.py source has no ack literal and no opencode-run mint",
-              "Acknowledge and wait" not in spawn_src and '"opencode", "run"' not in spawn_src)
+        check("cleanstart: spawn.py source has no ack literal and no serve mint",
+              "Acknowledge and wait" not in spawn_src and '"--kind", "pi"' in spawn_src
+              and "serve" not in spawn_src and "create_session" not in spawn_src
+              and "--append-system-prompt" not in spawn_src and "--tools" not in spawn_src)
     finally:
         _uncap(spawn9_real)
         shutil.rmtree(s_tmp, ignore_errors=True)
 
-    # 26b. cleanstart: mint-unit (stubbed Popen/urlopen) + fresh attach cleanup.
-    import base64, urllib.error, urllib.request
-    mint_state: dict = {"popen": [], "reqs": [], "terminated": 0, "killed": 0, "posts": [], "fail_post": False,
-                        "poll_exit_procs": 0, "post_body": None, "bad_identity": False,
-                        "wait_timeout": False, "terminate_raises": False}
+    # 26b. pi-unit: model parse, argv builder, prompt strip, session scan,
+    #      tier-1 mapping, tier-2 seq, delete_session, isolation guard.
+    def _argv_val(cmd, flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
 
-    class _FakeProc:
-        def __init__(self, cmd, **kw):
-            mint_state["popen"].append((list(cmd), kw))
-            self._exit = mint_state.get("poll_exit_procs", 0) > 0
-            if self._exit:
-                mint_state["poll_exit_procs"] -= 1
+    def _argv_all(cmd, flag):
+        return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == flag and i + 1 < len(cmd)]
 
-        def poll(self):
-            return 1 if self._exit else None
+    _pi_bad = []
+    for _bad_model in ("badmodel", "prov/mod#", "prov/mod:", "prov/mod:bogus", "/modx", "prov/", "", "prov/mod:max:extra"):
+        try:
+            spawn.parse_model(_bad_model)
+            _pi_bad.append(_bad_model)
+        except paths.OrqError:
+            pass
+    check("pi-unit: parse_model colon/legacy/plain levels; malformed refused",
+          spawn.parse_model("prov/modx") == ("prov/modx", "medium")
+          and spawn.parse_model("prov/modx:high") == ("prov/modx", "high")
+          and spawn.parse_model("prov/modx#max") == ("prov/modx", "max")
+          and spawn.parse_model("opencode-go/muse-ember-1.1-free#max") == ("opencode-go/muse-ember-1.1-free", "max")
+          and _pi_bad == [],
+          f"bad_accepted={_pi_bad}")
 
-        def terminate(self):
-            mint_state["terminated"] += 1
-            if mint_state.get("terminate_raises"):
-                mint_state["terminate_raises"] = False
-                raise OSError("terminate boom")
+    _argv_w = spawn.pi_argv("worker", "worker-piunit", "w9:pPi", "prov/modx:high", "sid-piunit")
+    _argv_f = spawn.pi_argv("foreman", "foreman-piunit", "w9:pPi", "prov/modx", "sid-piunit")
+    _argv_n = spawn.pi_argv("worker", "worker-piunit", "w9:pPi", None, "sid-piunit")
+    check("pi-unit: pi argv profile extension, split model+thinking on override, no message",
+          _argv_w[:3] == ["herdr", "agent", "start"]
+          and _argv_val(_argv_w, "--kind") == "pi"
+          and _argv_val(_argv_w, "--pane") == "w9:pPi"
+          and _argv_val(_argv_w, "--model") == "prov/modx"
+          and _argv_val(_argv_w, "--thinking") == "high"
+          and _argv_val(_argv_w, "--name") == "worker-piunit"
+          and _argv_val(_argv_w, "--session-id") == "sid-piunit"
+          and _argv_val(_argv_w, "--session-dir") == str(paths.TMP / "pi-sessions")
+          and _argv_val(_argv_w, "--skill") == str(paths.SKILL / "SKILL.md")
+          and _argv_val(_argv_w, "-e") == str(paths.SKILL / "extensions" / "profile.ts")
+          and _argv_all(_argv_w, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts")]
+          and _argv_all(_argv_f, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts")]
+          and _argv_val(_argv_w, "--profile") == "worker"
+          and "--profile-keep-model" in _argv_w
+          and "--append-system-prompt" not in _argv_w and "--tools" not in _argv_w
+          and "--exclude-tools" not in _argv_w
+          and _argv_val(_argv_f, "--profile") == "foreman"
+          and _argv_val(_argv_f, "--thinking") == "medium"
+          and "--profile-keep-model" in _argv_f
+          and _argv_val(_argv_n, "--profile") == "worker"
+          and "--model" not in _argv_n and "--thinking" not in _argv_n
+          and "--profile-keep-model" not in _argv_n
+          and "--append-system-prompt" not in _argv_n and "--tools" not in _argv_n
+          and "--exclude-tools" not in _argv_n,
+          f"worker={_argv_w} foreman={_argv_f} plain={_argv_n}")
 
-        def wait(self, timeout=None):
-            if mint_state.get("wait_timeout"):
-                mint_state["wait_timeout"] = False
-                raise subprocess.TimeoutExpired(cmd="opencode", timeout=timeout or 5)
-            return 0
+    _role_parsed = {r: spawn.parse_model(spawn.role_model(r)) for r in (*paths.ROLES, "angel")}
+    _role_expected = {
+        "angel": ("opencode-go/deepseek-v4.1-flash", "medium"),
+        "planner": ("opencode-go/deepseek-v4.1-flash", "max"),
+        "reviewer": ("opencode-go/deepseek-v4.1-flash", "max"),
+        "foreman": ("opencode-go/muse-ember-1.1-free", "max"),
+        "worker": ("opencode-go/muse-ember-1.1-free", "max"),
+        "scout": ("opencode-go/muse-ember-1.1-free", "medium"),
+    }
+    check("pi-unit: real role pins parse (R2 per-role id+thinking)",
+          _role_parsed == _role_expected,
+          f"parsed={_role_parsed}")
 
-        def kill(self):
-            mint_state["killed"] += 1
+    _sess_dir = paths.pi_sessions_dir()
+    _sess_dir.mkdir(parents=True, exist_ok=True)
+    _sid1, _sid2 = "a" * 32, "b" * 32
+    _sess1 = _sess_dir / f"2026-01-01_{_sid1}.jsonl"
+    _sess1.write_text(json.dumps({"id": _sid1, "cwd": "/tmp/piunit-cwd", "name": "worker-piunit",
+                                  "timestamp": "2026-01-01T00:00:00Z"}) + "\n{}\n")
+    _sess2 = _sess_dir / "other.jsonl"
+    _sess2.write_text(json.dumps({"id": _sid2, "cwd": "/tmp/piunit-cwd2"}) + "\n")
+    _sess2_size0 = _sess2.stat().st_size
+    (_sess_dir / "junk.txt").write_text("no sid here\n")
+    _listed = {s["id"]: s for s in prune.list_sessions(_sess_dir)}
+    check("pi-unit: list_sessions scans pi-sessions (id/dir/title), unparseable skipped",
+          set(_listed) == {_sid1, _sid2}
+          and _listed[_sid1].get("directory") == "/tmp/piunit-cwd"
+          and _listed[_sid1].get("title") == "worker-piunit"
+          and _listed[_sid2].get("directory") == "/tmp/piunit-cwd2"
+          and _listed[_sid1].get("created", 0) > 0,
+          f"listed={sorted(_listed)}")
 
-    class _FakeResp:
-        def __init__(self, body):
-            self._body, self.status = body, 200
+    _seqw, _seqbox = fake_watcher("piunit", None, {"w9:pSeq": _pane("worker-piunit", "working")})
+    _seq_sids = {"worker-piunit": _sid2, "worker-missing": "f" * 32}
 
-        def __enter__(self):
-            return self
+    def _seq_herdr(*a, **k):
+        _nm = a[2] if len(a) > 2 else ""
+        _v = _seq_sids.get(_nm)
+        agent = {"name": _nm, "agent_session": {"value": _v}} if _v else {"name": _nm}
+        return {"result": {"agent": agent}}
 
-        def __exit__(self, *a):
-            return False
-
-        def read(self):
-            return self._body
-
-    def _fake_urlopen(req, timeout=None):
-        mint_state["reqs"].append(req)
-        if req.get_method() == "POST":
-            mint_state["posts"].append(json.loads(req.data.decode()))
-            if mint_state["fail_post"]:
-                pw = mint_state["popen"][-1][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
-                token = base64.b64encode(f"opencode:{pw}".encode()).decode()
-                raise urllib.error.HTTPError(req.full_url, 500, "boom", hdrs=None,
-                                            fp=io.BytesIO(f"boom {pw} {token}".encode()))
-            if mint_state.get("post_body"):
-                return _FakeResp(mint_state["post_body"])
-            return _FakeResp(b'{"data":{"id":"ses_fake"}}')
-        if "/openapi.json" in (req.full_url or ""):
-            title = "foreign" if mint_state.get("bad_identity") else "opencode HttpApi"
-            return _FakeResp(json.dumps({"info": {"title": title}}).encode())
-        return _FakeResp(b'{"data":[]}')
-
-    mint_real = _cap((subprocess, "Popen"), (urllib.request, "urlopen"))
+    _seq_saved = _set([(paths, "herdr_json", _seq_herdr)])
     try:
-        subprocess.Popen = _FakeProc  # type: ignore[misc]
-        urllib.request.urlopen = _fake_urlopen  # type: ignore[misc]
-        sid_mint = spawn.create_session("worker", "prov/modx#fast", "worker-ordofix", cwd=Path("/tmp"))
-        pw_used = mint_state["popen"][0][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
-        auth_vals = [r.get_header("Authorization") for r in mint_state["reqs"]]
-        auth_ok = bool(pw_used) and all(
-            v == "Basic " + base64.b64encode(f"opencode:{pw_used}".encode()).decode() for v in auth_vals)
-        popen_cmd = mint_state["popen"][0][0]
-        popen_kw = mint_state["popen"][0][1]
-        check("cleanstart: mint-unit POST body shape (incl #variant), env-password auth, serve terminated",
-              sid_mint == "ses_fake"
-              and mint_state["posts"] == [{"title": "worker-ordofix", "agent": "worker",
-                                            "model": {"id": "modx", "providerID": "prov", "variant": "fast"}}]
-              and auth_ok and mint_state["terminated"] >= 1 and mint_state["killed"] == 0
-              and popen_kw.get("stdin") is subprocess.DEVNULL and popen_kw.get("stdout") is subprocess.DEVNULL
-              and popen_kw.get("stderr") is subprocess.DEVNULL and popen_kw.get("cwd") == Path("/tmp")
-              and popen_cmd[:4] == ["opencode", "serve", "--hostname", "127.0.0.1"] and popen_cmd[5].isdigit(),
-              f"posts={mint_state['posts']} auth_ok={auth_ok} term={mint_state['terminated']} "
-              f"killed={mint_state['killed']} kw={ {k: popen_kw.get(k) for k in ('stdin', 'stdout', 'stderr', 'cwd')} } "
-              f"popen={popen_cmd}")
-        # Pin: a model bump must update these expected dicts.
-        posts_before = len(mint_state["posts"])
-        role_sids = []
-        for role_i in ("planner", "reviewer", "worker", "scout", "foreman"):
-            role_sids.append(spawn.create_session(role_i, spawn.role_model(role_i), role_i + "-thinkproof", cwd=Path("/tmp")))
-        check("cleanstart: planner/reviewer/foreman role_model pins variant max in mint POST; worker/scout no variant",
-              all(sid == "ses_fake" for sid in role_sids)
-              and mint_state["posts"][posts_before:posts_before + 5] == [
-                  {"title": "planner-thinkproof", "agent": "planner", "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"}},
-                  {"title": "reviewer-thinkproof", "agent": "reviewer", "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"}},
-                  {"title": "worker-thinkproof", "agent": "worker", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
-                  {"title": "scout-thinkproof", "agent": "scout", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go"}},
-                  {"title": "foreman-thinkproof", "agent": "foreman", "model": {"id": "muse-ember-1.1-free", "providerID": "opencode-go", "variant": "max"}}],
-              f"posts={mint_state['posts'][posts_before:posts_before + 5]}")
-        mint_state["fail_post"] = True
-        mint_state["terminated"] = 0
-        mint_state["killed"] = 0
-        mint_err = None
-        try:
-            spawn.create_session("worker", "prov/modx", "worker-ordofix")
-        except paths.OrqError as error:
-            mint_err = str(error)
-        pw2 = mint_state["popen"][-1][1].get("env", {}).get("OPENCODE_SERVER_PASSWORD", "")
-        token2 = base64.b64encode(f"opencode:{pw2}".encode()).decode() if pw2 else ""
-        check("cleanstart: mint POST failure -> scrubbed OrqError, serve terminated in finally",
-              mint_err is not None and pw2 and pw2 not in mint_err and token2 and token2 not in mint_err
-              and ("Basic " + token2) not in mint_err and mint_state["terminated"] >= 1,
-              f"err={mint_err!r} term={mint_state['terminated']} killed={mint_state['killed']}")
-        mint_state["fail_post"] = False
-        mint_state["poll_exit_procs"] = 1
-        popen_n, post_n = len(mint_state["popen"]), len(mint_state["posts"])
-        sid_poll = spawn.create_session("worker", "prov/modx", "worker-ordofix")
-        check("cleanstart: mint poll-exit on first attempt retries and succeeds on next",
-              sid_poll == "ses_fake" and len(mint_state["popen"]) == popen_n + 2
-              and len(mint_state["posts"]) == post_n + 1,
-              f"sid={sid_poll!r} popen={len(mint_state['popen'])} posts={len(mint_state['posts'])}")
-        popen_n = len(mint_state["popen"])
-        model_errs = []
-        for bad_model in ("badmodel", "prov/mod#", "x" * 300):
-            try:
-                spawn.create_session("worker", bad_model, "worker-ordofix")
-            except paths.OrqError as error:
-                model_errs.append(str(error))
-        check("cleanstart: mint malformed model (no slash/trailing #/long) refused scrubbed before Popen",
-              len(model_errs) == 3 and len(mint_state["popen"]) == popen_n
-              and all(len(e) <= 280 for e in model_errs),
-              f"errors={model_errs!r}")
-        data_errs = []
-        term_n = mint_state["terminated"]
-        for bad_body in (b'{"data":"nope"}', b'{"data":{"id":123}}', b'["x"]'):
-            mint_state["post_body"] = bad_body
-            try:
-                spawn.create_session("worker", "prov/modx", "worker-ordofix")
-            except paths.OrqError as error:
-                data_errs.append(str(error))
-        mint_state["post_body"] = None
-        check("cleanstart: mint malformed data/non-str sid/non-dict response -> scrubbed OrqError",
-              len(data_errs) == 3 and mint_state["terminated"] >= term_n + 3,
-              f"errors={data_errs!r} term={mint_state['terminated']}")
-        mint_state["bad_identity"] = True
-        popen_n, post_n = len(mint_state["popen"]), len(mint_state["posts"])
-        identity_err = None
-        try:
-            spawn.create_session("worker", "prov/modx", "worker-ordofix")
-        except paths.OrqError as error:
-            identity_err = str(error)
-        mint_state["bad_identity"] = False
-        check("cleanstart: mint foreign serve identity probe -> no POST, not-ready OrqError",
-              identity_err is not None and len(mint_state["posts"]) == post_n
-              and len(mint_state["popen"]) == popen_n + 3,
-              f"err={identity_err!r} popen={len(mint_state['popen'])} posts={len(mint_state['posts'])}")
-        mint_state["terminate_raises"] = True
-        mint_state["wait_timeout"] = True
-        term_n, killed_n = mint_state["terminated"], mint_state["killed"]
-        sid_kill = spawn.create_session("worker", "prov/modx", "worker-ordofix")
-        check("cleanstart: mint terminate-raises + wait-timeout -> kill attempted, session returned",
-              sid_kill == "ses_fake" and mint_state["terminated"] > term_n and mint_state["killed"] > killed_n,
-              f"sid={sid_kill!r} term={mint_state['terminated']} killed={mint_state['killed']}")
+        _seq0 = _seqw._state_seq("worker-piunit")
+        with _sess2.open("a") as _fh:
+            _fh.write("x" * 10)
+        _seq1 = _seqw._state_seq("worker-piunit")
+        _seq_missing = _seqw._state_seq("worker-missing")
+        _seq_unknown = _seqw._state_seq("worker-nope")
     finally:
-        _uncap(mint_real)
+        _uncap(_seq_saved)
+    check("pi-unit: tier-2 seq = pi session file size for sid (0 absent, None unknown sid)",
+          _seq0 == _sess2_size0 and _seq1 == _sess2_size0 + 10
+          and _seq_missing == 0 and _seq_unknown is None,
+          f"seq0={_seq0} seq1={_seq1} missing={_seq_missing} unknown={_seq_unknown}")
+
+    def _seq_herdr2(*a, **k):
+        _nm = a[2] if len(a) > 2 else ""
+        agent = {"name": _nm}
+        if _nm in _seq_sids:
+            agent["agent_session"] = {"value": _seq_sids[_nm]}
+        if _nm == "worker-strseq":
+            agent["agent_session"] = {"value": _sid2}
+            agent["state_change_seq"] = "9999"
+        elif _nm == "worker-boolseq":
+            agent["agent_session"] = {"value": _sid2}
+            agent["state_change_seq"] = True
+        elif _nm == "worker-piunit":
+            agent["state_change_seq"] = 1763
+        elif _nm == "worker-nope":
+            agent["state_change_seq"] = 1762
+        return {"result": {"agent": agent}}
+
+    _seq2_saved = _set([(paths, "herdr_json", _seq_herdr2)])
+    try:
+        _hseq = _seqw._state_seq("worker-piunit")
+        _hseq_nosid = _seqw._state_seq("worker-nope")
+        _hseq_str = _seqw._state_seq("worker-strseq")
+        _hseq_bool = _seqw._state_seq("worker-boolseq")
+    finally:
+        _uncap(_seq2_saved)
+    check("pi-unit: tier-2 seq prefers herdr state_change_seq int, falls back to file size",
+          _hseq == 1763 and _hseq_nosid == 1762
+          and _hseq_str == _sess2_size0 + 10 and _hseq_bool == _sess2_size0 + 10,
+          f"hseq={_hseq} nosid={_hseq_nosid} str={_hseq_str} bool={_hseq_bool}")
+
+    _tierw, _tierbox = fake_watcher("pitier", None, {"w9:pT1": _pane("worker-t1", "working"),
+                                                     "w9:pT2": _pane("worker-t2", "idle")})
+    _tier_rows = [{"pane_id": "w9:pT1", "name": "worker-t1", "agent_status": "starting",
+                   "workspace_id": "", "terminal_title": ""},
+                  {"pane_id": "w9:pT2", "name": "worker-t2", "agent_status": "working",
+                   "workspace_id": "", "terminal_title": ""}]
+    _tier_saved = _set([(paths, "snapshot_agents", lambda: list(_tier_rows))])
+    try:
+        _tierw._refresh()
+    finally:
+        _uncap(_tier_saved)
+    check("pi-unit: tier-1 verbatim {working,idle,done,blocked}, other backend -> unknown",
+          _tierw.panes["w9:pT1"]["status"] == "unknown"
+          and _tierw.panes["w9:pT2"]["status"] == "working"
+          and paths.tier1_status("done") == "done" and paths.tier1_status("blocked") == "blocked"
+          and paths.tier1_status(None) == "unknown",
+          f"panes={ {k: v.get('status') for k, v in _tierw.panes.items()} }")
+
+    _ingw, _ingbox = fake_watcher("piingest", None,
+                                  {"w9:pIng": _pane("worker-ingest", "working")},
+                                  allow=["w9:pIng"], refresh="none", deliver="keep")
+    _ingw.panes = {"w9:pIng": _pane("worker-ingest", "working")}
+    _ing_logs: list[str] = []
+    _ing_saved = _set([(paths, "log", lambda line, pane=None: _ing_logs.append(line))])
+    try:
+        _ingw.ingest("w9:pIng", "starting", from_snapshot=True)
+    finally:
+        _uncap(_ing_saved)
+    check("pi-unit: ingest maps non-tier1 'starting' to unknown + log",
+          _ingw.panes["w9:pIng"]["status"] == "unknown"
+          and sum(1 for _l in _ing_logs if "starting" in _l and "-> unknown" in _l) == 1,
+          f"status={_ingw.panes['w9:pIng'].get('status')} logs={_ing_logs}")
+
+    _unkw, _unkbox = fake_watcher("piunknown", {"foreman-unk": 10}, {},
+                                  pane_id="w9:pOwnU", allow=["w9:pOwnU"],
+                                  proof_wait_s=0.3, refresh="none", deliver="keep",
+                                  coalesce=None, hold_max=None)
+    _unkw.panes = {"w9:pOwnU": _pane("foreman-unk", "unknown")}
+    _unk_prompts: list = []
+    _unk_real_run = paths.run
+    paths.run = _fake_run(_unk_prompts, stdout='{"result": {"agent": {"pane_id": "w9:pOwnU"}}}')
+    try:
+        _unk_result = _unkw._deliver("wake unknown")
+        check("pi-unit: delivery defers (busy, no prompt) when own status is unknown",
+              _unk_result == "busy" and _unk_prompts == [],
+              f"result={_unk_result} prompts={_unk_prompts}")
+        _unkw.panes["w9:pOwnU"]["status"] = "idle"
+        _unk_calls = {"n": 0}
+
+        def _unk_refresh():
+            _unk_calls["n"] += 1
+            if _unk_calls["n"] > 1:
+                _unkw.panes["w9:pOwnU"]["status"] = "unknown"
+
+        _unkw.refresh = _unk_refresh
+        _unk_before = len(_unk_prompts)
+        _unk_turn = _unkw._deliver("wake goes unknown")
+        check("pi-unit: turn_observed False when status goes unknown",
+              _unk_turn == "failed" and len(_unk_prompts) == _unk_before + 1 and _unk_calls["n"] > 1,
+              f"result={_unk_turn} prompts={len(_unk_prompts) - _unk_before} refreshes={_unk_calls['n']}")
+    finally:
+        paths.run = _unk_real_run
+
+    _sid3 = "c" * 32
+    _sess3 = _sess_dir / f"2026-01-02_{_sid3}.jsonl"
+    _sess3.write_text(json.dumps({"id": _sid3, "cwd": "/tmp/piunit-cwd3"}) + "\nretire worker-fake99 (prompt example)\n")
+    _listed3 = {s["id"]: s for s in prune.list_sessions(_sess_dir)}
+    _regmap_saved = _set([(registry, "load_registry",
+                           lambda: {"piunit": {"agents": {"worker-regmap": {"sid": _sid3}}}})])
+    try:
+        _listed3_reg = {s["id"]: s for s in prune.list_sessions(_sess_dir)}
+    finally:
+        _uncap(_regmap_saved)
+    _title_plain = _listed3.get(_sid3, {}).get("title")
+    _title_reg = _listed3_reg.get(_sid3, {}).get("title")
+    _sess3.unlink(missing_ok=True)
+    check("pi-unit: prune title header/registry only, body token ignored",
+          _title_plain == "" and _title_reg == "worker-regmap",
+          f"plain={_title_plain!r} reg={_title_reg!r}")
+
+    check("pi-unit: sid match exact token only, malformed/short -> no match",
+          paths.pi_session_file("a" * 8) is None
+          and paths.pi_session_file(_sid1 + "x") is None
+          and paths.delete_session({"id": "a" * 8}) is False and _sess1.exists()
+          and paths.delete_session({"id": ""}) is False,
+          f"short={paths.pi_session_file('a' * 8)} sess1={_sess1.exists()}")
+
+    check("pi-unit: delete_session unlinks by filename/first-line, missing = success",
+          paths.delete_session({"id": _sid1}) and not _sess1.exists()
+          and paths.delete_session({"id": "f" * 32}) is True
+          and paths.delete_session({"id": _sid2}) and not _sess2.exists()
+          and paths.delete_session({"id": _sid2}) is True,
+          f"sess1={_sess1.exists()} sess2={_sess2.exists()}")
+
+    _iso_scripts = Path(__file__).resolve().parent.parent
+    _iso_code = "from orq_impl import paths; print(paths.TMP)"
+    _live_dir = Path.home() / ".local" / "state" / "angel"
+    _live_env = dict(os.environ, ORDO_PI_TMP=str(_live_dir))
+    _live_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                env=_live_env, capture_output=True, text=True)
+    _leak_env = dict(os.environ, ORQ_TMP=str(_live_dir))
+    _leak_env.pop("ORDO_PI_TMP", None)
+    _leak_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                env=_leak_env, capture_output=True, text=True)
+    check("pi-unit: ORDO_PI_TMP=live refused at import; ORQ_TMP ignored (isolated default)",
+          _live_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_live_proc.stderr + _live_proc.stdout)
+          and _leak_proc.returncode == 0 and _leak_proc.stdout.strip() == "/tmp/opencode/ordopi-state",
+          f"live_rc={_live_proc.returncode} leak={_leak_proc.stdout.strip()!r} leak_rc={_leak_proc.returncode}")
+
+    _desc_env = dict(os.environ, ORDO_PI_TMP=str(_live_dir / "out"))
+    _desc_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                env=_desc_env, capture_output=True, text=True)
+    _rel_env = dict(os.environ, ORDO_PI_TMP="relative-tmp/pi")
+    _rel_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                               env=_rel_env, capture_output=True, text=True)
+    _unset_env = dict(os.environ)
+    _unset_env.pop("ORDO_PI_TMP", None)
+    _unset_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                 env=_unset_env, capture_output=True, text=True)
+    check("pi-unit: ORDO_PI_TMP descendant/relative refused; unset isolated default",
+          _desc_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_desc_proc.stderr + _desc_proc.stdout)
+          and _rel_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_rel_proc.stderr + _rel_proc.stdout)
+          and _unset_proc.returncode == 0 and _unset_proc.stdout.strip() == "/tmp/opencode/ordopi-state",
+          f"desc_rc={_desc_proc.returncode} rel_rc={_rel_proc.returncode} unset={_unset_proc.stdout.strip()!r}")
 
     fresh_deleted: list = []
 
@@ -2117,7 +2242,7 @@ def selftest() -> int:
         raise paths.OrqError("attach boom")
 
     fresh_real = _cap((paths, "refuse_leaf"), (paths, "agent_rows"), (paths, "herdr_json"),
-                      (paths, "delete_session"), (spawn, "role_model"), (spawn, "create_session"))
+                      (paths, "delete_session"), (spawn, "role_model"), (spawn, "new_sid"))
     try:
         paths.refuse_leaf = lambda *a, **k: None
         paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix", "pane_id": "w9:pFresh",
@@ -2125,7 +2250,7 @@ def selftest() -> int:
         paths.herdr_json = _fresh_boom
         paths.delete_session = lambda s: fresh_deleted.append(s) or True
         spawn.role_model = lambda role: "prov/modx"
-        spawn.create_session = lambda role, model, name, cwd=None: "new-sid"
+        spawn.new_sid = lambda: "new-sid"
         fresh_err = None
         try:
             lifecycle.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False))
@@ -2134,6 +2259,37 @@ def selftest() -> int:
         check("cleanstart: fresh attach failure deletes new sid only, old untouched",
               fresh_err == "attach boom" and [d.get("id") for d in fresh_deleted] == ["new-sid"],
               f"err={fresh_err!r} deleted={fresh_deleted}")
+        fresh_calls: list = []
+        fresh_deleted.clear()
+        _fresh_reg: dict = {"ordofix": {"agents": {"worker-ordofix": {"role": "worker"}}}}
+
+        def _fresh_ok(*a, **k):
+            fresh_calls.append(a)
+            return {"result": {"agent": {"name": "worker-ordofix"}}}
+
+        _fresh_saved = _set([
+            (paths, "herdr_json", _fresh_ok),
+            (paths, "require_pane", lambda: "w9:pOwn"),
+            (spawn, "ensure_watcher", lambda pane: "watcher stub"),
+            (registry, "registry_update", lambda mutate: mutate(_fresh_reg)),
+        ])
+        try:
+            _fresh_rc, _fresh_out = _capout(
+                lambda: lifecycle.cmd_fresh(argparse.Namespace(role="worker", slug="ordofix", keep_old=False)))
+        finally:
+            _uncap(_fresh_saved)
+        _fresh_argv = fresh_calls[0] if fresh_calls else ()
+        check("cleanstart: fresh reuses pi argv same pane, records new sid, deletes old",
+              _fresh_rc == 0 and "reset worker-ordofix -> new session, pane w9:pFresh" in _fresh_out
+              and _fresh_argv[:5] == ("agent", "start", "worker-ordofix", "--kind", "pi")
+              and _argv_val(list(_fresh_argv), "--pane") == "w9:pFresh"
+              and _argv_val(list(_fresh_argv), "--session-id") == "new-sid"
+              and _argv_val(list(_fresh_argv), "--profile") == "worker"
+              and "--model" not in _fresh_argv and "--thinking" not in _fresh_argv
+              and "old session deleted: old-sid" in _fresh_out
+              and [d.get("id") for d in fresh_deleted] == ["old-sid"]
+              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("sid") == "new-sid",
+              f"rc={_fresh_rc} argv={_fresh_argv} out={_fresh_out.strip()!r} reg={_fresh_reg}")
     finally:
         _uncap(fresh_real)
 
@@ -2326,7 +2482,7 @@ def selftest() -> int:
         agents_tmp.mkdir(parents=True)
         for _role in (*paths.ROLES, "angel"):
             if _role != "worker":
-                (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub-model\n")
+                (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub/model-x\n")
         paths.AGENTS = agents_tmp
         paths.caller_role = lambda: "foreman"
         rc_doc, doc_text = _capout(lambda: status_doctor.cmd_doctor(None))
@@ -3658,7 +3814,7 @@ def selftest() -> int:
     _r4_code = ("from orq_impl import paths; "
                 "print(repr((paths.TICK, paths.SWEEP, paths.COALESCE, paths.QUIET, "
                 "paths.PANE_MISSING_GRACE, paths.HOLD_MAX)))")
-    _r4_env = dict(os.environ, ORQ_TMP=str(_r4_tmp))
+    _r4_env = dict(os.environ, ORDO_PI_TMP=str(_r4_tmp))
     for _r4_name in _r4_knobs:
         _r4_env[_r4_name] = "abc"
     _r4_proc = subprocess.run([sys.executable, "-c", _r4_code], cwd=str(_r4_scripts),

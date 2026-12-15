@@ -43,6 +43,27 @@ def load_registry() -> dict:
     return data
 
 
+def agent_sid(name: str, row: dict | None = None) -> str | None:
+    """Pi sid for an agent: herdr row fallback first, then registry record."""
+    if isinstance(row, dict):
+        sid = (row.get("agent_session") or {}).get("value")
+        if sid:
+            return sid
+    try:
+        reg = load_registry()
+    except paths.OrqError:
+        return None
+    for record in reg.values():
+        if not isinstance(record, dict):
+            continue
+        entry = (record.get("agents") or {}).get(name) if isinstance(record.get("agents"), dict) else None
+        if isinstance(entry, dict):
+            for key in ("sid", "session_id", "session", "id"):
+                if entry.get(key):
+                    return entry[key]
+    return None
+
+
 def save_registry(data: dict) -> None:
     tmp = paths.STATE.with_name(f"{paths.STATE.name}.{os.getpid()}.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)

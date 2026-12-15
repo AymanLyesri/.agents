@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import paths
+from . import paths, registry
 
 def subscribed_ids(panes, allow, self_pane):
     """Pure scoping: named panes in `allow`, excluding self, sorted.
@@ -21,12 +21,21 @@ class WatchStateMixin:
     # -- external facts ------------------------------------------------------
 
     def _state_seq(self, name: str) -> int | None:
+        # Tier-2 seq: prefer herdr state_change_seq when it is an int
+        # (drill proved it present for Pi); fall back to the pi session-file
+        # size for the agent's sid (0 when absent). Unknown sid with no
+        # herdr seq stays None (unknown seq).
+        agent = {}
         try:
-            agent = paths.herdr_json("agent", "get", name).get("result", {}).get("agent", {})
-        except (paths.OrqError, KeyError):
+            agent = paths.herdr_json("agent", "get", name).get("result", {}).get("agent", {}) or {}
+        except (paths.OrqError, KeyError, TypeError):
+            agent = {}
+        if isinstance(agent, dict) and type(agent.get("state_change_seq")) is int:
+            return agent["state_change_seq"]
+        sid = registry.agent_sid(name, agent if isinstance(agent, dict) else None)
+        if not sid:
             return None
-        seq = agent.get("state_change_seq")
-        return seq if isinstance(seq, int) else None
+        return paths.pi_session_size(sid)
 
     def _live_family(self, slug: str) -> list[dict]:
         """A foreman's children are in HIS pane list, not this subscription.
@@ -40,7 +49,7 @@ class WatchStateMixin:
             return []
         pattern = paths.child_re(slug)
         return [
-            {"name": agent["name"], "status": agent.get("agent_status")}
+            {"name": agent["name"], "status": paths.tier1_status(agent.get("agent_status"))}
             for agent in agents
             if (not self.ws or agent.get("workspace_id") == self.ws)
             and isinstance(agent.get("name"), str)
@@ -179,9 +188,12 @@ class WatchStateMixin:
             if pane_id not in self.allow and pane_id != self.pane:
                 continue
             name = agent.get("name") or ""
+            raw_status = agent.get("agent_status")
+            if raw_status is not None and raw_status not in paths.TIER1_STATUSES:
+                paths.log(f"{name or pane_id}: backend status {raw_status!r} -> unknown (tier1)", self.pane)
             present[pane_id] = {
                 "name": name or (agent.get("terminal_title") or "").split("|")[-1].strip(),
-                "status": agent.get("agent_status"),
+                "status": paths.tier1_status(raw_status),
                 "named": bool(name),
             }
         # Merge, do not replace: a snapshot that returns a subset must not

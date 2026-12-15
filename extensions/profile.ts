@@ -1,0 +1,175 @@
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const ROLES = ["angel", "foreman", "planner", "reviewer", "scout", "worker"];
+export const DENY_EDIT_ROLES = ["foreman", "planner", "reviewer", "scout"];
+export const ALLOW_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "question"];
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export function stripFrontmatter(text: string): string {
+	const lines = text.split("\n");
+	if (lines.length && lines[0].trim() === "---") {
+		for (let i = 1; i < lines.length; i++) {
+			if (lines[i].trim() === "---") {
+				const body = lines.slice(i + 1);
+				while (body.length && body[0].trim() === "") body.shift();
+				return body.join("\n");
+			}
+		}
+	}
+	// No (closed) frontmatter: return text with leading blank lines stripped.
+	const body = [...lines];
+	while (body.length && body[0].trim() === "") body.shift();
+	return body.join("\n");
+}
+
+// Mirrors spawn.py parse_model: plain=>medium, `id:level`, legacy `id#level`.
+// Returns {provider,id,level}; throws on bad input.
+export function parseModel(rawInput: string) {
+	const raw = String(rawInput ?? "").trim();
+	const bad = () => new Error(`bad model '${raw.slice(0, 80)}' (want provider/model[:thinking])`);
+	if (!raw || /\s/.test(raw)) throw bad();
+	let base: string, level: string;
+	if (raw.includes("#")) {
+		const idx = raw.indexOf("#");
+		base = raw.slice(0, idx); level = raw.slice(idx + 1);
+		if (!level || base.includes(":")) throw bad();
+	} else if (raw.slice(raw.lastIndexOf("/") + 1).includes(":")) {
+		const idx = raw.lastIndexOf(":");
+		base = raw.slice(0, idx); level = raw.slice(idx + 1);
+		if (!level) throw bad();
+	} else { base = raw; level = "medium"; }
+	if (!THINKING_LEVELS.includes(level)) throw bad();
+	const slash = base.indexOf("/");
+	if (slash < 0) throw bad();
+	const provider = base.slice(0, slash), id = base.slice(slash + 1);
+	if (!provider || !id || provider.includes(":") || provider.includes("#") || id.includes(":") || id.includes("#")) throw bad();
+	return { provider, id, level };
+}
+
+export function toolsForRole(role: string, activeTools: string[]): string[] {
+	if (DENY_EDIT_ROLES.includes(role)) return activeTools.filter((n) => n !== "edit" && n !== "write");
+	return [...ALLOW_TOOLS];
+}
+
+export function agentsDirCandidates(): string[] {
+	const out: string[] = [];
+	const env = process.env.ORQ_AGENTS_DIR;
+	if (env) return [env]; // explicit override is authoritative (no fallthrough)
+	// (2) import.meta.url dir/../agents
+	let metaDir = "";
+	try { metaDir = dirname(fileURLToPath(import.meta.url)); } catch {}
+	if (metaDir) out.push(join(metaDir, "..", "agents"));
+	// (3) realpath variant
+	if (metaDir) {
+		try { out.push(join(realpathSync(metaDir), "..", "agents")); } catch {}
+	}
+	// (4) __dirname variant — never reference unguarded (bun ESM may lack it)
+	try {
+		// typeof guard: direct reference in typeof is safe even if undeclared
+		if (typeof __dirname !== "undefined" && __dirname) out.push(join(__dirname, "..", "agents"));
+	} catch {}
+	// (5) argv -e/--extension scan for .../extensions/profile.ts
+	try {
+		const argv = process.argv ?? [];
+		for (let i = 0; i < argv.length; i++) {
+			let v: string | undefined;
+			if ((argv[i] === "-e" || argv[i] === "--extension") && argv[i + 1]) v = argv[i + 1];
+			else if (argv[i].startsWith("--extension=")) v = argv[i].slice("--extension=".length);
+			else if (argv[i].startsWith("-e=")) v = argv[i].slice(3);
+			if (v && v.replace(/\\/g, "/").endsWith("extensions/profile.ts")) {
+				out.push(join(dirname(v), "..", "agents"));
+			}
+		}
+	} catch {}
+	return out;
+}
+
+export function resolveAgentsDir(): string | undefined {
+	for (const c of agentsDirCandidates()) {
+		try { if (existsSync(c) && statSync(c).isDirectory()) return c; } catch {}
+	}
+	return undefined;
+}
+
+// Local structural types only (no pi package imports).
+type CtxLike = {
+	cwd?: string;
+	ui: { notify: (msg: string, kind: string) => void; setStatus: (key: string, text: string) => void };
+	modelRegistry: { find: (provider: string, id: string) => any };
+};
+type PiLike = {
+	registerFlag: (name: string, opts: any) => void;
+	getFlag: (name: string) => any;
+	registerCommand: (name: string, opts: any) => void;
+	on: (event: string, handler: any) => void;
+	setModel: (model: any) => Promise<boolean>;
+	setThinkingLevel: (level: string) => void;
+	setActiveTools: (tools: string[]) => void;
+	getActiveTools: () => string[];
+};
+
+export default function profileExtension(pi: PiLike) {
+	let activeRole: string | undefined;
+	let activeBody = "";
+
+	async function applyProfile(roleArg: string, ctx: CtxLike, keepModel: boolean): Promise<boolean> {
+		const role = String(roleArg ?? "").trim();
+		const fail = (msg: string) => { ctx.ui.notify(msg, "error"); return false; };
+		if (!ROLES.includes(role)) {
+			return fail(`profile: unknown role "${role}" (available: angel, foreman, planner, reviewer, scout, worker)`);
+		}
+		const dir = resolveAgentsDir();
+		if (!dir) return fail("profile: cannot locate agents dir");
+		let text: string;
+		try { text = readFileSync(join(dir, `${role}.md`), "utf8"); }
+		catch { return fail(`profile: missing agents/${role}.md`); }
+		const m = text.split("\n").find((l) => /^model:\s*/.test(l));
+		if (!m) return fail(`profile: no model: line in agents/${role}.md`);
+		let parsed: ReturnType<typeof parseModel>;
+		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
+		catch { return fail(`profile: bad model line in agents/${role}.md`); }
+		if (!keepModel) {
+			const model = ctx.modelRegistry.find(parsed.provider, parsed.id);
+			if (!model) return fail(`profile: model not found ${parsed.provider}/${parsed.id}`);
+			const ok = await pi.setModel(model);
+			if (!ok) return fail(`profile: model unavailable ${parsed.provider}/${parsed.id}`);
+			pi.setThinkingLevel(parsed.level);
+		}
+		pi.setActiveTools(toolsForRole(role, pi.getActiveTools()));
+		activeRole = role;
+		activeBody = stripFrontmatter(text);
+		ctx.ui.setStatus("profile", `profile: ${role}`);
+		return true;
+	}
+
+	pi.registerFlag("profile", { description: "Profile role to apply", type: "string", default: "angel" });
+	pi.registerFlag("profile-keep-model", { description: "Keep model/thinking from argv, apply only prompt/tools/status", type: "boolean", default: false });
+
+	pi.on("session_start", async (_event: any, ctx: CtxLike) => {
+		const role = pi.getFlag("profile");
+		if (role == null || role === "") return;
+		await applyProfile(String(role), ctx, Boolean(pi.getFlag("profile-keep-model")));
+	});
+
+	pi.on("before_agent_start", (event: any) => {
+		if (!activeRole) return undefined;
+		return { systemPrompt: event.systemPrompt + "\n\n" + activeBody };
+	});
+
+	pi.registerCommand("profile", {
+		description: "Show or apply a profile role",
+		handler: async (args: string, ctx: CtxLike) => {
+			const arg = String(args ?? "").trim();
+			if (!arg) {
+				ctx.ui.notify(`profile: active ${activeRole ?? "none"}; available: angel, foreman, planner, reviewer, scout, worker`, "info");
+				return;
+			}
+			// keepModel is session_start-only (argv --model override); /profile always applies the pin.
+			await applyProfile(arg, ctx, false);
+		},
+	});
+
+	return { applyProfile };
+}

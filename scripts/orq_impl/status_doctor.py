@@ -311,16 +311,21 @@ def cmd_doctor(_args) -> int:
     check(os.environ.get("HERDR_ENV") == "1", f"HERDR_ENV=1 (got {os.environ.get('HERDR_ENV') or 'unset'})")
     check(bool(pane), f"HERDR_PANE_ID set (got {pane or 'unset'})")
     check(bool(shutil.which("herdr")), "herdr on PATH")
-    found = shutil.which("orq")
-    check(found is not None, "orq on PATH (ln -s this file into ~/.local/bin)")
-    if found:
-        warn(Path(found).resolve() == paths.ENTRY, f"orq resolves here ({found})")
+    check(paths.ENTRY.exists() and paths.ENTRY.is_relative_to(paths.SKILL / "scripts"),
+          f"entry is temp copy ({paths.ENTRY})")
     check(paths.SOCKET_PATH.exists(), f"socket {paths.SOCKET_PATH}")
     check(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}")
     rtk = shutil.which("rtk")
     check(rtk is not None, f"rtk on PATH ({rtk or 'missing'})")
-    plugin = Path.home() / ".config/opencode/plugins" / "rtk.ts"
-    check(plugin.exists(), f"rtk OpenCode plugin ({plugin})")
+    pi = shutil.which("pi")
+    check(pi is not None, f"pi on PATH ({pi or 'missing'})")
+    if pi:
+        try:
+            proc = paths.run(["pi", "--version"], timeout=15)
+            version = (proc.stdout or proc.stderr or "").strip().splitlines()
+            check(proc.returncode == 0, f"pi version ({version[0] if version else 'unavailable'})")
+        except Exception as error:
+            check(False, f"pi version ({error})")
     DOCTOR_ROLES = (*paths.ROLES, "angel")
     missing_rtk = []
     for role in DOCTOR_ROLES:
@@ -333,22 +338,46 @@ def cmd_doctor(_args) -> int:
             missing_rtk.append(role)
     warn(not missing_rtk, f"role profiles without an rtk rule: {', '.join(missing_rtk) or 'none'}")
 
+    check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
+    check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")
+
     models: dict[str, str] = {}
     for role in DOCTOR_ROLES:
-        link = Path.home() / ".config/opencode/agents" / f"{role}.md"
-        target = link.resolve() if link.exists() else None
-        check(
-            target == (paths.AGENTS / f"{role}.md").resolve(),
-            f"agent profile {role}.md -> {paths.AGENTS / f'{role}.md'}",
-        )
+        check((paths.AGENTS / f"{role}.md").exists(), f"agent profile {role}.md readable ({paths.AGENTS / f'{role}.md'})")
         try:
             model = spawn.role_model(role)
+            spawn.parse_model(model)
             models[role] = model
             print(f"model {role}: {model}")
         except paths.OrqError as error:
             check(False, f"{role}.md model line ({error})")
-    bases = set(m.partition("#")[0] for m in models.values())
+    bases = set()
+    for model in models.values():
+        try:
+            bases.add(spawn.parse_model(model)[0])
+        except paths.OrqError:
+            bases.add(model)
     warn(len(bases) <= 1, "all role models identical" if len(bases) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
+    if pi and bases:
+        for base in sorted(bases):
+            try:
+                proc = paths.run(["pi", "--list-models", base.partition("/")[2] or base], timeout=30)
+                found = any(len(parts) >= 2 and f"{parts[0]}/{parts[1]}" == base
+                            for parts in (line.split() for line in (proc.stdout or "").splitlines()))
+                check(proc.returncode == 0 and found, f"pi --list-models has {base}")
+            except Exception as error:
+                check(False, f"pi --list-models has {base} ({error})")
+    try:
+        proc = paths.run(["herdr", "integration", "status"], timeout=30)
+        row = next((line.strip() for line in (proc.stdout or "").splitlines() if line.strip().startswith("pi:")), "")
+        if "not installed" in row:
+            warn(False, f"herdr pi integration: {row} (expected not-installed)")
+        elif row:
+            warn(True, f"herdr pi integration: {row}")
+        else:
+            warn(False, "herdr pi integration: status unavailable")
+    except Exception as error:
+        warn(False, f"herdr pi integration: status unavailable ({error})")
     _shell_hashes, _shell_bad = _shell_block_state(paths.AGENTS)
     warn(not _shell_bad, "shell-block sha256 identical across six profiles"
          + (f": {', '.join(_shell_bad)} divergent/missing" if _shell_bad

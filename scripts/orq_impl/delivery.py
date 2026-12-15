@@ -149,7 +149,7 @@ class DeliveryMixin:
             paths.log(f"delivery deferred: refresh failed: {error}", self.pane)
             return "busy"
         own = self.panes.get(target) or {}
-        if not own.get("status"):
+        if not own.get("status") or own.get("status") == "unknown":
             paths.log(f"delivery deferred: own pane {target} status unknown", self.pane)
             return "busy"
         if own.get("status") == "working":
@@ -172,7 +172,7 @@ class DeliveryMixin:
             # with before unknown is a pre-existing turn, not proof. Only
             # the seq branch above may prove in that case (defence in depth;
             # the entry guard already defers unknown-before deliveries).
-            if not status or not before_status:
+            if not status or status == "unknown" or not before_status or before_status == "unknown":
                 return False
             return status != before_status
 

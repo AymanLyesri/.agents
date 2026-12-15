@@ -7,18 +7,14 @@ module imports registry one-way.
 """
 from __future__ import annotations
 
-import base64
 import fcntl
 import json
 import os
 import re
-import secrets
-import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
+import uuid
 from pathlib import Path
 
 from . import paths, registry
@@ -34,28 +30,99 @@ def role_model(role: str) -> str:
     return found.group(1).strip()
 
 
-def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug: str) -> None:
-    """Family gate for `cmd_spawn`, pure in its arguments (see selftest matrix).
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
-    None/angel may spawn anything (the orchestrator's pane is unnamed);
-    a foreman may spawn leaves only inside its own family, where family
-    strips a trailing `-N` slice suffix, so `foreman-<slug>` may spawn
-    `worker-<slug>-2` and vice versa. A foreman never spawns a foreman,
-    and a leaf never spawns. Unknown named roles are left to
-    `paths.refuse_leaf`, which `cmd_spawn` runs first.
+
+def parse_model(model: str) -> tuple[str, str]:
+    """Parse `provider/id[:level]` (legacy `provider/id#level`) -> (ref, level).
+
+    No suffix means explicit `medium`. Rejects no-slash/empty/trailing-sep
+    and unknown thinking levels.
+    """
+    raw = str(model or "").strip()
+    bad = paths.OrqError(f"bad model {raw[:80]!r} (want provider/model[:thinking])")
+    if not raw or any(c.isspace() for c in raw):
+        raise bad
+    if "#" in raw:
+        base, _, level = raw.partition("#")
+        if not level or ":" in base:
+            raise bad
+    elif ":" in raw.rpartition("/")[2]:
+        base, _, level = raw.rpartition(":")
+        if not level:
+            raise bad
+    else:
+        base, level = raw, "medium"
+    if level not in THINKING_LEVELS:
+        raise bad
+    provider, sep, model_id = base.partition("/")
+    if (not sep or not provider or not model_id or ":" in provider or "#" in provider
+            or ":" in model_id or "#" in model_id):
+        raise bad
+    return f"{provider}/{model_id}", level
+
+
+def new_sid() -> str:
+    return uuid.uuid4().hex
+
+
+def pi_argv(role: str, name: str, pane_id: str, override: str | None, sid: str) -> list[str]:
+    """The one pi `agent start` argv builder (spawn, fresh, dry-run).
+
+    The profile extension (``-e profile.ts --profile <role>``) is the sole
+    applier of the profile pin, prompt and tool list; Python passes only
+    the tokens below. An explicit ``--model`` override is the exception:
+    it is validated here and passed through, with ``--profile-keep-model``
+    telling the extension to leave model/thinking alone.
+    """
+    tail = [
+        "--name", name,
+        "--session-id", sid, "--session-dir", str(paths.pi_sessions_dir()),
+        "--skill", str(paths.SKILL / "SKILL.md"),
+    ]
+    if override is not None:
+        model_ref, level = parse_model(override)
+        tail += ["--model", model_ref, "--thinking", level]
+    tail += ["-e", str(paths.SKILL / "extensions" / "profile.ts"), "-e", str(paths.SKILL / "extensions" / "question.ts"), "--profile", role]
+    if override is not None:
+        tail.append("--profile-keep-model")
+    return [
+        "herdr", "agent", "start", name, "--kind", "pi", "--pane", str(pane_id),
+        "--timeout", "60000", "--",
+        *tail,
+    ]
+
+
+def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug: str) -> None:
+    """Subagent gate for `cmd_spawn`, pure in its arguments (see selftest matrix).
+
+    A caller's profile `subagents:` line lists the roles it may spawn; None
+    (an unnamed pane, like Angel's) is not refused. A named caller with no
+    listed subagents spawns nothing. Non-angel callers may spawn only inside
+    their own family, where family strips a trailing `-N` slice suffix, so
+    `foreman-<slug>` may spawn `worker-<slug>-2` and vice versa.
     """
     if not caller_name:
         return
     caller = caller_name.split("-", 1)[0]
-    if caller == "angel" or caller not in ("foreman", *paths.LEAF_ROLES):
-        return
-    if caller in paths.LEAF_ROLES:
+    if caller not in ("angel", *paths.ROLES):
         raise paths.OrqError(
-            f"refusing: {caller} is a leaf role and cannot spawn agents. "
-            f"Only {' and '.join(paths.SPAWNERS)} manage agents; report the need upward."
+            f"refusing: unknown caller role {caller!r} cannot spawn agents; "
+            "report the need upward."
         )
-    if target_role == "foreman":
-        raise paths.OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
+    allowed = paths.subagents_of(caller)
+    if target_role not in allowed:
+        if not allowed:
+            raise paths.OrqError(
+                f"refusing: {caller} is a leaf role and cannot spawn agents. "
+                "Only roles whose profile lists subagents spawn; report the need upward."
+            )
+        raise paths.OrqError(
+            f"refusing: {caller} cannot spawn {target_role}; "
+            f"its profile lists subagents: {', '.join(allowed)}"
+        )
+    if caller == "angel":
+        return
     caller_slug = caller_name.split("-", 1)[1] if "-" in caller_name else ""
 
     def family_of(value: str) -> str:
@@ -65,7 +132,7 @@ def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug
         raise paths.OrqError(
             f"refusing: {caller_name} (family {family_of(caller_slug)!r}) cannot spawn "
             f"{target_role}-{target_slug} (family {family_of(target_slug)!r}); "
-            f"a foreman spawns only its own family"
+            f"{caller} spawns only its own family"
         )
 
 
@@ -103,144 +170,6 @@ def ensure_watcher(pane: str) -> str:
     return f"watcher started (pid {started_pid}) for root {pane}"
 
 
-def create_session(role: str, model: str, name: str, cwd=None) -> str:
-    """Mint an empty session via a transient `opencode serve`.
-
-    Per-mint process + port (plus a generated server password passed by env,
-    proven honored by serve) keeps concurrent mints airtight: no shared
-    daemon, pidfile or portfile, and the serve is always terminated in
-    ``finally``. The session persists after serve shutdown; callers attach
-    it with `--session`, so the first real turn is the dispatch prompt.
-    """
-    password = secrets.token_urlsafe(24)
-    auth_token = base64.b64encode(f"opencode:{password}".encode()).decode()
-    auth = "Basic " + auth_token
-
-    def clean(text) -> str:
-        return (str(text or "").replace(auth, "***").replace(auth_token, "***")
-                .replace(password, "***")[:200])
-
-    base, hash_sep, variant = model.partition("#")
-    provider, sep, model_id = base.partition("/")
-    if (hash_sep and not variant) or not sep or not provider or not model_id:
-        raise paths.OrqError(f"session create failed: bad model {clean(model)!r} (want provider/model[#variant])")
-    model_ref: dict = {"id": model_id, "providerID": provider}
-    if variant:
-        model_ref["variant"] = variant
-
-    last_err = "serve never became ready"
-    for attempt in range(3):
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.bind(("127.0.0.1", 0))
-                port = sock.getsockname()[1]
-            finally:
-                sock.close()
-            env = dict(os.environ, OPENCODE_SERVER_PASSWORD=password)
-            proc = subprocess.Popen(
-                ["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port)],
-                cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception as error:
-            raise paths.OrqError(f"session create failed: {clean(error)}") from error
-        try:
-            base_url = f"http://127.0.0.1:{port}"
-            ready = False
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    break
-                try:
-                    req = urllib.request.Request(base_url + "/api/session", headers={"Authorization": auth})
-                    with urllib.request.urlopen(req, timeout=2) as resp:
-                        if resp.status == 200:
-                            ready = True
-                            break
-                except urllib.error.HTTPError as error:
-                    try:
-                        error.read()
-                    except Exception:
-                        pass
-                    last_err = f"HTTP {error.code} polling /api/session"
-                except Exception as error:  # connection refused while serve starts
-                    last_err = clean(error)
-                time.sleep(0.3)
-            if not ready:
-                if attempt < 2:
-                    continue
-                raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
-            identity_ok = False
-            probe_err = ""
-            try:
-                req = urllib.request.Request(base_url + "/openapi.json", headers={"Authorization": auth})
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    probe = json.loads(resp.read() or b"")
-                info = probe.get("info") if isinstance(probe, dict) else None
-                title = info.get("title") if isinstance(info, dict) else None
-                identity_ok = title == "opencode HttpApi"
-                if not identity_ok:
-                    probe_err = f"unexpected serve identity {clean(title)!r}"
-            except Exception as error:
-                probe_err = clean(error)
-            if not identity_ok:
-                last_err = probe_err or "serve identity probe failed"
-                if attempt < 2:
-                    continue
-                raise paths.OrqError(f"session create failed: transient serve not ready: {clean(last_err)}")
-            body = json.dumps({"title": name, "agent": role, "model": model_ref}).encode()
-            req = urllib.request.Request(
-                base_url + "/api/session", data=body, method="POST",
-                headers={"Authorization": auth, "Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    raw = resp.read()
-            except urllib.error.HTTPError as error:
-                detail = ""
-                try:
-                    detail = error.read()
-                except Exception:
-                    pass
-                raise paths.OrqError(
-                    f"session create failed: HTTP {error.code} {clean(detail or error.reason)}") from error
-            except Exception as error:
-                raise paths.OrqError(f"session create failed: {clean(error)}") from error
-            try:
-                parsed = json.loads(raw)
-            except (ValueError, TypeError):
-                raise paths.OrqError(f"session create failed: bad response {clean(raw)}")
-            if not isinstance(parsed, dict):
-                raise paths.OrqError(f"session create failed: bad response {clean(raw)}")
-            data = parsed.get("data")
-            if data is not None and not isinstance(data, dict):
-                raise paths.OrqError(f"session create failed: no id in response {clean(raw)}")
-            sid = (data or {}).get("id") or parsed.get("id")
-            if not isinstance(sid, str) or not sid:
-                raise paths.OrqError(f"session create failed: no id in response {clean(raw)}")
-            return sid
-        finally:
-            try:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-
 def cmd_spawn(args) -> int:
     role, slug = args.role, args.slug
     if role not in paths.ROLES:
@@ -249,10 +178,6 @@ def cmd_spawn(args) -> int:
     # so a dry-run validates --model "" too.
     if getattr(args, "model", None) == "":
         raise paths.OrqError('refusing: --model "" is empty; pass a provider/model or omit --model')
-    caller = paths.caller_role()
-    paths.refuse_leaf("spawn agents")
-    if role == "foreman" and caller == "foreman":
-        raise paths.OrqError("refusing: a foreman does not spawn another foreman (two levels, never three)")
     registry.validate_slug(slug)
     if role == "foreman":
         try:
@@ -288,9 +213,8 @@ def cmd_spawn(args) -> int:
 
     if args.dry_run:
         print(f"workdir: {workdir}")
-        print(f"session: transient serve POST /api/session --agent {role} --model {model} --title {name} (empty session, no prompt)")
         print("pane:    herdr pane split --current --direction down --new-tab")
-        print(f"agent:   herdr agent start {name} --kind opencode")
+        print(f"agent:   {' '.join(pi_argv(role, name, '<pane_id>', getattr(args, 'model', None), new_sid()))} (no initial message)")
         return 0
 
     # Gate-first: pane + ownership before any session/pane creation; the
@@ -299,8 +223,9 @@ def cmd_spawn(args) -> int:
     check_spawn_ownership(paths.caller_name(), role, slug)
 
     _spawn_t0 = time.monotonic()
-    sid = create_session(role, model, name, cwd=workdir)
-    paths.log(f"spawn timing mint {name}: {time.monotonic() - _spawn_t0:.3f}s", paths.self_pane() or None)
+    parse_model(model)  # validate before any pane exists
+    sid = new_sid()
+    paths.log(f"spawn timing sid {name}: {time.monotonic() - _spawn_t0:.3f}s", paths.self_pane() or None)
 
     pane_id = None
     try:
@@ -315,8 +240,7 @@ def cmd_spawn(args) -> int:
         last = ""
         for _ in range(5):
             started = paths.run(
-                ["herdr", "agent", "start", name, "--kind", "opencode", "--pane", pane_id,
-                 "--timeout", "60000", "--", "--session", sid],
+                pi_argv(role, name, pane_id, getattr(args, "model", None), sid),
                 timeout=120,
             )
             last = (started.stderr or started.stdout).strip()
@@ -345,7 +269,7 @@ def cmd_spawn(args) -> int:
         def mutate(registry):
             record = registry.setdefault(family, {"task": "", "created": paths.iso()})
             record["stage"] = "working"
-            record.setdefault("agents", {})[name] = {"role": role}
+            record.setdefault("agents", {})[name] = {"role": role, "sid": sid}
             if role == "foreman" and getattr(args, "no_scope", None):
                 record["no_scope_reason"] = args.no_scope
                 if slug != family and isinstance(registry.get(slug), dict):
@@ -373,7 +297,4 @@ def cmd_spawn(args) -> int:
         raise
     print(f"spawned {name} pane={pane_id}")
     print(ensure_watcher(paths.require_pane()))
-    tab = os.environ.get("HERDR_TAB_ID")
-    if tab:
-        paths.run(["herdr", "tab", "focus", tab], timeout=10)
     return 0
