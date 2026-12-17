@@ -1897,8 +1897,7 @@ def selftest() -> int:
     spawn9_real = _cap((paths, "caller_role"), (paths, "caller_name"), (paths, "agent_rows"),
                        (spawn, "role_model"), (spawn, "new_sid"), (paths, "require_pane"), (paths, "run"),
                        (paths, "herdr_json"), (paths, "delete_session"), (registry, "registry_update"),
-                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (paths, "self_ws"),
-                       (time, "sleep"))
+                       (spawn, "ensure_watcher"), (paths, "TMP"), (paths, "LEGACY"), (paths, "self_ws"))
     s_tmp = paths.TMP / "selftest-spawn-p19-tmp"
     sstate: dict = {}
 
@@ -1906,8 +1905,18 @@ def selftest() -> int:
         sstate["sid"].append(1)
         return "stub-sid"
 
-    s_run = _fake_run(lambda: sstate["run"],
-                      stdout=lambda cmd: '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("agent_ok", True) else "{}")
+    _s_fake_run = _fake_run(
+        lambda: sstate["run"],
+        stdout=lambda cmd: (
+            '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("agent_ok", True)
+            else "Error: Failed to load extension /home/u/.pi/agent/extensions/ordo-profile.ts\nHint: remove it\n" if cmd[:3] == ["herdr", "pane", "read"]
+            else "{}"))
+
+    def s_run(cmd, timeout=60, cwd=None):
+        if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("start_timeout"):
+            sstate["run"].append(list(cmd))
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return _s_fake_run(cmd, timeout=timeout, cwd=cwd)
 
     def s_herdr(*a, **_k):
         sstate["herdr"].append(a)
@@ -1929,7 +1938,7 @@ def selftest() -> int:
         shutil.rmtree(s_tmp, ignore_errors=True)
         s_tmp.mkdir(parents=True, exist_ok=True)
         sstate.clear()
-        sstate.update(run=[], herdr=[], deleted=[], watched=[], sid=[], agent_ok=True, registry_calls=0, registry_data=None)
+        sstate.update(run=[], herdr=[], deleted=[], watched=[], sid=[], agent_ok=True, start_timeout=False, registry_calls=0, registry_data=None)
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
@@ -2009,17 +2018,41 @@ def selftest() -> int:
 
         s_setup(ok=True)
         sstate["agent_ok"] = False
-        time.sleep = lambda *a, **k: None
         paths.list_file("w9:pOwn").write_text("w9:pNew\n")
         rc_attach, out_text, err_text = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
         closed_attach = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "close"]]
+        attach_starts = [c for c in sstate["run"] if c[:3] == ["herdr", "agent", "start"]]
+        attach_reads = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "read"]]
         check("cleanstart: attach failure deletes sid, closes pane, prunes allow",
               rc_attach == 1 and "start failed" in err_text
+              and "Error: Failed to load extension" in err_text
+              and len(attach_starts) == 1
+              and len(attach_reads) == 1
+              and attach_reads[0][-2:] == ["--lines", "40"]
               and closed_attach == [["herdr", "pane", "close", "w9:pNew"]]
               and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
               and paths.read_allow("w9:pOwn") == []
               and sstate.get("sid") == [1],
-              f"rc={rc_attach} err={err_text.strip()!r} closed={closed_attach} deleted={sstate['deleted']} sid={sstate.get('sid')}")
+              f"rc={rc_attach} err={err_text.strip()!r} starts={len(attach_starts)} reads={attach_reads} closed={closed_attach} deleted={sstate['deleted']} sid={sstate.get('sid')}")
+
+        s_setup(ok=True)
+        sstate["start_timeout"] = True
+        paths.list_file("w9:pOwn").write_text("w9:pNew\n")
+        rc_timeout, out_text, err_text = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        closed_timeout = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "close"]]
+        timeout_starts = [c for c in sstate["run"] if c[:3] == ["herdr", "agent", "start"]]
+        timeout_reads = [c for c in sstate["run"] if c[:3] == ["herdr", "pane", "read"]]
+        check("cleanstart: start timeout exits 1 with pane detail, one attempt, cleanup",
+              rc_timeout == 1 and "start failed" in err_text
+              and "Error: Failed to load extension" in err_text
+              and len(timeout_starts) == 1
+              and len(timeout_reads) == 1
+              and timeout_reads[0][-2:] == ["--lines", "40"]
+              and closed_timeout == [["herdr", "pane", "close", "w9:pNew"]]
+              and [d.get("id") for d in sstate["deleted"]] == ["stub-sid"]
+              and paths.read_allow("w9:pOwn") == []
+              and sstate.get("sid") == [1],
+              f"rc={rc_timeout} err={err_text.strip()!r} starts={len(timeout_starts)} reads={timeout_reads} closed={closed_timeout} deleted={sstate['deleted']} sid={sstate.get('sid')}")
 
         s_setup(ok=True)
         paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix"}]
@@ -2740,6 +2773,43 @@ def selftest() -> int:
               and "FAIL watcher pid for w9:pSelf (none)" in none_text
               and fore_fails == leaf_fails + 1 and none_fails == fore_fails,
               f"leaf_fails={leaf_fails} fore_fails={fore_fails} none_fails={none_fails}")
+        ext_tmp = Path(tempfile.mkdtemp(prefix="orq-selftest-ext-", dir=paths.TMP))
+        ext_clean = ext_tmp / "clean"
+        ext_clean.mkdir()
+        (ext_clean / "herdr-agent-state.ts").write_text("// unrelated\n")
+        ext_name_conflict = ext_tmp / "ordo-profile.ts"
+        ext_name_conflict.write_text("// stale global copy\n")
+        ext_web_conflict = ext_tmp / "ordo-web-search.ts"
+        ext_web_conflict.write_text("// stale web-search copy\n")
+        ext_resolved_target = ext_tmp / "nested" / "ordo-orchestration" / "extensions" / "custom.ts"
+        ext_resolved_target.parent.mkdir(parents=True)
+        ext_resolved_target.write_text("// ordo copy\n")
+        ext_resolved_conflict = ext_tmp / "ordo-copy.ts"
+        ext_resolved_conflict.symlink_to(ext_resolved_target)
+        ext_dir_conflict = ext_tmp / "ordo-extensions-dir.ts"
+        ext_dir_conflict.symlink_to(ext_resolved_target.parent)
+        ext_real = _set([(status_doctor, "GLOBAL_EXTENSIONS", ext_clean)])
+        try:
+            _doctor_stubs("worker")
+            ext_clean_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
+            status_doctor.GLOBAL_EXTENSIONS = ext_tmp
+            ext_dirty_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
+        finally:
+            _uncap(ext_real)
+            shutil.rmtree(ext_tmp, ignore_errors=True)
+        check("doctor global extensions (new): clean dir OK; conflicting names and resolving copies FAIL naming each path, one check line",
+              f"OK   no conflicting global ordo extension under {ext_clean}" in ext_clean_text
+              and "FAIL conflicting global ordo extension(s):" in ext_dirty_text
+              and str(ext_name_conflict) in ext_dirty_text
+              and str(ext_web_conflict) in ext_dirty_text
+              and str(ext_resolved_conflict) in ext_dirty_text
+              and str(ext_dir_conflict) in ext_dirty_text
+              and "remove" in ext_dirty_text
+              and len([l for l in ext_clean_text.splitlines() if "global ordo extension" in l]) == 1
+              and len([l for l in ext_dirty_text.splitlines() if "global ordo extension" in l]) == 1
+              and status_doctor._global_extension_conflicts(ext_tmp / "missing") == [],
+              f"clean={[l for l in ext_clean_text.splitlines() if 'global ordo' in l]} "
+              f"dirty={[l for l in ext_dirty_text.splitlines() if 'global ordo' in l]}")
         agents_tmp = paths.TMP / "selftest-doctor-agents"
         shutil.rmtree(agents_tmp, ignore_errors=True)
         agents_tmp.mkdir(parents=True)
