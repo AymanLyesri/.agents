@@ -1,6 +1,5 @@
 ---
 description: Plans before implementation; returns decisions, not code
-mode: primary
 model: opencode-go/deepseek-v4.1-flash:max
 subagents: scout
 tools: read,bash,grep,find,ls

@@ -1,6 +1,5 @@
 ---
 description: Gathers the facts a brief needs - file:line, verbatim types, commands, test idiom. Never decides, never edits.
-mode: primary
 model: opencode-go/subq-savant-1.4-free:low
 subagents: none
 tools: read,bash,grep,find,ls
