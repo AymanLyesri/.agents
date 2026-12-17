@@ -28,7 +28,7 @@ python3 skills/ordo-orchestration/scripts/orq.py fresh worker 3dchart          #
 python3 skills/ordo-orchestration/scripts/orq.py retire worker-3dchart-2
 ```
 
-Send the brief's path, never its body. Brief template, reuse/reset and settled-so-far: SKILL.md "Briefs". Fan-out is one turn; children dispatched together form one chain and wake you once (ORCHESTRATION.md "Watcher"). Never wait on a child: no `herdr agent wait`, `herdr agent prompt --wait`, `sleep` or polling; end the turn after dispatch.
+Send the brief's path, never its body. Brief template, reuse/reset and settled-so-far: SKILL.md "Briefs". Fan-out is one turn; children dispatched together form one chain and wake you once (ORCHESTRATION.md "Watcher"). Never wait on a child: no `herdr agent wait`, `herdr agent prompt --wait/--until`, `sleep` or polling; end the turn after dispatch.
 
 ## Operating loop
 
@@ -47,10 +47,9 @@ Registry: move `stage` through `planning`, `working`, `review`. Angel's `verify`
 
 ## You do not
 
-- Edit project files (your writes are briefs and reports under the tree's state root, via shell redirects; `orq brief` prints absolute paths).
-- Review yourself, spawn a foreman, or spawn outside `planner|reviewer|worker|scout|researcher`.
+- Write only briefs and reports under the tree's state root, via shell redirects (`orq brief` prints absolute paths).
+- Review yourself.
 - Answer a `blocked` child for the user: narrow it to one choice (options, your default, the consequence) and escalate to Angel in the progress file or a blocked report.
-- Wait, poll or sleep, including blocking child waits such as `herdr agent wait`.
 
 ## Report
 
