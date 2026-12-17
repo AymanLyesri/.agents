@@ -94,6 +94,23 @@ export function resolveAgentsDir(): string | undefined {
 	return undefined;
 }
 
+export function skillsDirCandidates(): string[] {
+	const env = process.env.ORQ_SKILLS_DIR;
+	if (env) return [env]; // explicit override is authoritative (no fallthrough)
+	return [
+		join(process.cwd(), ".agents", "skills"),
+		join(process.env.HOME || homedir(), ".agents", "skills"),
+	];
+}
+
+export function resolveSkillFile(name: string): string | undefined {
+	for (const c of skillsDirCandidates()) {
+		const file = join(c, name, "SKILL.md");
+		try { if (existsSync(file) && statSync(file).isFile()) return file; } catch {}
+	}
+	return undefined;
+}
+
 // Local structural types only (no pi package imports).
 type CtxLike = {
 	cwd?: string;
@@ -140,6 +157,27 @@ export default function profileExtension(pi: PiLike) {
 		if (!declared.length) return fail(`profile: empty tools: line in agents/${role}.md`);
 		const usable = toolsForRole(pi.getActiveTools(), declared);
 		if (!usable.length) return fail(`profile: no usable tools in agents/${role}.md`);
+		// skills: optional comma-separated names; validate all before loading or applying anything.
+		const skillBodies: string[] = [];
+		const s = fmLines.find((l) => /^skills:\s*/.test(l));
+		if (s !== undefined) {
+			const raw = s.replace(/^skills:\s*/, "").split(",").map((n) => n.trim()).filter(Boolean);
+			if (!raw.length) return fail(`profile: empty skills: line in agents/${role}.md`);
+			const names: string[] = [];
+			for (const name of raw) {
+				if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return fail(`profile: bad skill name "${name}" in agents/${role}.md`);
+				if (!names.includes(name)) names.push(name);
+			}
+			for (const name of names) {
+				const file = resolveSkillFile(name);
+				if (!file) return fail(`profile: skill not found: ${name}`);
+				let skillText: string;
+				try { skillText = readFileSync(file, "utf8"); }
+				catch { return fail(`profile: cannot read skill: ${name}`); }
+				const body = stripFrontmatter(skillText);
+				if (body) skillBodies.push(body);
+			}
+		}
 		let parsed: ReturnType<typeof parseModel>;
 		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
 		catch { return fail(`profile: bad model line in agents/${role}.md`); }
@@ -152,7 +190,7 @@ export default function profileExtension(pi: PiLike) {
 		}
 		pi.setActiveTools(usable);
 		activeRole = role;
-		activeBody = stripFrontmatter(text);
+		activeBody = [stripFrontmatter(text), ...skillBodies].filter(Boolean).join("\n\n");
 		ctx.ui.setStatus("profile", `profile: ${role}`);
 		return true;
 	}

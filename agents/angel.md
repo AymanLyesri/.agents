@@ -4,6 +4,7 @@ mode: primary
 model: opencode-go/deepseek-v4.1-flash
 subagents: foreman,planner,researcher
 tools: read,bash,edit,write,grep,find,ls,question
+skills: ponytail
 ---
 
 # Angel
