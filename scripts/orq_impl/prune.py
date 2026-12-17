@@ -127,7 +127,7 @@ def list_sessions(root: Path) -> list[dict]:
     return sessions
 
 
-AGENT_SESSION = re.compile(r"^(foreman|planner|worker|reviewer|scout)-[a-z0-9]+(-\d+)?$")
+AGENT_SESSION = re.compile(rf"^(?:{'|'.join(paths.ROLES)})-[a-z0-9]+(-\d+)?$")
 
 
 def idle_hours(rows_: list[dict], sessions: dict[str, dict]) -> float:
@@ -367,7 +367,7 @@ def cmd_prune(args) -> int:
         if stage in ("planning", "review") or family in pending_slugs or slug in pending_slugs:
             continue  # leased: held stage or a pending watcher mention
         agents_map = record.get("agents") or {} if isinstance(record, dict) else {}
-        pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+        pattern = re.compile(rf"^(?:{'|'.join(paths.ROLES)})-{re.escape(slug)}(-\d+)?$")
         recent = False
         for session in sessions.values():
             title = session.get("title") or ""

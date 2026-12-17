@@ -13,7 +13,7 @@ class WatchMachineMixin:
 
     @staticmethod
     def _family_key(name: str) -> str:
-        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name or "")
+        stem = re.sub(rf"^(?:{'|'.join(paths.ROLES)})-", "", name or "")
         return re.sub(r"-\d+$", "", stem)
 
     def others_working(self, names=None, recipient=None) -> bool:
@@ -393,7 +393,7 @@ class WatchMachineMixin:
         missed). A slice without its own record still falls back to the base
         slug, which is why both names are tried.
         """
-        stem = re.sub(r"^(foreman|planner|worker|reviewer|scout)-", "", name)
+        stem = re.sub(rf"^(?:{'|'.join(paths.ROLES)})-", "", name)
         if reg is None:
             try:
                 reg = registry.load_registry()

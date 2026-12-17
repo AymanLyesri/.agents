@@ -69,7 +69,7 @@ def cmd_retire(args) -> int:
         pattern = re.compile(rf"^{re.escape(target)}$")
         slug = target.split("-", 1)[1]
     else:
-        pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(target)}(-\d+)?$")
+        pattern = re.compile(rf"^(?:{'|'.join(paths.ROLES)})-{re.escape(target)}(-\d+)?$")
         slug = target
     # Retiring `worker-universe-2` must not write the family's ledger: the
     # family is `universe`, and a child being closed says nothing about it. The

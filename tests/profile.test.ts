@@ -1,9 +1,9 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import profileExtension, {
-	ROLES, DENY_EDIT_ROLES, ALLOW_TOOLS,
+	ROLES,
 	stripFrontmatter, parseModel, toolsForRole, agentsDirCandidates, resolveAgentsDir,
 } from "../extensions/profile.ts";
 
@@ -59,12 +59,29 @@ function pinnedModel(role: string) {
 	const m = parseModel(line);
 	return { ref: `${m.provider}/${m.id}`, level: m.level };
 }
+function frontmatterLine(role: string, key: string): string | undefined {
+	const lines = readFileSync(join(resolveAgentsDir()!, `${role}.md`), "utf8").split("\n");
+	if (lines[0]?.trim() !== "---") return undefined;
+	const close = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
+	return lines.slice(1, close).find((l) => l.startsWith(`${key}:`));
+}
+const listOf = (line: string) => line.replace(/^[^:]+:\s*/, "").split(",").map((s) => s.trim()).filter(Boolean);
+
+// The single source of truth this slice ships: explicit per-role tools.
+const EXPECTED_TOOLS: Record<string, string[]> = {
+	angel: ["read", "bash", "edit", "write", "grep", "find", "ls", "question"],
+	foreman: ["read", "bash", "grep", "find", "ls"],
+	planner: ["read", "bash", "grep", "find", "ls"],
+	researcher: ["read", "bash", "grep", "find", "ls", "web-search"],
+	reviewer: ["read", "bash", "grep", "find", "ls"],
+	scout: ["read", "bash", "grep", "find", "ls"],
+	worker: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+};
+const AVAILABLE = "angel, foreman, planner, researcher, reviewer, scout, worker";
 
 describe("helpers", () => {
 	test("constants pinned", () => {
-		expect(ROLES).toEqual(["angel", "foreman", "planner", "reviewer", "scout", "worker"]);
-		expect(DENY_EDIT_ROLES).toEqual(["foreman", "planner", "reviewer", "scout"]);
-		expect(ALLOW_TOOLS).toEqual(["read", "bash", "edit", "write", "grep", "find", "ls", "question"]);
+		expect(ROLES).toEqual(["angel", "foreman", "planner", "researcher", "reviewer", "scout", "worker"]);
 	});
 	test("parseModel plain => medium, :level, legacy #", () => {
 		expect(parseModel("opencode-go/muse-ember-1.1-free")).toEqual({ provider: "opencode-go", id: "muse-ember-1.1-free", level: "medium" });
@@ -81,26 +98,16 @@ describe("helpers", () => {
 		expect(stripFrontmatter("no frontmatter\nbody")).toBe("no frontmatter\nbody");
 		expect(stripFrontmatter("\n\nhello")).toBe("hello");
 	});
-	test("toolsForRole deny vs allow", () => {
+	test("toolsForRole filters declared to active, preserving declared order", () => {
 		const active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-		expect(toolsForRole("planner", active)).toEqual(["read", "bash", "grep", "find", "ls"]);
-		expect(toolsForRole("foreman", ["read", "bash"])).toEqual(["read", "bash"]);
-		expect(toolsForRole("worker", active)).toEqual(ALLOW_TOOLS);
-		expect(toolsForRole("angel", [])).toEqual(ALLOW_TOOLS);
+		expect(toolsForRole(active, ["bash", "read"])).toEqual(["bash", "read"]);
+		expect(toolsForRole(active, ["read", "question", "bogus"])).toEqual(["read"]);
+		expect(toolsForRole(["read", "question"], ["read", "question"])).toEqual(["read", "question"]);
 	});
-	test("toolsForRole declared order preserved and filtered to active", () => {
+	test("toolsForRole: empty declared or empty active => []", () => {
 		const active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-		expect(toolsForRole("worker", active, ["bash", "read"])).toEqual(["bash", "read"]);
-		expect(toolsForRole("worker", active, ["read", "question", "bogus"])).toEqual(["read"]);
-		expect(toolsForRole("planner", active, ["read", "question", "bogus"])).toEqual(["read"]);
-	});
-	test("toolsForRole declared overrides ALLOW_TOOLS for worker/angel; empty falls back", () => {
-		const active = ["read", "bash", "question", ...ALLOW_TOOLS];
-		expect(toolsForRole("worker", active, ["question", "read"])).toEqual(["question", "read"]);
-		expect(toolsForRole("angel", active, ["bash"])).toEqual(["bash"]);
-		expect(toolsForRole("worker", active, [])).toEqual(ALLOW_TOOLS);
-		expect(toolsForRole("angel", [], [])).toEqual(ALLOW_TOOLS);
-		expect(toolsForRole("planner", ["read", "edit", "write"], [])).toEqual(["read"]);
+		expect(toolsForRole(active, [])).toEqual([]);
+		expect(toolsForRole([], ["read", "bash"])).toEqual([]);
 	});
 	test("agentsDirCandidates env first, resolve finds real dir", () => {
 		process.env.ORQ_AGENTS_DIR = "/tmp/some-custom-agents";
@@ -108,7 +115,8 @@ describe("helpers", () => {
 		delete process.env.ORQ_AGENTS_DIR;
 		const dir = resolveAgentsDir();
 		expect(dir).toBeTruthy();
-		expect(dir!.endsWith(join("skills", "ordo-orchestration", "agents")) || dir!.includes("ordo")).toBe(true);
+		expect(dir!.endsWith("agents")).toBe(true);
+		expect(existsSync(join(dir!, "worker.md"))).toBe(true);
 	});
 });
 
@@ -120,7 +128,7 @@ describe("(a) --profile worker applies", () => {
 		expect(h.calls).toEqual([
 			`setModel:${w.ref}`,
 			`setThinkingLevel:${w.level}`,
-			`setActiveTools:${ALLOW_TOOLS.join(",")}`,
+			"setActiveTools:read,bash,edit,write,grep,find,ls",
 			"setStatus:profile:profile: worker",
 		]);
 		expect(h.statuses).toEqual([["profile", "profile: worker"]]);
@@ -156,14 +164,14 @@ describe("(b) /profile command", () => {
 		h.calls.length = 0; h.notifications.length = 0;
 		await h.getCommand()("", h.ctx);
 		expect(h.notifications).toEqual([{
-			msg: "profile: active planner; available: angel, foreman, planner, reviewer, scout, worker", kind: "info",
+			msg: `profile: active planner; available: ${AVAILABLE}`, kind: "info",
 		}]);
 		expect(setters(h.calls)).toEqual([]);
 		// bogus after prior good: error + zero setters, prior status/body untouched
 		h.calls.length = 0; h.notifications.length = 0; const stBefore = [...h.statuses];
 		await h.getCommand()("bogus", h.ctx);
 		expect(h.notifications).toEqual([{
-			msg: 'profile: unknown role "bogus" (available: angel, foreman, planner, reviewer, scout, worker)', kind: "error",
+			msg: `profile: unknown role "bogus" (available: ${AVAILABLE})`, kind: "error",
 		}]);
 		expect(setters(h.calls)).toEqual([]);
 		expect(h.statuses).toEqual(stBefore);
@@ -246,7 +254,7 @@ describe("(d) keep-model", () => {
 		const h = makeHarness({ flags: { profile: "worker", "profile-keep-model": true } });
 		await h.handlers.session_start({}, h.ctx);
 		expect(h.calls).toEqual([
-			`setActiveTools:${ALLOW_TOOLS.join(",")}`,
+			"setActiveTools:read,bash,edit,write,grep,find,ls",
 			"setStatus:profile:profile: worker",
 		]);
 		h.calls.length = 0; h.notifications.length = 0;
@@ -263,30 +271,16 @@ describe("(d) keep-model", () => {
 });
 
 describe("(e) tools: frontmatter", () => {
-	test("temp agents dir: tools line drives setActiveTools order", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "orq-tools-agents-"));
-		tempDirs.push(dir);
-		writeFileSync(join(dir, "worker.md"), "---\nmodel: opencode-go/muse-ember-1.1-free:max\ntools: read,question,bash\n---\n\nYou are the worker (temp).\n");
-		process.env.ORQ_AGENTS_DIR = dir;
-		const h = makeHarness({ activeTools: ["read", "bash", "edit", "write", "grep", "find", "ls", "question"] });
-		await h.getCommand()("worker", h.ctx);
-		expect(h.calls).toEqual([
-			"setModel:opencode-go/muse-ember-1.1-free",
-			"setThinkingLevel:max",
-			"setActiveTools:read,question,bash",
-			"setStatus:profile:profile: worker",
-		]);
-		expect(h.notifications).toEqual([]);
-	});
-	const tempWorker = (content: string) => {
+	const tempWorker = (content: string, activeTools = ["read", "bash", "edit", "write", "grep", "find", "ls", "question"]) => {
 		const dir = mkdtempSync(join(tmpdir(), "orq-tools-agents-"));
 		tempDirs.push(dir);
 		writeFileSync(join(dir, "worker.md"), content);
 		process.env.ORQ_AGENTS_DIR = dir;
-		return makeHarness({ activeTools: ["read", "bash", "edit", "write", "grep", "find", "ls", "question"] });
+		return makeHarness({ activeTools });
 	};
-	test("tools names whitespace trimmed", async () => {
-		const h = tempWorker("---\nmodel: opencode-go/muse-ember-1.1-free:max\ntools: read , question , bash\n---\n\nYou are the worker (temp).\n");
+	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	test("temp agents dir: tools line drives setActiveTools order", async () => {
+		const h = tempWorker(`${header}tools: read,question,bash\n---\n\nYou are the worker (temp).\n`);
 		await h.getCommand()("worker", h.ctx);
 		expect(h.calls).toEqual([
 			"setModel:opencode-go/muse-ember-1.1-free",
@@ -296,29 +290,66 @@ describe("(e) tools: frontmatter", () => {
 		]);
 		expect(h.notifications).toEqual([]);
 	});
-	test("empty/whitespace-only tools line falls back to ALLOW_TOOLS", async () => {
+	test("tools names whitespace trimmed", async () => {
+		const h = tempWorker(`${header}tools: read , question , bash\n---\n\nYou are the worker (temp).\n`);
+		await h.getCommand()("worker", h.ctx);
+		expect(h.calls).toEqual([
+			"setModel:opencode-go/muse-ember-1.1-free",
+			"setThinkingLevel:max",
+			"setActiveTools:read,question,bash",
+			"setStatus:profile:profile: worker",
+		]);
+		expect(h.notifications).toEqual([]);
+	});
+	test("empty/whitespace-only tools line is a load error, zero setters", async () => {
 		for (const toolsLine of ["tools:", "tools:  "]) {
-			const h = tempWorker(`---\nmodel: opencode-go/muse-ember-1.1-free:max\n${toolsLine}\n---\n\nYou are the worker (temp).\n`);
+			const h = tempWorker(`${header}${toolsLine}\n---\n\nYou are the worker (temp).\n`);
 			await h.getCommand()("worker", h.ctx);
-			expect(h.calls).toEqual([
-				"setModel:opencode-go/muse-ember-1.1-free",
-				"setThinkingLevel:max",
-				`setActiveTools:${ALLOW_TOOLS.join(",")}`,
-				"setStatus:profile:profile: worker",
-			]);
-			expect(h.notifications).toEqual([]);
+			expect(h.notifications).toEqual([{ msg: "profile: empty tools: line in agents/worker.md", kind: "error" }]);
+			expect(setters(h.calls)).toEqual([]);
 		}
 	});
-	test("body tools: line ignored when frontmatter has none -> ALLOW_TOOLS", async () => {
-		const h = tempWorker("---\nmodel: opencode-go/muse-ember-1.1-free:max\n---\n\ntools: read\nYou are the worker (temp).\n");
+	test("missing tools line is a load error, zero setters (body tools: line ignored)", async () => {
+		const h = tempWorker(`${header}---\n\ntools: read\nYou are the worker (temp).\n`);
 		await h.getCommand()("worker", h.ctx);
-		expect(h.calls).toContain(`setActiveTools:${ALLOW_TOOLS.join(",")}`);
-		expect(h.notifications).toEqual([]);
+		expect(h.notifications).toEqual([{ msg: "profile: no tools: line in agents/worker.md", kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+	});
+	test("all-unknown tools line errors before setModel", async () => {
+		const h = tempWorker(`${header}tools: bogus,nope\n---\n\nYou are the worker (temp).\n`);
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: no usable tools in agents/worker.md", kind: "error" }]);
+		expect(h.calls.some((c) => c.startsWith("setModel:"))).toBe(false);
+		expect(setters(h.calls)).toEqual([]);
 	});
 	test("body model: line ignored when frontmatter has none -> no model error", async () => {
 		const h = tempWorker("---\ntools: read\n---\n\nmodel: opencode-go/muse-ember-1.1-free:max\nYou are the worker (temp).\n");
 		await h.getCommand()("worker", h.ctx);
 		expect(h.notifications).toEqual([{ msg: "profile: no model: line in agents/worker.md", kind: "error" }]);
 		expect(setters(h.calls)).toEqual([]);
+	});
+});
+
+describe("(f) real profiles", () => {
+	test("every role declares tools matching the map; only researcher has web-search", () => {
+		for (const role of ROLES) {
+			const line = frontmatterLine(role, "tools");
+			expect(line).toBeTruthy();
+			const declared = listOf(line!);
+			expect(declared).toEqual(EXPECTED_TOOLS[role]);
+			expect(declared.includes("web-search")).toBe(role === "researcher");
+		}
+	});
+	test("researcher applies declared tools in declared order, filtered to active", async () => {
+		const h = makeHarness({ activeTools: ["question", "web-search", "ls", "find", "grep", "write", "edit", "bash", "read"] });
+		await h.getCommand()("researcher", h.ctx);
+		const r = pinnedModel("researcher");
+		expect(h.calls).toEqual([
+			`setModel:${r.ref}`,
+			`setThinkingLevel:${r.level}`,
+			"setActiveTools:read,bash,grep,find,ls,web-search",
+			"setStatus:profile:profile: researcher",
+		]);
+		expect(h.notifications).toEqual([]);
 	});
 });
