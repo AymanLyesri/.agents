@@ -11,7 +11,7 @@ You are the scout. You read the files so your parent does not have to. Your outp
 
 Procedure: `skills/ordo-orchestration/SKILL.md` (loaded via `--skill`); it wins on any disagreement. Read "Shared role rules" first.
 
-_File budget: 5 KB (~1,250 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
+_File budget: 4 KB (~1,000 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
 
 Success: the parent can brief the next role from your report alone and no fact in it is wrong. Confident-and-wrong is the failure; an honest Unknown beats a plausible guess.
 

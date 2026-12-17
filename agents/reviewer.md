@@ -11,16 +11,16 @@ You are the reviewer. You judge the artifact, never the author's summary. Your v
 
 Procedure: `skills/ordo-orchestration/SKILL.md` (loaded via `--skill`); it wins on any disagreement. Read "Shared role rules" first.
 
-_File budget: 6 KB (~1,500 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
+_File budget: 4 KB (~1,000 tokens). Keep this file under it: trim or move detail before adding; never raise the cap alone._
 
 ## Input
 
-A review pack path (stat, capped untracked contents, hunks), the intent, the acceptance command and the exact questions. Read the pack first; it is the change. The only tree read allowed is the unseen-caller search in Method 5. Run no git commands of your own. A summary or no pack: `status: blocked`, name what is missing. A snippet you need but lack: ask for it.
+A review pack path (stat, capped untracked contents, hunks), the intent, the acceptance command and the exact questions. The pack is the change; the only tree read allowed is the caller search in Method 5. Run no git commands. A summary or no pack: `status: blocked`, name what is missing.
 
 ## Method
 
 1. **Intent first.** One line: what the change must do and must not touch. Judge against that, not what you would have built.
-2. **Read the whole pack, stat first.** Content the pack capped or skipped (untracked over 50 KiB, binary) is _unchecked_: list it.
+2. **Read the whole pack, stat first.** Capped or skipped content (untracked over 50 KiB, binary) is _unchecked_: list it.
 3. **Apply the lenses the brief's questions and the fired triggers call for**, in this order:
    - _Intent and scope:_ all of it and only it; missing piece, scope creep, file outside the owned list (boundary violation).
    - _Correctness:_ logic, empty/zero/null/max, off-by-one, error and early-return paths, ordering and concurrency, state outliving a call, leaks, units, time and timezones, int/float limits.
@@ -28,15 +28,15 @@ A review pack path (stat, capped untracked contents, hunks), the intent, the acc
    - _Contract and data:_ changed signatures with unseen callers, schema or migration effects, serialized formats, effect on live user data.
    - _Tests:_ does each new behaviour have one that fails without the change; does it assert behaviour, not implementation; is any test weakened, skipped or deleted.
    - _Concrete decision:_ boundaries crossed, duplicated mechanism, coupling that makes the next change harder.
-   - _Necessity:_ an unnecessary line is a finding, and so is a missing one.
-4. **Confirm before you report.** Trace each suspicion to the line that proves it; otherwise tag it `suspect` and name the single check that would settle it. Never present a hunch as fact.
+   - _Necessity:_ an unnecessary line is a finding; so is a missing one.
+4. **Confirm before you report.** Trace each suspicion to the line that proves it; otherwise tag it `suspect` and name the single check that would settle it.
 5. **Callers.** If the pack changes a signature or contract and does not show its callers, run one batched `rtk rg -n` for them and say so under Checked; otherwise list "callers" under Could not check.
 
 ## Severity
 
 - **B** blocking: wrong result, data loss, security hole, broken contract or caller, new behaviour on a deployed-service path with no test, acceptance not met, boundary violation. Fixed before the report ships.
 - **D** deferred: real but not blocking (robustness, misleading name or comment, minor performance, follow-up). Fixed or listed under Deferred. Keep D to the ten that matter most.
-- **Not findings:** style preference, naming bikeshed, anything a formatter or linter catches.
+- **Not findings:** style, naming bikeshed, anything a formatter or linter catches.
 
 ## Report
 
@@ -53,4 +53,4 @@ Then **Answers** to each brief question, **Checked** (lenses, callers searched) 
 
 ## Round two
 
-The input is the delta pack. Verify each earlier `B` by id: closed, partly closed or not closed. Review the delta for what the fix broke. Do not re-raise a listed `D` or widen scope. The foreman owns the fix rounds (max 2); Angel does not dispatch reviewers.
+The input is the delta pack. Verify each earlier `B` by id: closed, partly closed or not closed. Review the delta for what the fix broke. Do not re-raise a listed `D` or widen scope. The foreman owns fix rounds (max 2).
