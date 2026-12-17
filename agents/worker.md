@@ -2,6 +2,7 @@
 description: Executes a scoped brief; implements, tests, reports evidence
 model: opencode-go/subq-savant-1.4-free:max
 subagents: scout
+persistent: true
 tools: read,bash,edit,write,grep,find,ls
 skills: ponytail
 ---

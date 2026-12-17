@@ -6,7 +6,6 @@ at call time; live_session_ids stays bare, imported from prune.
 from __future__ import annotations
 
 import re
-import sys
 
 from . import paths, registry, spawn
 from .prune import live_session_ids
@@ -20,44 +19,7 @@ def cmd_fresh(args) -> int:
     row = rows.get(name)
     if not row:
         raise paths.OrqError(f"no such agent: {name} (spawn it instead)")
-    if row.get("agent_status") in ("working", "blocked"):
-        raise paths.OrqError(f"refusing: {name} is {row.get('agent_status')}; reset it between slices, not during one")
-    spawn.role_model(role)  # bare preflight: fails before old-session deletion
-    old_sid = registry.agent_sid(name, row)
-    sid = spawn.new_sid()
-    argv = spawn.pi_argv(role, name, row["pane_id"], None, sid)
-    try:
-        paths.herdr_json(*argv[1:])
-    except Exception:
-        try:
-            paths.delete_session({"id": sid, "directory": row.get("cwd")})
-        except Exception:
-            print(f"warning: failed to delete new session {sid} after attach failure", file=sys.stderr)
-        raise
-    print(f"reset {name} -> new session, pane {row['pane_id']}")
-
-    def _record_sid(registry_data):
-        changed = False
-        for record in registry_data.values():
-            if isinstance(record, dict) and isinstance(record.get("agents"), dict) \
-                    and name in record["agents"] and isinstance(record["agents"][name], dict):
-                record["agents"][name]["sid"] = sid
-                changed = True
-        return changed
-
-    try:
-        registry.registry_update(_record_sid)
-    except paths.OrqError as error:
-        print(f"warning: registry sid update failed for {name}: {error}", file=sys.stderr)
-
-    # A reset that leaves the old transcript behind leaks a session per slice,
-    # and the whole point of the reset is that the old context stops being paid.
-    if old_sid and old_sid != sid and not args.keep_old:
-        if paths.delete_session({"id": old_sid, "directory": row.get("cwd")}):
-            print(f"old session deleted: {old_sid}")
-        else:
-            print(f"old session kept (delete failed): {old_sid} (--keep-old to silence)")
-
+    spawn.reset_agent(role, name, row, keep_old=args.keep_old)
     print(spawn.ensure_watcher(paths.require_pane()))
     return 0
 

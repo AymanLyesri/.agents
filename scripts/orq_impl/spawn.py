@@ -98,6 +98,52 @@ def pi_argv(role: str, name: str, pane_id: str, override: str | None, sid: str) 
     ]
 
 
+def reset_agent(role: str, name: str, row: dict, *, keep_old: bool = False) -> str:
+    """Reset the agent in `row` to a new session on its pane; return the new sid.
+
+    Shared by `fresh`, spawn-when-exists and dispatch (non-persistent roles).
+    The old transcript is deleted unless keep_old: the whole point of the
+    reset is that the old context stops being paid for.
+    """
+    if row.get("agent_status") in ("working", "blocked"):
+        raise paths.OrqError(f"refusing: {name} is {row.get('agent_status')}; reset it between briefs, not during one")
+    role_model(role)  # bare preflight: fails before old-session deletion
+    old_sid = registry.agent_sid(name, row)
+    sid = new_sid()
+    argv = pi_argv(role, name, row["pane_id"], None, sid)
+    try:
+        paths.herdr_json(*argv[1:])
+    except Exception:
+        try:
+            paths.delete_session({"id": sid, "directory": row.get("cwd")})
+        except Exception:
+            print(f"warning: failed to delete new session {sid} after attach failure", file=sys.stderr)
+        raise
+    print(f"reset {name} -> new session, pane {row['pane_id']}")
+
+    def _record_sid(registry_data):
+        changed = False
+        for record in registry_data.values():
+            if isinstance(record, dict) and isinstance(record.get("agents"), dict) \
+                    and name in record["agents"] and isinstance(record["agents"][name], dict):
+                record["agents"][name]["sid"] = sid
+                record["agents"][name]["prompted_sid"] = None
+                changed = True
+        return changed
+
+    try:
+        registry.registry_update(_record_sid)
+    except paths.OrqError as error:
+        print(f"warning: registry sid update failed for {name}: {error}", file=sys.stderr)
+
+    if old_sid and old_sid != sid and not keep_old:
+        if paths.delete_session({"id": old_sid, "directory": row.get("cwd")}):
+            print(f"old session deleted: {old_sid}")
+        else:
+            print(f"old session kept (delete failed): {old_sid} (--keep-old to silence)")
+    return sid
+
+
 def check_spawn_ownership(caller_name: str | None, target_role: str, target_slug: str) -> None:
     """Subagent gate for `cmd_spawn`, pure in its arguments (see selftest matrix).
 
@@ -232,8 +278,19 @@ def cmd_spawn(args) -> int:
                 f"or pass --no-scope \"<reason>\""
             )
     name = f"{role}-{slug}"
-    if any(row["name"] == name for row in paths.agent_rows()):
-        print(f"exists: {name}")
+    persistent = paths.persistent_of(role)
+    existing = next((row for row in paths.agent_rows() if row["name"] == name), None)
+    if existing is not None:
+        if persistent:
+            print(f"exists: {name}")
+            return 0
+        if args.dry_run:
+            print(f"would reset: {name} pane={existing.get('pane_id')}")
+            return 0
+        paths.require_pane()
+        check_spawn_ownership(paths.caller_name(), role, slug)
+        reset_agent(role, name, existing)
+        print(ensure_watcher(paths.require_pane()))
         return 0
     model = getattr(args, "model", None) or role_model(role)
     workdir = Path(os.environ.get("HERDR_SPAWN_CWD") or os.getcwd()).resolve()
@@ -303,7 +360,7 @@ def cmd_spawn(args) -> int:
         def mutate(registry):
             record = registry.setdefault(family, {"task": "", "created": paths.iso()})
             record["stage"] = "working"
-            record.setdefault("agents", {})[name] = {"role": role, "sid": sid}
+            record.setdefault("agents", {})[name] = {"role": role, "sid": sid, "prompted_sid": None}
             if role == "foreman" and getattr(args, "no_scope", None):
                 record["no_scope_reason"] = args.no_scope
                 if slug != family and isinstance(registry.get(slug), dict):

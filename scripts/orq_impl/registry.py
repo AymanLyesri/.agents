@@ -64,6 +64,17 @@ def agent_sid(name: str, row: dict | None = None) -> str | None:
     return None
 
 
+def agent_entry(data: dict, name: str) -> dict | None:
+    """The registry `agents[name]` entry for `name`, or None when absent."""
+    for record in data.values():
+        if not isinstance(record, dict):
+            continue
+        agents = record.get("agents")
+        if isinstance(agents, dict) and isinstance(agents.get(name), dict):
+            return agents[name]
+    return None
+
+
 def save_registry(data: dict) -> None:
     tmp = paths.STATE.with_name(f"{paths.STATE.name}.{os.getpid()}.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)

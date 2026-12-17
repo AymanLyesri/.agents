@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import paths, registry
+from . import paths, registry, spawn
 
 # Shared shell rule lives in SKILL.md (hashed by status_doctor.py) and the
 # report templates live in agents/*.md profiles. Injected
@@ -146,6 +146,21 @@ def cmd_dispatch(args) -> int:
         print(f"refusing: {name} is already working; no transition observed, "
               f"so this dispatch did not prompt it (exit 4)")
         return 4
+    persistent = paths.persistent_of(args.role)
+    sid = None
+    if not persistent:
+        if before.get("agent_status") == "blocked":
+            print(f"refusing: {name} is blocked; reset it between briefs, not during one")
+            return 1
+        # A reused non-persistent agent must start from a clean context; the
+        # registry marker says whether the current sid was already prompted.
+        entry = registry.agent_entry(reg, name)
+        needs_reset = not (entry is not None and "prompted_sid" in entry
+                           and entry.get("prompted_sid") is None)
+        if needs_reset:
+            sid = spawn.reset_agent(args.role, name, before)
+        else:
+            sid = registry.agent_sid(name, before)
     proc = paths.run(["herdr", "agent", "prompt", name, f"Read {brief} and execute it."], timeout=120)
     try:
         answer = json.loads(proc.stdout)
@@ -155,6 +170,17 @@ def cmd_dispatch(args) -> int:
         reason = (answer.get("error") or {}).get("message") or (proc.stderr or proc.stdout).strip()[:200]
         print(f"prompt failed: {reason}")
         return 1
+    if not persistent:
+        # Best-effort: a delivered prompt is never failed by its marker write.
+        def _mark_prompted(data):
+            entry = registry.agent_entry(data, name)
+            if entry is not None:
+                entry["prompted_sid"] = sid or "unknown"
+
+        try:
+            registry.registry_update(_mark_prompted)
+        except paths.OrqError as error:
+            print(f"warning: registry prompted_sid update failed for {name}: {error}", file=sys.stderr)
     # Dispatch proof poll: bounded synchronous wait <=6s (12 x 0.5s).
     for _ in range(12):
         time.sleep(0.5)
