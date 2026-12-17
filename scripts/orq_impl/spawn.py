@@ -261,6 +261,7 @@ def cmd_spawn(args) -> int:
         pane_id = pane.get("result", {}).get("pane", {}).get("pane_id")
         moved = paths.herdr_json("pane", "move", pane_id, "--new-tab", "--label", name, "--no-focus")
         pane_id = moved.get("result", {}).get("move_result", {}).get("pane_id") or pane_id
+        paths.write_pending_pane(pane_id, name)
         paths.log(f"spawn timing split-move {name}: {time.monotonic() - _split_t0:.3f}s", paths.self_pane() or None)
 
         _start_t0 = time.monotonic()
@@ -291,6 +292,7 @@ def cmd_spawn(args) -> int:
             with paths.list_file(paths.require_pane()).open("a") as handle:
                 handle.write(f"{pane_id}\n")
         paths.record_tree_spawn(paths.require_pane(), pane_id, name, role, slug, paths.self_ws())
+        paths.clear_pending_pane(pane_id)
         # The watcher drops a settle only when a record exists whose stage is
         # not live (`record is not None` in retired_family); spawn writes
         # stage=working so this family is explicitly live, not merely no-record.
@@ -310,8 +312,10 @@ def cmd_spawn(args) -> int:
         registry.registry_update(mutate)
     except Exception:
         try:
-            if pane_id:
-                paths.run(["herdr", "pane", "close", pane_id], timeout=30)
+            # Clear the pending record only once the pane is really gone: a
+            # failed close leaves it for a later prune to retry.
+            if pane_id and paths.run(["herdr", "pane", "close", pane_id], timeout=30).returncode == 0:
+                paths.clear_pending_pane(pane_id)
         except Exception:
             pass
         try:
