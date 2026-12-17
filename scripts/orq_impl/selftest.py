@@ -4305,7 +4305,7 @@ def selftest() -> int:
     wf3w.inbox_path.unlink(missing_ok=True)
     wf3w.meter_path.unlink(missing_ok=True)
 
-    # busy ceiling: first-enqueued >30min ago + still busy -> dead-letter.
+    # busy has no age ceiling: first-enqueued >30min ago + still busy stays queued.
     wf3_unlink_dead("w9:wf3ceil")
     wf3c, _ = fake_watcher("wf3ceil", {"foreman-wf3ceil": 5}, {}, pane_id="w9:wf3ceil",
                            allow=["w9:wf3c1"], proof_wait_s=0.3, meter=True,
@@ -4322,9 +4322,9 @@ def selftest() -> int:
         paths.run = wf3_real_run
     wf3_dead = wf3_dead_rows("w9:wf3ceil")
     wf3_count = getattr(status_doctor, "dead_letter_count", lambda pane: -1)("w9:wf3ceil")
-    check("wakefixv3 busy ceiling: >30min busy dead-letters one row, entry gone, count visible",
-          len(wf3_dead) == 1 and "wake ceil" in str(wf3_dead[0].get("message"))
-          and not wf3c.outbox and wf3_count == 1,
+    check("wakefixv3 busy no ceiling: >30min busy stays queued uncounted, no dead row, count 0",
+          wf3_dead == [] and len(wf3c.outbox) == 1 and wf3c.outbox[0].get("attempts") == 0
+          and wf3c.outbox[0].get("next", 0) > paths.now() and wf3_count == 0,
           f"dead={wf3_dead} outbox={len(wf3c.outbox)} count={wf3_count}")
     wf3c.state_path.unlink(missing_ok=True)
     wf3c.inbox_path.unlink(missing_ok=True)
@@ -5207,7 +5207,7 @@ def selftest() -> int:
           f"attempts={[e.get('attempts') for e in s46e2.outbox]} meter={s46e2_del}")
     s46_clean(s46e2, s46e2_pane)
 
-    # (f) busy-age inside a merged busy set.
+    # (f) busy-age inside a merged busy set: no age ceiling, both survive.
     s46f_pane = "w9:s46f"
     s46f, _s46f0 = fake_watcher("s46f", {}, {}, pane_id=s46f_pane, meter=True)
     s46f_box: list = []
@@ -5221,12 +5221,12 @@ def selftest() -> int:
                    s46_entry("busyage old", [("worker-old", 2)], attempts=1, enq=time.time() - 1801)]
     s46f.drain_outbox()
     s46f_dead = s46_dead(s46f_pane)
-    check("wakemerge 46f busy-age in merged set: old dead-letters busy-age (attempts=prior), young survivor head",
+    check("wakemerge 46f busy age in merged set: old entry survives with young, no busy-age dead row",
           len(s46f_box) == 1 and "busyage young" in s46f_box[0] and "busyage old" in s46f_box[0]
-          and len(s46f.outbox) == 1 and "busyage young" in s46f.outbox[0]["message"]
-          and s46f.outbox[0].get("attempts") == 0
-          and len(s46f_dead) == 1 and s46f_dead[0].get("reason") == "busy-age"
-          and s46f_dead[0].get("attempts") == 1 and "busyage old" in str(s46f_dead[0].get("message")),
+          and len(s46f.outbox) == 2 and "busyage young" in s46f.outbox[0]["message"]
+          and "busyage old" in s46f.outbox[1]["message"]
+          and [e.get("attempts") for e in s46f.outbox] == [0, 1]
+          and s46f_dead == [],
           f"outbox={[e['message'][:40] for e in s46f.outbox]} dead={s46f_dead}")
     s46_clean(s46f, s46f_pane)
     s46f2_pane = "w9:s46f2"
@@ -5246,12 +5246,19 @@ def selftest() -> int:
                     s46_entry("busyall oldtwo " + "x" * 800, [("worker-bo2", 2)], enq=time.time() - 1801),
                     s46_entry("busyall third " + "y" * 300, [("worker-bthird", 9)])]
     s46f2.drain_outbox()
+    s46f2_first = (len(s46f2_box), len(s46f2.outbox), [e.get("attempts") for e in s46f2.outbox])
+    for entry in s46f2.outbox:
+        entry["next"] = 0.0
+    s46f2.drain_outbox()
     s46f2_dead = s46_dead(s46f2_pane)
-    check("wakemerge 46f all-old busy pair dead-letters, third due entry delivered in same drain call",
-          len(s46f2_box) == 2 and "busyall third" not in s46f2_box[0] and "busyall third" in s46f2_box[1]
-          and len(s46f2_dead) == 2 and all(r.get("reason") == "busy-age" for r in s46f2_dead)
-          and s46f2.announced.get("worker-bthird") == 9 and not s46f2.outbox,
-          f"prompts={len(s46f2_box)} dead={len(s46f2_dead)} announced={s46f2.announced}")
+    check("wakemerge 46f2 all-old busy pair survives first busy drain, delivers on next non-busy drain (cap splits third)",
+          s46f2_first == (1, 3, [0, 0, 0])
+          and len(s46f2_box) == 3
+          and "busyall third" not in s46f2_box[0] and "busyall third" in s46f2_box[2]
+          and s46f2.announced.get("worker-bo1") == 1 and s46f2.announced.get("worker-bo2") == 2
+          and s46f2.announced.get("worker-bthird") == 9
+          and not s46f2.outbox and s46f2_dead == [],
+          f"first={s46f2_first} prompts={len(s46f2_box)} dead={len(s46f2_dead)} announced={s46f2.announced}")
     s46_clean(s46f2, s46f2_pane)
 
     # (g) wake-id stability, formula pin, retry segment.
@@ -5260,8 +5267,7 @@ def selftest() -> int:
     s46g_box: list = []
 
     def s46g_fail(message, recipient=None):
-        # Failed (not busy): the fixed 2023 enq_wall pinned below would
-        # busy-age dead-letter; a failure survivor keeps the literal pin.
+        # Failed (not busy): keeps a counted survivor and the literal pin below.
         s46g_box.append(message)
         return False
 
@@ -7462,6 +7468,258 @@ def selftest() -> int:
                      *cw_big_names, *cw_ov_names):
         (paths.OUT / f"{_cw_name}.md").unlink(missing_ok=True)
     tr_clear_map(cw_w)
+
+    # 50. wakequeue: retired-family queues are dropped, busy never ages out.
+    wq_reg = {
+        "profilemode": {"stage": "working"},
+        "roleprof": {"stage": "retired"},
+        "websearch": {"stage": "retired"},
+        "livefam": {"stage": "working"},
+    }
+    wq_report = paths.OUT / "foreman-profilemode.md"
+    wq_saved_reg = _set([(registry, "load_registry", lambda: wq_reg)])
+    wq_cleanups: list = []
+
+    def wq_rows(file_path):
+        try:
+            return [json.loads(line) for line in file_path.read_text().splitlines() if line.strip()]
+        except (OSError, ValueError):
+            return []
+
+    def wq_dead(pane_id):
+        return wq_rows(paths.TMP / f"wake-dead.{paths.pane_slug(pane_id)}.jsonl")
+
+    def wq_log_mark():
+        try:
+            return paths.LOG.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def wq_log_since(before):
+        after = wq_log_mark()
+        return after[len(before):] if after.startswith(before) else after
+
+    def wq_track(w, pane_id):
+        wq_cleanups.append((w, pane_id))
+        return w
+
+    def wq_entry(name, status="done"):
+        return {"name": name, "status": status, "enq_wall": time.time(),
+                "fire_wall": time.time(), "seq": None}
+
+    def wq_holder(w, box, outcome="busy"):
+        holder = {"outcome": outcome, "calls": [], "box": box}
+
+        def deliver(message, recipient=None):
+            holder["calls"].append(message)
+            if holder["outcome"] is True:
+                holder["box"].append(message)
+            return holder["outcome"]
+
+        w.deliver = deliver
+        return holder
+
+    try:
+        # (A) profilemode: a busy flush queues; retiring the family drops it.
+        wq_report.write_text("# foreman-profilemode\n\nstatus: done\n")
+        wq_mtime = wq_report.stat().st_mtime_ns
+        wq_a_pane = "w9:wqa"
+        wqa, wqa_box = fake_watcher("wqa", {}, {}, pane_id=wq_a_pane, meter=True,
+                                   refresh="none", coalesce=None, hold_max=None)
+        wq_track(wqa, wq_a_pane)
+        wq_a = wq_holder(wqa, wqa_box)
+        wqa.pending = {"foreman-profilemode": wq_entry("foreman-profilemode")}
+        wqa.flush()
+        wq_a_out = wqa.outbox[0] if wqa.outbox else {}
+        wq_a_ann = [(n, int(m)) for n, m in wq_a_out.get("announced", [])]
+        check("sim profilemode: busy flush queues wake with wake-id, no prompt",
+              len(wqa.outbox) == 1 and len(wq_a["calls"]) == 1 and not wqa_box
+              and str(wq_a_out.get("message", "")).startswith("wake-id: ")
+              and wq_a_out.get("attempts") == 0
+              and ("foreman-profilemode", wq_mtime) in wq_a_ann,
+              f"outbox={len(wqa.outbox)} calls={len(wq_a['calls'])} box={len(wqa_box)}")
+
+        wq_reg["profilemode"]["stage"] = "retired"
+        wq_log_before = wq_log_mark()
+        wqa.drain_outbox()
+        check("sim profilemode: queued wake for retired family dropped at drain, never prompted, outbox+inbox cleared, log line",
+              not wqa.outbox and not wqa.inbox_path.exists()
+              and len(wq_a["calls"]) == 1 and not wqa_box
+              and "foreman-profilemode" not in wqa.announced
+              and "stale queued wake dropped (family retired): foreman-profilemode"
+              in wq_log_since(wq_log_before)
+              and wq_dead(wq_a_pane) == [],
+              f"outbox={len(wqa.outbox)} calls={len(wq_a['calls'])} announced={wqa.announced}")
+
+        wq_reg["profilemode"]["stage"] = "working"
+        wq_a["outcome"] = True
+        wqa.pending = {"foreman-profilemode": wq_entry("foreman-profilemode")}
+        wqa.flush()
+        check("sim profilemode: live-family queued wake still delivers once and announces (healthy path)",
+              len(wqa_box) == 1 and "foreman-profilemode" in wqa_box[0]
+              and wqa.announced.get("foreman-profilemode") == wq_mtime
+              and not wqa.outbox and wq_dead(wq_a_pane) == [],
+              f"box={len(wqa_box)} announced={wqa.announced}")
+
+        # (B) busy-age: a 3h-old busy entry has no ceiling, survives retries,
+        # then delivers once the recipient idles.
+        wq_b_pane = "w9:wqb"
+        wqb, wqb_box = fake_watcher("wqb", {}, {}, pane_id=wq_b_pane, meter=True,
+                                   refresh="none", coalesce=None, hold_max=None)
+        wq_track(wqb, wq_b_pane)
+        wq_b = wq_holder(wqb, wqb_box)
+        wqb.outbox = [{"message": "wake old busy", "announced": [("foreman-docs", 1)],
+                       "attempts": 0, "next": 0.0, "enq_wall": time.time() - 3 * 3600}]
+        for _ in range(3):
+            wqb.outbox[0]["next"] = 0.0
+            wqb.drain_outbox()
+        check("sim busy-age: 3h-old busy wake survives 3 retries, attempts 0, no dead-letter row",
+              len(wqb.outbox) == 1 and wqb.outbox[0].get("attempts") == 0
+              and wqb.outbox[0].get("next", 0) > paths.now()
+              and wq_dead(wq_b_pane) == [],
+              f"outbox={len(wqb.outbox)} attempts={[e.get('attempts') for e in wqb.outbox]} "
+              f"dead={len(wq_dead(wq_b_pane))}")
+        wq_b["outcome"] = True
+        wqb.outbox[0]["next"] = 0.0
+        wqb.drain_outbox()
+        check("sim busy-age: retained wake delivers once when recipient idles, no dead-letter row",
+              len(wqb_box) == 1 and not wqb.outbox and wq_dead(wq_b_pane) == [],
+              f"box={len(wqb_box)} outbox={len(wqb.outbox)}")
+
+        # (C) purge pending at flush time and again at the timers pass.
+        wq_c_pane = "w9:wqc"
+        wqc, wqc_box = fake_watcher("wqc", {}, {}, pane_id=wq_c_pane, meter=True,
+                                   refresh="none", coalesce=None, hold_max=None)
+        wq_track(wqc, wq_c_pane)
+        wqc.pending = {"foreman-roleprof": wq_entry("foreman-roleprof"),
+                       "worker-livefam": wq_entry("worker-livefam")}
+        wq_log_before = wq_log_mark()
+        wqc.flush()
+        wq_c_log = wq_log_since(wq_log_before)
+        wqc.pending = {"foreman-websearch": wq_entry("foreman-websearch")}
+        wq_log_before = wq_log_mark()
+        wqc.run_timers()
+        wq_c_log2 = wq_log_since(wq_log_before)
+        check("sim purge pending: flush-time retired pending dropped and logged, live wake delivered",
+              len(wqc_box) == 1 and "worker-livefam" in wqc_box[0]
+              and "foreman-roleprof" not in wqc_box[0]
+              and "stale pending dropped (family retired): foreman-roleprof" in wq_c_log
+              and not wqc.pending
+              and "stale pending dropped (family retired): foreman-websearch" in wq_c_log2,
+              f"box={len(wqc_box)} pending={list(wqc.pending)} log={wq_c_log[-160:]!r}")
+
+        # (D) restored pending: retired dropped before the defer/valid split.
+        wq_d_pane = "w9:wqd"
+        wqd, _wqd_box = fake_watcher("wqd", {"worker-livefam": 7}, {}, pane_id=wq_d_pane,
+                                    meter=True, refresh="none", coalesce=None, hold_max=None)
+        wq_track(wqd, wq_d_pane)
+        wqd.panes = {wq_d_pane: _pane("angel-wq", "idle"),
+                     "w9:wqd1": _pane("worker-livefam", "idle")}
+        wqd.last_snapshot_count = 2
+        wqd._restored_pending = [
+            {"name": "foreman-roleprof", "status": "done", "enq_wall": time.time() - 10,
+             "fire_wall": time.time(), "seq": None, "recipient": None, "metered": False},
+            {"name": "worker-livefam", "status": "done", "enq_wall": time.time() - 5,
+             "fire_wall": time.time(), "seq": 7, "recipient": None, "metered": False},
+        ]
+        wqd._restored_flush_wall = None
+        wq_log_before = wq_log_mark()
+        wqd._validate_restored_pending()
+        wq_d_state = json.loads(wqd.state_path.read_text()) if wqd.state_path.exists() else {}
+        wq_d_pending = sorted(e.get("name") for e in wq_d_state.get("pending", []) if isinstance(e, dict))
+        check("sim purge restored: retired restored pending dropped not deferred, live kept, saved state clean",
+              wq_d_pending == ["worker-livefam"] and wqd._restored_pending == []
+              and "worker-livefam" in wqd.pending and "foreman-roleprof" not in wqd.pending
+              and "stale pending dropped (family retired): foreman-roleprof"
+              in wq_log_since(wq_log_before),
+              f"saved_pending={wq_d_pending} restored={wqd._restored_pending} pending={list(wqd.pending)}")
+
+        # (E) outbox reload: stale-only dropped, mixed and no-name kept.
+        wq_e_pane = "w9:wqe"
+        wqe, wqe_box = fake_watcher("wqe", {}, {}, pane_id=wq_e_pane, meter=True,
+                                   refresh="none", coalesce=None, hold_max=None)
+        wq_track(wqe, wq_e_pane)
+        wq_e_entries = [
+            {"message": "[herdr event] foreman-roleprof done",
+             "announced": [["foreman-roleprof", 1]], "attempts": 0,
+             "next_wall": 0, "enq_wall": time.time(), "recipient": wq_e_pane},
+            {"message": "[herdr event] foreman-roleprof done\n[herdr event] worker-livefam idle",
+             "announced": [["foreman-roleprof", 2], ["worker-livefam", 3]], "attempts": 0,
+             "next_wall": 0, "enq_wall": time.time(), "recipient": wq_e_pane},
+            {"message": "legacy wake with no names", "announced": [], "attempts": 0,
+             "next_wall": 0, "enq_wall": time.time(), "recipient": wq_e_pane},
+        ]
+        wqe.inbox_path.write_text("\n".join(json.dumps(e) for e in wq_e_entries) + "\n")
+        wq_log_before = wq_log_mark()
+        wqe._load_outbox()
+        wqe.drain_outbox()
+        check("sim purge outbox reload: stale entry dropped, mixed retired+live kept, no-name entry kept",
+              len(wqe_box) == 1 and "worker-livefam" in wqe_box[0]
+              and "legacy wake with no names" in wqe_box[0]
+              and wqe.announced.get("foreman-roleprof") == 2
+              and wqe.announced.get("worker-livefam") == 3
+              and not wqe.outbox and not wqe.inbox_path.exists()
+              and "stale queued wake dropped (family retired): foreman-roleprof"
+              in wq_log_since(wq_log_before),
+              f"box={len(wqe_box)} announced={wqe.announced} outbox={len(wqe.outbox)}")
+
+        # (F) chain accounting: a retired member dropped at any of the three
+        # stale sites counts as flushed, so the live residual still completes
+        # (a mixed chain whose tree record lists both members).
+        def wq_chain_tree(w, retired_pid, live_pid, cid):
+            w.tree = {
+                "root": w.pane,
+                "workspace": "",
+                "panes": {
+                    w.pane: {"name": "angel-wq", "parent": None, "role": "root", "slug": "wq"},
+                    retired_pid: {"name": "foreman-roleprof", "parent": w.pane,
+                                  "role": "foreman", "slug": "roleprof"},
+                    live_pid: {"name": "worker-livefam", "parent": w.pane,
+                               "role": "worker", "slug": "livefam"},
+                },
+                "chains": {cid: {"recipient": w.pane, "members": [retired_pid, live_pid],
+                                 "created_wall": time.time() - 1,
+                                 "cap_wall": time.time() + 100}},
+            }
+
+        wq_chain_results = []
+        for wq_site in ("flush", "purge", "restore"):
+            wq_c_pane = f"w9:wq{wq_site}"
+            wq_c, wq_c_box = fake_watcher(f"wq{wq_site}",
+                                          {"foreman-roleprof": 1, "worker-livefam": 2}, {},
+                                          pane_id=wq_c_pane, meter=True, refresh="none",
+                                          coalesce=None, hold_max=None)
+            wq_track(wq_c, wq_c_pane)
+            wq_retired_pid, wq_live_pid = f"{wq_c_pane}r", f"{wq_c_pane}l"
+            wq_cid = f"wqcid-{wq_site}"
+            wq_chain_tree(wq_c, wq_retired_pid, wq_live_pid, wq_cid)
+            wq_retired = {"name": "foreman-roleprof", "status": "done",
+                          "enq_wall": time.time(), "fire_wall": None, "seq": None,
+                          "chain": wq_cid, "recipient": wq_c.pane}
+            if wq_site == "flush":
+                wq_c.pending = {"foreman-roleprof": dict(wq_retired)}
+                wq_c.flush("cap", wq_c.pane, chain=wq_cid)
+            else:
+                wq_c._restored_pending = [dict(wq_retired)]
+                if wq_site == "purge":
+                    wq_c._purge_stale_pending()
+                else:
+                    wq_c._validate_restored_pending()
+            wq_recorded = list(wq_c.chain_flushed.get(wq_cid) or [])
+            wq_c.enqueue("worker-livefam", "done", wq_live_pid)
+            wq_chain_results.append((wq_site, wq_retired_pid, wq_recorded, len(wq_c_box)))
+        check("sim wakequeue chain: retired member pid recorded at flush/purge/restore drop, live residual completes and flushes",
+              all(recorded == [retired] and box == 1
+                  for _site, retired, recorded, box in wq_chain_results),
+              f"results={wq_chain_results}")
+    finally:
+        _uncap(wq_saved_reg)
+        wq_report.unlink(missing_ok=True)
+        for _wq_w, _wq_pid in wq_cleanups:
+            _wq_w.state_path.unlink(missing_ok=True)
+            _wq_w.inbox_path.unlink(missing_ok=True)
+            _wq_w.meter_path.unlink(missing_ok=True)
+            (paths.TMP / f"wake-dead.{paths.pane_slug(_wq_pid)}.jsonl").unlink(missing_ok=True)
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

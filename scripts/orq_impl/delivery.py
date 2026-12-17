@@ -4,9 +4,10 @@ Delivery outcomes (the _deliver state machine returns tri-state
 unannounced except on delivered):
 - busy: own pane working, own status unknown, or entry refresh raises ->
   log + "busy" BEFORE any prompt (queued/retained unannounced, attempt NOT
-  counted unless ORQ_OUTBOX_BUSY_COUNTS=1; a busy entry older than
-  OUTBOX_BUSY_DEAD_AGE_S dead-letters in drain_outbox). A refresh exception
-  inside turn_observed likewise yields no proof from the stale cache.
+  counted unless ORQ_OUTBOX_BUSY_COUNTS=1). Busy never ages out: the entry
+  retries until the pane can take the prompt; only a real failure
+  dead-letters, at OUTBOX_MAX_ATTEMPTS. A refresh exception inside
+  turn_observed likewise yields no proof from the stale cache.
 - failed: prompt-envelope-error (after the 2-attempt policy) or
   proof-timeout (clean prompt, no turn observed, no second prompt) ->
   "failed", counted with backoff; at OUTBOX_MAX_ATTEMPTS the head
@@ -15,6 +16,8 @@ unannounced except on delivered):
   delivered path; flush/drain_outbox announce only on delivered.
 Legacy deliver seams returning True/None/False normalise to
 delivered/delivered/failed via _outcome_of.
+Queued wakes whose every named family is retired are dropped with a log
+line at drain time, never prompted.
 """
 from __future__ import annotations
 
@@ -24,10 +27,11 @@ import re
 import subprocess
 import time
 
-from . import lean, paths
+from . import lean, paths, registry
 
 REPEAT = "repeat of an earlier wake; ignore if handled"
 _WAKE_ID_RE = re.compile(r"^wake-id: [0-9a-f]{12}$")
+_EVENT_NAME_RE = re.compile(r"^\[herdr event\] (\S+) ", re.MULTILINE)
 
 class DeliveryMixin:
     # -- report files --------------------------------------------------------
@@ -95,6 +99,59 @@ class DeliveryMixin:
         text = message if isinstance(message, str) else ""
         first, sep, rest = text.partition("\n")
         return rest if sep and _WAKE_ID_RE.match(first) else text
+
+    @staticmethod
+    def _wake_names(entry) -> list[str]:
+        """Families an outbox entry speaks for: announced pairs + wake headers."""
+        names: list[str] = []
+        raw = entry.get("announced") if isinstance(entry, dict) else None
+        for pair in raw if isinstance(raw, list) else []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 \
+                    and isinstance(pair[0], str) and pair[0] not in names:
+                names.append(pair[0])
+        message = entry.get("message") if isinstance(entry, dict) else ""
+        for name in _EVENT_NAME_RE.findall(DeliveryMixin._body_of(message)):
+            if name not in names:
+                names.append(name)
+        return names
+
+    def _stale_outbox_entry(self, entry, reg) -> list[str]:
+        """Names of an entry whose every family is retired; [] means keep it.
+
+        Fail-open: no names, a live/shipped family or a missing record is not
+        stale, and a registry error never drops a queued wake.
+        """
+        names = self._wake_names(entry)
+        if not names:
+            return []
+        try:
+            return names if all(self.retired_family(name, reg) for name in names) else []
+        except paths.OrqError:
+            return []
+
+    def _purge_stale_outbox(self, reg=None) -> None:
+        """Drop queued wakes for retired families (all names retired) with a log."""
+        if not self.outbox:
+            return
+        if reg is None:
+            try:
+                reg = registry.load_registry()
+            except paths.OrqError:
+                return
+        dropped: list[str] = []
+        survivors: list[dict] = []
+        for entry in self.outbox:
+            names = self._stale_outbox_entry(entry, reg)
+            if names:
+                dropped.extend(names)
+            else:
+                survivors.append(entry)
+        if not dropped:
+            return
+        self.outbox = survivors
+        self._save_outbox()
+        paths.log(f"stale queued wake dropped (family retired): "
+                  f"{','.join(sorted(set(dropped)))}", self.pane)
 
     def _dead_letter_path(self, recipient=None):
         return self.inbox_path.parent / f"wake-dead.{paths.pane_slug(recipient or self.pane)}.jsonl"
@@ -441,6 +498,7 @@ class DeliveryMixin:
             recipient = entry.get("recipient") if isinstance(entry, dict) else None
             return recipient if isinstance(recipient, str) and recipient else self.pane
 
+        self._purge_stale_outbox()
         # Per-recipient passes in order of first due entry. A recipient with
         # survivors (busy/failed, not dead-lettered) is finished for this
         # call; other recipients still process. Within a recipient, collection
@@ -499,19 +557,15 @@ class DeliveryMixin:
                 survivor_idx: list[int] = []
                 for entry, prior, index in zip(included, priors, included_idx):
                     entry["attempts"] = prior
-                    if time.time() - entry["enq_wall"] > paths.OUTBOX_BUSY_DEAD_AGE_S:
-                        self._dead_letter(entry, "busy-age")
-                        paths.log(f"outbox head dead-lettered (busy >30min): "
-                            f"{self._body_of(entry['message'])[:80]!r}", self.pane)
-                    else:
-                        entry["next"] = paths.now() + self._backoff_delay(max(1, prior))
-                        survivors.append(entry)
-                        survivor_idx.append(index)
+                    # Busy never ages out: it retries until the pane can take
+                    # the prompt; only real failures reach the attempt cap.
+                    entry["next"] = paths.now() + self._backoff_delay(max(1, prior))
+                    survivors.append(entry)
+                    survivor_idx.append(index)
                 self.outbox = [entry for _, entry in sorted(remaining + list(zip(survivor_idx, survivors)))]
                 self._save_outbox()
                 self._meter_delivery(outcome, max(priors), recipient)
-                if survivors:
-                    finished.add(recipient)
+                finished.add(recipient)
                 continue
             survivors = []
             survivor_idx = []
