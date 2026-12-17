@@ -1383,11 +1383,12 @@ def selftest() -> int:
             return str(error)
         return None
 
-    check("spawn ownership: None may spawn any role/family; angel only foreman/planner",
+    check("spawn ownership: None may spawn any role/family; angel only foreman/planner/researcher",
           spawn_refusal(None, "foreman", "ordofix") is None
           and spawn_refusal(None, "worker", "otherfam") is None
           and spawn_refusal("angel", "foreman", "ordofix") is None
           and spawn_refusal("angel", "planner", "otherfam") is None
+          and spawn_refusal("angel", "researcher", "ordofix") is None
           and spawn_refusal("angel", "worker", "ordofix") is not None
           and spawn_refusal("angel", "scout", "ordofix") is not None)
     check("spawn ownership: foreman same-family allow incl slug-2 slice both ways",
@@ -1395,24 +1396,29 @@ def selftest() -> int:
           and spawn_refusal("foreman-ordofix", "worker", "ordofix-2") is None
           and spawn_refusal("foreman-ordofix-2", "scout", "ordofix") is None
           and spawn_refusal("foreman-ordofix-2", "reviewer", "ordofix-2") is None
-          and spawn_refusal("foreman-ordofix", "planner", "ordofix") is None)
+          and spawn_refusal("foreman-ordofix", "planner", "ordofix") is None
+          and spawn_refusal("foreman-ordofix", "researcher", "ordofix") is None)
     check("spawn ownership: foreman cross-family refused",
           spawn_refusal("foreman-ordofix", "worker", "otherfam") is not None
           and spawn_refusal("foreman-ordofix-2", "worker", "otherfam-2") is not None)
     check("spawn ownership: foreman spawning foreman refused",
           spawn_refusal("foreman-ordofix", "foreman", "ordofix") is not None)
-    check("spawn ownership: worker/planner/reviewer may spawn scout same-family only",
+    check("spawn ownership: worker/planner/reviewer/researcher may spawn scout same-family only",
           all(spawn_refusal(f"{role}-ordofix", "scout", "ordofix") is None
               and spawn_refusal(f"{role}-ordofix-2", "scout", "ordofix-2") is None
               and spawn_refusal(f"{role}-ordofix", "scout", "otherfam") is not None
               and spawn_refusal(f"{role}-ordofix", "worker", "ordofix") is not None
-              for role in ("worker", "planner", "reviewer")))
+              for role in ("worker", "planner", "reviewer", "researcher")))
     check("spawn ownership: scout refused with leaf wording",
           spawn_refusal("scout-ordofix", "scout", "ordofix") is not None
           and "is a leaf role and cannot spawn agents" in
           (spawn_refusal("scout-ordofix", "scout", "ordofix") or ""))
     check("spawn ownership: unknown caller role refused",
           spawn_refusal("stranger-ordofix", "scout", "ordofix") is not None)
+    check("spawn ownership: child_re covers leaf roles incl researcher, not foreman",
+          paths.child_re("ordofix").match("researcher-ordofix") is not None
+          and paths.child_re("ordofix").match("researcher-ordofix-2") is not None
+          and paths.child_re("ordofix").match("foreman-ordofix") is None)
 
     spawn_real_globals = _cap((paths, "caller_name"), (paths, "caller_role"), (paths, "self_pane"),
                               (paths, "agent_rows"), (paths, "run"), (paths, "herdr_json"),
@@ -1873,12 +1879,13 @@ def selftest() -> int:
               and sorted(p.name for p in bbriefs.iterdir()) == before_files,
               f"rc={rc_slug} err={err_text.strip()}")
         meter_outs = []
-        for _mrole in ("planner", "worker", "foreman", "scout", "reviewer", "angel"):
+        for _mrole in ("planner", "worker", "foreman", "scout", "reviewer", "researcher", "angel"):
             _mr, _mt = _capout(lambda r=_mrole: _meter_real("facts a.py:1 b.py:2 c.py:3 measured", r))
             meter_outs.append((_mrole, "meter:" in _mt))
         check("meter is planner/worker only; foreman and other roles silent",
               meter_outs == [("planner", True), ("worker", True), ("foreman", False),
-                             ("scout", False), ("reviewer", False), ("angel", False)],
+                             ("scout", False), ("reviewer", False), ("researcher", False),
+                             ("angel", False)],
               repr(meter_outs))
     finally:
         _uncap(brief_real)

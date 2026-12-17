@@ -3,9 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const ROLES = ["angel", "foreman", "planner", "reviewer", "scout", "worker"];
-export const DENY_EDIT_ROLES = ["foreman", "planner", "reviewer", "scout"];
-export const ALLOW_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "question"];
+export const ROLES = ["angel", "foreman", "planner", "researcher", "reviewer", "scout", "worker"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 export function stripFrontmatter(text: string): string {
@@ -49,10 +47,8 @@ export function parseModel(rawInput: string) {
 	return { provider, id, level };
 }
 
-export function toolsForRole(role: string, activeTools: string[], declared?: string[]): string[] {
-	if (declared && declared.length) return declared.filter((n) => activeTools.includes(n));
-	if (DENY_EDIT_ROLES.includes(role)) return activeTools.filter((n) => n !== "edit" && n !== "write");
-	return [...ALLOW_TOOLS];
+export function toolsForRole(activeTools: string[], declared: string[]): string[] {
+	return declared.filter((n) => activeTools.includes(n));
 }
 
 export function agentsDirCandidates(): string[] {
@@ -123,7 +119,7 @@ export default function profileExtension(pi: PiLike) {
 		const role = String(roleArg ?? "").trim();
 		const fail = (msg: string) => { ctx.ui.notify(msg, "error"); return false; };
 		if (!ROLES.includes(role)) {
-			return fail(`profile: unknown role "${role}" (available: angel, foreman, planner, reviewer, scout, worker)`);
+			return fail(`profile: unknown role "${role}" (available: ${ROLES.join(", ")})`);
 		}
 		const dir = resolveAgentsDir();
 		if (!dir) return fail("profile: cannot locate agents dir");
@@ -139,11 +135,11 @@ export default function profileExtension(pi: PiLike) {
 		const m = fmLines.find((l) => /^model:\s*/.test(l));
 		if (!m) return fail(`profile: no model: line in agents/${role}.md`);
 		const t = fmLines.find((l) => /^tools:\s*/.test(l));
-		let declared: string[] | undefined;
-		if (t) {
-			const parsedTools = t.replace(/^tools:\s*/, "").split(",").map((s) => s.trim()).filter(Boolean);
-			if (parsedTools.length) declared = parsedTools;
-		}
+		if (!t) return fail(`profile: no tools: line in agents/${role}.md`);
+		const declared = t.replace(/^tools:\s*/, "").split(",").map((s) => s.trim()).filter(Boolean);
+		if (!declared.length) return fail(`profile: empty tools: line in agents/${role}.md`);
+		const usable = toolsForRole(pi.getActiveTools(), declared);
+		if (!usable.length) return fail(`profile: no usable tools in agents/${role}.md`);
 		let parsed: ReturnType<typeof parseModel>;
 		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
 		catch { return fail(`profile: bad model line in agents/${role}.md`); }
@@ -154,7 +150,7 @@ export default function profileExtension(pi: PiLike) {
 			if (!ok) return fail(`profile: model unavailable ${parsed.provider}/${parsed.id}`);
 			pi.setThinkingLevel(parsed.level);
 		}
-		pi.setActiveTools(toolsForRole(role, pi.getActiveTools(), declared));
+		pi.setActiveTools(usable);
 		activeRole = role;
 		activeBody = stripFrontmatter(text);
 		ctx.ui.setStatus("profile", `profile: ${role}`);
@@ -180,7 +176,7 @@ export default function profileExtension(pi: PiLike) {
 		handler: async (args: string, ctx: CtxLike) => {
 			const arg = String(args ?? "").trim();
 			if (!arg) {
-				ctx.ui.notify(`profile: active ${activeRole ?? "none"}; available: angel, foreman, planner, reviewer, scout, worker`, "info");
+				ctx.ui.notify(`profile: active ${activeRole ?? "none"}; available: ${ROLES.join(", ")}`, "info");
 				return;
 			}
 			// keepModel is session_start-only (argv --model override); /profile always applies the pin.

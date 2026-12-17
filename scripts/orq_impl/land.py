@@ -109,7 +109,7 @@ def _default_retire(slug):
 
 def _default_busy(slug):
     """Live working/blocked agent names for slug's family (lifecycle busy predicate)."""
-    pattern = re.compile(rf"^(foreman|planner|worker|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+    pattern = re.compile(rf"^(?:{'|'.join(paths.ROLES)})-{re.escape(slug)}(-\d+)?$")
     rows = paths.agent_rows(paths.self_ws() or None)
     return [row["name"] for row in rows
             if pattern.match(row["name"]) and row.get("agent_status") in ("working", "blocked")]

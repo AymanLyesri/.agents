@@ -63,12 +63,12 @@ BRIEFS = TMP / "briefs"
 REVIEWS = TMP / "review"
 STATE = TMP / "tasks.json"
 SOCKET_PATH = Path(os.environ.get("HERDR_SOCKET_PATH") or Path.home() / ".config/herdr/herdr.sock")
-ROLES = ("foreman", "planner", "worker", "reviewer", "scout")
-# The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout}.
+ROLES = ("foreman", "planner", "worker", "reviewer", "scout", "researcher")
+# The family is two levels: Angel -> foreman -> {planner, worker, reviewer, scout, researcher}.
 # What a role may spawn comes from the `subagents:` line in agents/<role>.md;
 # `orq spawn` refuses anything else. The agent name carries the role.
 SPAWNERS = ("angel", "foreman")
-LEAF_ROLES = ("planner", "worker", "reviewer", "scout")
+LEAF_ROLES = ("planner", "worker", "reviewer", "scout", "researcher")
 SLUG_RE = re.compile(r"^[a-z0-9]{4,16}(v\d+)?(-\d+)?$")
 
 # Tier-1 status contract: only these backend statuses pass through verbatim;
@@ -678,7 +678,7 @@ def read_allow(pane: str) -> list[str]:
 
 
 def child_re(slug: str) -> re.Pattern:
-    return re.compile(rf"^(worker|planner|reviewer|scout)-{re.escape(slug)}(-\d+)?$")
+    return re.compile(rf"^(?:{'|'.join(LEAF_ROLES)})-{re.escape(slug)}(-\d+)?$")
 
 
 def iso() -> str:
