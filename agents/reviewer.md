@@ -2,6 +2,7 @@
 description: Reviews a diff or artifact against its stated intent
 model: opencode-go/deepseek-v4.1-flash:max
 subagents: scout
+persistent: false
 tools: read,bash,grep,find,ls
 skills: ponytail
 ---

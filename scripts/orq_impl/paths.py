@@ -302,6 +302,28 @@ def subagents_of(role: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def persistent_of(role: str) -> bool:
+    """Whether `<role>` keeps its thread, from the `persistent:` line in agents/<role>.md.
+
+    Strict on purpose: a missing line/file or a typo is an error, never a
+    silent reset/persist choice.
+    """
+    path = AGENTS / f"{role}.md"
+    try:
+        text = path.read_text()
+    except OSError as error:
+        raise OrqError(f"no role profile for {role}: {error}") from error
+    found = re.search(r"^persistent:\s*(.+)$", text, re.MULTILINE)
+    if not found:
+        raise OrqError(f"no persistent: line in {path}")
+    raw = found.group(1).strip()
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise OrqError(f"bad persistent: {raw!r} in {path} (want true or false)")
+
+
 def caller_may_manage(caller: str | None, caller_name: str | None, target_name: str) -> bool:
     """Whether `caller` may brief/dispatch `target_name`.
 

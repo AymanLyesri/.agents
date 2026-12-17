@@ -82,6 +82,16 @@ const EXPECTED_TOOLS: Record<string, string[]> = {
 	worker: ["read", "bash", "edit", "write", "grep", "find", "ls"],
 };
 const AVAILABLE = "angel, foreman, planner, researcher, reviewer, scout, worker";
+// persistent: is read by Python paths.persistent_of (strict), ignored by profile.ts.
+const EXPECTED_PERSISTENT: Record<string, string> = {
+	angel: "persistent: false",
+	foreman: "persistent: true",
+	planner: "persistent: false",
+	researcher: "persistent: false",
+	reviewer: "persistent: false",
+	scout: "persistent: false",
+	worker: "persistent: true",
+};
 
 describe("helpers", () => {
 	test("constants pinned", () => {
@@ -472,6 +482,9 @@ describe("(f) real profiles", () => {
 	});
 	test("every role declares skills: ponytail", () => {
 		for (const role of ROLES) expect(frontmatterLine(role, "skills")).toBe("skills: ponytail");
+	});
+	test("every role declares persistent: true only for foreman/worker", () => {
+		for (const role of ROLES) expect(frontmatterLine(role, "persistent")).toBe(EXPECTED_PERSISTENT[role]);
 	});
 	test("real worker prompt appends the ponytail body after the worker body", async () => {
 		const h = makeHarness({});

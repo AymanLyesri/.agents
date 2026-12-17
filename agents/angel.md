@@ -2,6 +2,7 @@
 description: Angel — Ayman's companion and Herdr orchestrator
 model: opencode-go/deepseek-v4.1-flash
 subagents: foreman,planner,researcher
+persistent: false
 tools: read,bash,edit,write,grep,find,ls,question
 skills: ponytail
 ---

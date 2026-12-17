@@ -1981,7 +1981,8 @@ def selftest() -> int:
               and paths.read_allow("w9:pSibling") == ["w9:pStay"]
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker"
-              and reg.get("agents", {}).get("worker-ordofix", {}).get("sid") == "stub-sid",
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("sid") == "stub-sid"
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("prompted_sid", "missing") is None,
               f"rc={rc_spawn_ok} out={out_text.strip()!r} reg={reg}")
         _start_cmds = [c for c in sstate["run"] if c[:3] == ["herdr", "agent", "start"]]
         check("cleanstart: fresh spawn generates sid once, pi argv with no initial message",
@@ -2584,7 +2585,9 @@ def selftest() -> int:
               and "--model" not in _fresh_argv and "--thinking" not in _fresh_argv
               and "old session deleted: old-sid" in _fresh_out
               and [d.get("id") for d in fresh_deleted] == ["old-sid"]
-              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("sid") == "new-sid",
+              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("sid") == "new-sid"
+              and "prompted_sid" in _fresh_reg["ordofix"]["agents"]["worker-ordofix"]
+              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"]["prompted_sid"] is None,
               f"rc={_fresh_rc} argv={_fresh_argv} out={_fresh_out.strip()!r} reg={_fresh_reg}")
     finally:
         _uncap(fresh_real)
@@ -7720,6 +7723,239 @@ def selftest() -> int:
             _wq_w.inbox_path.unlink(missing_ok=True)
             _wq_w.meter_path.unlink(missing_ok=True)
             (paths.TMP / f"wake-dead.{paths.pane_slug(_wq_pid)}.jsonl").unlink(missing_ok=True)
+
+    # 51. persist: strict `persistent:` profile field, registry prompted_sid marker
+    #     and the shared reset helper (fresh / spawn-exists / dispatch).
+    persist_expected = {"foreman": True, "worker": True, "angel": False, "planner": False,
+                        "researcher": False, "reviewer": False, "scout": False}
+    persist_got, persist_errs = {}, {}
+    for role in persist_expected:
+        try:
+            persist_got[role] = paths.persistent_of(role)
+        except paths.OrqError as error:
+            persist_errs[role] = str(error)
+    check("persist (a): real profiles map persistent true for foreman/worker, false for the other five",
+          persist_got == persist_expected and not persist_errs,
+          f"got={persist_got} errs={persist_errs}")
+
+    persist_dir = paths.TMP / "selftest-persist-agents"
+    persist_real_agents = _cap((paths, "AGENTS"))
+    try:
+        persist_dir.mkdir(parents=True, exist_ok=True)
+        (persist_dir / "good.md").write_text("---\nmodel: p/m\npersistent: true\n---\n")
+        (persist_dir / "noline.md").write_text("---\nmodel: p/m\n---\n")
+        (persist_dir / "bad.md").write_text("---\npersistent: maybe\n---\n")
+        paths.AGENTS = persist_dir
+
+        def persist_error(role):
+            try:
+                paths.persistent_of(role)
+                return ""
+            except paths.OrqError as error:
+                return str(error)
+
+        persist_missing_file = persist_error("ghost")
+        persist_missing_line = persist_error("noline")
+        persist_bad = persist_error("bad")
+        persist_good = paths.persistent_of("good")
+    finally:
+        _uncap(persist_real_agents)
+    check("persist (a): missing file/line and bad value raise, true parses",
+          persist_good is True
+          and "no role profile for ghost" in persist_missing_file
+          and "no persistent: line in" in persist_missing_line
+          and "bad persistent: 'maybe'" in persist_bad and "want true or false" in persist_bad,
+          f"missing_file={persist_missing_file!r} missing_line={persist_missing_line!r} bad={persist_bad!r}")
+
+    p_briefs = paths.TMP / "selftest-persist-briefs"
+    p_briefs.mkdir(parents=True, exist_ok=True)
+    for p_role in ("planner", "worker"):
+        (p_briefs / f"{p_role}-pordofix.md").write_text("brief\n")
+    pstate: dict = {}
+
+    def p_setup(rows, reg, prompt_rc=0, flip=True):
+        pstate.clear()
+        pstate.update(rows=[dict(r) for r in rows], reg=reg, starts=[], deleted=[],
+                      sids=[], run=[], prompt_rc=prompt_rc, flip=flip)
+
+    def p_effect(cmd):
+        if cmd[:3] == ["herdr", "agent", "prompt"] and pstate["flip"]:
+            for row in pstate["rows"]:
+                row["agent_status"] = "working"
+
+    def p_herdr(*a, **k):
+        pstate["starts"].append(list(a))
+        if "--session-id" in a:
+            for row in pstate["rows"]:
+                row["agent_session"] = {"value": a[list(a).index("--session-id") + 1]}
+        return {"result": {"agent": {"name": "stub"}}}
+
+    def p_sid():
+        sid = f"new-sid-{len(pstate['sids']) + 1}"
+        pstate["sids"].append(sid)
+        return sid
+
+    def p_delete(session):
+        pstate["deleted"].append(session.get("id"))
+        return True
+
+    def p_registry_update(mutate):
+        return mutate(pstate["reg"])
+
+    def p_prompts():
+        return [c for c in pstate["run"] if c[:3] == ["herdr", "agent", "prompt"]]
+
+    p_run = _fake_run(lambda: pstate["run"], stdout="{}", stderr="prompt boom",
+                      rc=lambda cmd: pstate["prompt_rc"] if cmd[:3] == ["herdr", "agent", "prompt"] else 0,
+                      effect=p_effect)
+    persist_real = _cap((paths, "BRIEFS"), (paths, "caller_role"), (paths, "self_ws"),
+                        (paths, "self_pane"), (paths, "agent_rows"), (paths, "run"),
+                        (paths, "herdr_json"), (paths, "delete_session"), (paths, "require_pane"),
+                        (paths, "caller_name"), (paths, "register_chain_dispatch"),
+                        (registry, "load_registry"), (registry, "registry_update"),
+                        (spawn, "new_sid"), (spawn, "ensure_watcher"), (time, "sleep"))
+    try:
+        _set([(paths, "BRIEFS", p_briefs), (paths, "caller_role", lambda: None),
+              (paths, "caller_name", lambda: None), (paths, "self_ws", lambda: ""),
+              (paths, "self_pane", lambda: "w9:pSelf"),
+              (paths, "agent_rows", lambda *a, **k: [dict(r) for r in pstate["rows"]]),
+              (paths, "run", p_run), (paths, "herdr_json", p_herdr),
+              (paths, "delete_session", p_delete), (paths, "require_pane", lambda: "w9:pOwn"),
+              (paths, "register_chain_dispatch", lambda *a, **k: None),
+              (registry, "load_registry", lambda: pstate["reg"]),
+              (registry, "registry_update", p_registry_update),
+              (spawn, "new_sid", p_sid), (spawn, "ensure_watcher", lambda pane: "watcher stub"),
+              (time, "sleep", lambda *_a, **_k: None)])
+
+        # (b) first prompt on a fresh marker: no reset, one prompt, marker set.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
+                {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
+                    "role": "planner", "sid": "sid-old", "prompted_sid": None}}}})
+        pb_rc, _pb_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        pb_entry = pstate["reg"]["pordofix"]["agents"]["planner-pordofix"]
+        check("persist (b): marker None -> no reset start, one prompt, marker becomes sid",
+              pb_rc == 0 and pstate["starts"] == [] and len(p_prompts()) == 1
+              and pb_entry.get("prompted_sid") == "sid-old",
+              f"rc={pb_rc} starts={pstate['starts']} prompts={len(p_prompts())} entry={pb_entry}")
+
+        # (c) reuse of an already-prompted sid: reset, then prompt, then new marker.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
+                {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}})
+        pc_rc, pc_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        pc_start = pstate["starts"][0] if pstate["starts"] else []
+        pc_entry = pstate["reg"]["pordofix"]["agents"]["planner-pordofix"]
+        check("persist (c): reuse resets same pane/new sid, deletes old, then prompts, marks new sid",
+              pc_rc == 0 and len(pstate["starts"]) == 1 and len(p_prompts()) == 1
+              and pc_start[pc_start.index("--pane") + 1] == "w9:pP"
+              and pc_start[pc_start.index("--session-id") + 1] == "new-sid-1"
+              and pc_start[pc_start.index("--profile") + 1] == "planner"
+              and pstate["deleted"] == ["sid-old"]
+              and pc_entry.get("sid") == "new-sid-1" and pc_entry.get("prompted_sid") == "new-sid-1"
+              and "reset planner-pordofix -> new session, pane w9:pP" in pc_out,
+              f"rc={pc_rc} start={pc_start} prompts={len(p_prompts())} deleted={pstate['deleted']} entry={pc_entry}")
+
+        # (d) prompt failure after a reset: marker stays None, retry does not reset again.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
+                {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}},
+                prompt_rc=1, flip=False)
+        pd_fail_rc, _pd_fail_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        pd_after_fail = dict(pstate["reg"]["pordofix"]["agents"]["planner-pordofix"])
+        pstate["prompt_rc"], pstate["flip"] = 0, True
+        pd_retry_rc, _pd_retry_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        pd_entry = pstate["reg"]["pordofix"]["agents"]["planner-pordofix"]
+        check("persist (d): prompt failure after reset leaves marker None; retry sends no second start",
+              pd_fail_rc == 1 and pd_after_fail.get("prompted_sid") is None
+              and pd_retry_rc == 0 and len(pstate["starts"]) == 1 and len(p_prompts()) == 2
+              and pd_entry.get("prompted_sid") == "new-sid-1",
+              f"rc1={pd_fail_rc} after_fail={pd_after_fail} rc2={pd_retry_rc} "
+              f"starts={len(pstate['starts'])} entry={pd_entry}")
+
+        # (e) spawn-exists reset then dispatch: exactly one start across both.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
+                {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}})
+        pe_rc, pe_out = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(
+            role="planner", slug="pordofix", dry_run=False, no_scope=None, model=None)))
+        pe_entry = dict(pstate["reg"]["pordofix"]["agents"]["planner-pordofix"])
+        pe_disp_rc, _pe_disp_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        check("persist (e): spawn-exists reset then dispatch does not reset twice (one start total)",
+              pe_rc == 0 and "watcher stub" in pe_out and pe_entry.get("prompted_sid") is None
+              and pe_disp_rc == 0 and len(pstate["starts"]) == 1 and len(p_prompts()) == 1,
+              f"rc={pe_rc} rc2={pe_disp_rc} starts={len(pstate['starts'])} "
+              f"prompts={len(p_prompts())} entry={pe_entry}")
+
+        # (f) spawn-exists dry-run: would reset line, zero start/sid/run.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")], {})
+        pf_rc, pf_out = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(
+            role="planner", slug="pordofix", dry_run=True, no_scope=None, model=None)))
+        check("persist (f): spawn-exists dry-run prints would reset, zero start/sid/run",
+              pf_rc == 0 and "would reset: planner-pordofix pane=w9:pP" in pf_out
+              and pstate["starts"] == [] and pstate["sids"] == [] and pstate["run"] == [],
+              f"rc={pf_rc} out={pf_out!r} starts={pstate['starts']} sids={pstate['sids']} run={pstate['run']}")
+
+        # (g) persistent worker: dispatch never resets, spawn-exists prints exists.
+        p_setup([_row("worker-pordofix", "w9:pW", "sid-w")],
+                {"pordofix": {"stage": "working", "agents": {"worker-pordofix": {
+                    "role": "worker", "sid": "sid-w", "prompted_sid": "sid-w"}}}})
+        pg_rc, _pg_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="worker", slug="pordofix")))
+        pg_entry = pstate["reg"]["pordofix"]["agents"]["worker-pordofix"]
+        pg_spawn_rc, pg_spawn_out = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(
+            role="worker", slug="pordofix", dry_run=False, no_scope=None, model=None)))
+        check("persist (g): persistent worker dispatch sends zero reset starts; spawn-exists prints exists unchanged",
+              pg_rc == 0 and pstate["starts"] == [] and len(p_prompts()) == 1
+              and pg_entry.get("prompted_sid") == "sid-w"
+              and pg_spawn_rc == 0 and "exists: worker-pordofix" in pg_spawn_out
+              and pstate["starts"] == [] and pstate["sids"] == [],
+              f"rc={pg_rc} entry={pg_entry} rc2={pg_spawn_rc} out2={pg_spawn_out.strip()!r}")
+
+        # (h) working keeps exit 4; blocked non-persistent refuses with exit 1.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old", "working")], {"pordofix": {"stage": "working"}})
+        ph_rc, _ph_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old", "blocked")], {"pordofix": {"stage": "working"}})
+        ph_blocked_rc, ph_blocked_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        check("persist (h): working still exits 4; blocked non-persistent refuses exit 1, no prompt/start",
+              ph_rc == 4 and ph_blocked_rc == 1
+              and "refusing: planner-pordofix is blocked; reset it between briefs, not during one" in ph_blocked_out
+              and p_prompts() == [] and pstate["starts"] == [],
+              f"rc={ph_rc} rc_blocked={ph_blocked_rc} out={ph_blocked_out.strip()!r}")
+
+        # (i) D3: the marker write is warning-only. The reset's registry write
+        #     succeeds, the prompted_sid write raises: the delivered prompt still
+        #     returns 0 and a retry does not reset a second time.
+        p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
+                {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}})
+        p_reg_calls = {"n": 0}
+
+        def p_marker_fails(mutate):
+            p_reg_calls["n"] += 1
+            if p_reg_calls["n"] >= 2:
+                raise paths.OrqError("stubbed marker write boom")
+            return mutate(pstate["reg"])
+
+        _marker_saved = _set([(registry, "registry_update", p_marker_fails)])
+        try:
+            pi_rc, _pi_out, pi_err = _capboth(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        finally:
+            _uncap(_marker_saved)
+        pi_prompts_first = len(p_prompts())
+        pi_entry_after = dict(pstate["reg"]["pordofix"]["agents"]["planner-pordofix"])
+        pstate["rows"][0]["agent_status"] = "idle"
+        pi_retry_rc, _pi_retry_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
+        check("persist (i): failed marker write warns only: rc 0, one prompt, marker unset, retry starts no second reset",
+              pi_rc == 0 and pi_prompts_first == 1
+              and pi_entry_after.get("prompted_sid") is None
+              and "warning: registry prompted_sid update failed for planner-pordofix: stubbed marker write boom" in pi_err
+              and pi_retry_rc == 0 and len(p_prompts()) == 2
+              and len(pstate["starts"]) == 1,
+              f"rc={pi_rc} prompts_first={pi_prompts_first} err={pi_err.strip()!r} "
+              f"entry={pi_entry_after} retry_rc={pi_retry_rc} starts={len(pstate['starts'])}")
+    finally:
+        _uncap(persist_real)
+        shutil.rmtree(p_briefs, ignore_errors=True)
+        shutil.rmtree(persist_dir, ignore_errors=True)
 
     _uncap(_real_paths)
     shutil.rmtree(_iso_tmp, ignore_errors=True)

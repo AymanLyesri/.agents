@@ -2,6 +2,7 @@
 description: Plans before implementation; returns decisions, not code
 model: opencode-go/deepseek-v4.1-flash:max
 subagents: scout
+persistent: false
 tools: read,bash,grep,find,ls
 skills: ponytail
 ---
