@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROLES = ["angel", "foreman", "planner", "researcher", "reviewer", "scout", "worker"];
@@ -49,6 +49,291 @@ export function parseModel(rawInput: string) {
 
 export function toolsForRole(activeTools: string[], declared: string[]): string[] {
 	return declared.filter((n) => activeTools.includes(n));
+}
+
+// Mirrors paths.py _tree_key/OUT: ORDO_PI_TMP is an exact root, else a per-tree
+// dir keyed by herdr workspace (pane prefix as fallback, then unscoped).
+export function outDir(env: Record<string, string | undefined> = process.env): string {
+	const tmp = env.ORDO_PI_TMP;
+	if (tmp) return join(tmp.startsWith("~/") ? join(homedir(), tmp.slice(2)) : tmp, "out");
+	let ws = (env.HERDR_WORKSPACE_ID ?? "").trim();
+	if (!ws) {
+		const pane = (env.HERDR_PANE_ID ?? "").trim();
+		if (pane.includes(":")) ws = pane.split(":")[0];
+	}
+	const key = ws.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "") || "unscoped";
+	return `/tmp/opencode/ordopi-state/trees/${key}/out`;
+}
+
+// Agent name from pi argv (`--name <role>-<slug>`); a fallback glob keeps a
+// hand-run profile confined to its own role's report names.
+export function agentNameFromArgv(argv: string[] = process.argv, role: string): string {
+	let name: string | undefined;
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--name" && i + 1 < argv.length) { name = argv[i + 1]; break; }
+		if (arg.startsWith("--name=")) { name = arg.slice("--name=".length); break; }
+	}
+	const escaped = role.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	// A name must be a plain slug (no glob metacharacters) and carry this role's prefix.
+	if (name !== undefined && /^[A-Za-z0-9._-]+$/.test(name) && new RegExp(`^${escaped}-.+`).test(name)) return name;
+	return `${role}-*`;
+}
+
+export function expandWrites(globs: string[], out: string, name: string): string[] {
+	return globs.map((g) => g.split("$OUT").join(out).split("$NAME").join(name));
+}
+
+// Anchored, case-sensitive. `**` crosses `/`, `*` does not; every other
+// character is literal (no ?, [] or {} classes).
+export function globMatch(glob: string, absPath: string): boolean {
+	let pattern = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i];
+		if (c === "*") {
+			if (glob[i + 1] === "*") { pattern += ".*"; i++; }
+			else pattern += "[^/]*";
+		} else pattern += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
+	return new RegExp(`^${pattern}$`).test(absPath);
+}
+
+type ShellTok = { op: boolean; value: string; fd?: boolean };
+
+function skipHeredoc(src: string, i: number, delim: string, stripTabs: boolean): number {
+	while (i < src.length) {
+		let end = src.indexOf("\n", i);
+		if (end < 0) end = src.length;
+		let line = src.slice(i, end);
+		if (line.endsWith("\r")) line = line.slice(0, -1);
+		i = end < src.length ? end + 1 : end;
+		if ((stripTabs ? line.replace(/^\t+/, "") : line) === delim) break;
+	}
+	return i;
+}
+
+// Small shell lexer: words (quotes removed, escapes applied) and operators.
+// Heredoc bodies are skipped as data, so a report quoting `rm -rf /` passes.
+function lexShell(src: string): ShellTok[] {
+	const toks: ShellTok[] = [];
+	let word = "";
+	let inWord = false;
+	let touching = false; // last consumed char was word content with no gap since
+	const pending: { delim: string; stripTabs: boolean }[] = [];
+	let expectDelim: { stripTabs: boolean } | null = null;
+	const pushWord = () => {
+		if (!inWord) return;
+		if (expectDelim) { pending.push({ delim: word, stripTabs: expectDelim.stripTabs }); expectDelim = null; }
+		toks.push({ op: false, value: word });
+		word = "";
+		inWord = false;
+	};
+	const pushOp = (op: string) => { pushWord(); toks.push({ op: true, value: op }); };
+	// Digits touching a redirect are an fd prefix (`2>&1`), never an operand.
+	const pushRedirect = (op: string) => {
+		pushOp(op);
+		const prev = toks[toks.length - 2];
+		if (touching && prev && !prev.op && /^\d+$/.test(prev.value)) prev.fd = true;
+		touching = false;
+	};
+	let i = 0;
+	while (i < src.length) {
+		const c = src[i];
+		if (c === "#" && !inWord) {
+			while (i < src.length && src[i] !== "\n") i++;
+			continue;
+		}
+		if (c === " " || c === "\t") { pushWord(); touching = false; i++; continue; }
+		if (c === "\n") {
+			pushOp("\n");
+			touching = false;
+			i++;
+			for (const h of pending) i = skipHeredoc(src, i, h.delim, h.stripTabs);
+			pending.length = 0;
+			continue;
+		}
+		if (c === "'" || c === '"') {
+			inWord = true;
+			touching = true;
+			i++;
+			while (i < src.length && src[i] !== c) {
+				if (c === '"' && src[i] === "\\" && i + 1 < src.length && '"\\$`'.includes(src[i + 1])) { word += src[i + 1]; i += 2; }
+				else { word += src[i]; i++; }
+			}
+			i++;
+			continue;
+		}
+		if (c === "\\") {
+			inWord = true;
+			touching = true;
+			if (i + 1 < src.length) { if (src[i + 1] !== "\n") word += src[i + 1]; i += 2; }
+			else i++;
+			continue;
+		}
+		// `[[ ... ]]` is one word: `>`/`<<` inside a test are comparisons, not redirects.
+		if (src.startsWith("[[", i)) {
+			const close = src.indexOf("]]", i + 2);
+			const j = close < 0 ? src.length : close + 2;
+			word += src.slice(i, j);
+			inWord = true;
+			touching = true;
+			i = j;
+			continue;
+		}
+		// Arithmetic ($((...)) expansion or ((...)) command): one word chunk, so
+		// operators like << or > inside are data, not shell syntax.
+		if ((c === "$" && src.startsWith("$((", i)) || src.startsWith("((", i)) {
+			let depth = 0;
+			let j = c === "$" ? i + 1 : i;
+			while (j < src.length) {
+				if (src[j] === "(") depth++;
+				else if (src[j] === ")") { depth--; if (depth === 0) { j++; break; } }
+				j++;
+			}
+			word += src.slice(i, j);
+			inWord = true;
+			touching = true;
+			i = j;
+			continue;
+		}
+		if (src.startsWith("<<<", i)) { pushRedirect("<<<"); i += 3; continue; }
+		if (src.startsWith("<<", i)) {
+			pushRedirect("<<");
+			i += 2;
+			const stripTabs = src[i] === "-";
+			if (stripTabs) i++;
+			expectDelim = { stripTabs };
+			continue;
+		}
+		if (src.startsWith("&>>", i)) { pushRedirect("&>>"); i += 3; continue; }
+		const two = src.slice(i, i + 2);
+		if (["&&", "||"].includes(two)) { pushOp(two); touching = false; i += 2; continue; }
+		if ([">>", ">|", "&>", ">&"].includes(two)) { pushRedirect(two); i += 2; continue; }
+		if (c === ">" || c === "<") { pushRedirect(c); i++; continue; }
+		if (";|()&".includes(c)) { pushOp(c); touching = false; i++; continue; }
+		inWord = true;
+		touching = true;
+		word += c;
+		i++;
+	}
+	pushWord();
+	return toks;
+}
+
+function checkTarget(word: string, cwd: string, globs: string[]): string | undefined {
+	if (/[$`*?[{~]/.test(word)) return `unresolved target ${word}`;
+	const resolved = resolve(cwd, word);
+	return globs.some((g) => globMatch(g, resolved)) ? undefined : `write to ${resolved}`;
+}
+
+const REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<", "<<", "<<<"]);
+const STDOUT_TARGETS = ["/dev/null", "/dev/stdout", "/dev/stderr"];
+
+function segmentViolation(seg: ShellTok[], globs: string[], cwd: string): string | undefined {
+	const plain: string[] = [];
+	for (let i = 0; i < seg.length; i++) {
+		const t = seg[i];
+		if (!t.op) {
+			// A numeric fd prefix that touches its redirect (`2>&1`) is not an operand.
+			const after = seg[i + 1];
+			if (t.fd && after && after.op && REDIRECTS.has(after.value)) continue;
+			plain.push(t.value);
+			continue;
+		}
+		if (!REDIRECTS.has(t.value)) continue;
+		const next = seg[i + 1];
+		if (t.value === "<" || t.value === "<<" || t.value === "<<<") { if (next) i++; continue; }
+		if (!next || next.op) return "redirect with unresolved target";
+		if (t.value === ">&" && /^(\d+|-)$/.test(next.value)) { i++; continue; }
+		if (STDOUT_TARGETS.includes(next.value)) { i++; continue; }
+		const v = checkTarget(next.value, cwd, globs);
+		if (v) return v;
+		i++;
+	}
+	let k = 0;
+	while (k < plain.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(plain[k])) k++;
+	if (!plain[k]) return undefined;
+	const cmd = basename(plain[k]);
+	const args = plain.slice(k + 1);
+	const operands = args.filter((a) => !a.startsWith("-"));
+	const checkAll = (words: string[]) => {
+		for (const w of words) { const v = checkTarget(w, cwd, globs); if (v) return v; }
+		return undefined;
+	};
+	switch (cmd) {
+		case "tee":
+		case "rm":
+			return checkAll(operands);
+		case "mv":
+		case "cp": {
+			// -t DIR / --target-directory[=]DIR: the destination, never an operand.
+			let targetDir: string | undefined;
+			const rest: string[] = [];
+			for (let j = 0; j < args.length; j++) {
+				const a = args[j];
+				if (a === "--target-directory") { targetDir = args[j + 1]; j++; continue; }
+				if (a.startsWith("--target-directory=")) { targetDir = a.slice("--target-directory=".length); continue; }
+				if (a.startsWith("-") && !a.startsWith("--") && a !== "-") {
+					// Short cluster: `t` takes the remainder or the next arg (`-tDIR`, `-ft DIR`).
+					for (let k = 1; k < a.length; k++) {
+						if (a[k] !== "t") continue;
+						const remainder = a.slice(k + 1);
+						if (remainder) targetDir = remainder;
+						else { targetDir = args[j + 1]; j++; }
+						break;
+					}
+					continue;
+				}
+				if (a.startsWith("-")) continue;
+				rest.push(a);
+			}
+			if (targetDir !== undefined) {
+				const dests = rest.length ? rest.map((s) => join(targetDir!, basename(s))) : [targetDir];
+				for (const d of dests) { const v = checkTarget(d, cwd, globs); if (v) return v; }
+				return cmd === "mv" ? checkAll(rest) : undefined;
+			}
+			if (cmd === "mv") return rest.length >= 2 ? checkAll(rest) : undefined;
+			return rest.length >= 2 ? checkTarget(rest[rest.length - 1], cwd, globs) : undefined;
+		}
+		case "truncate": {
+			const rest: string[] = [];
+			for (let j = 0; j < args.length; j++) {
+				const a = args[j];
+				if (a.startsWith("-")) {
+					if (["-s", "--size", "-r", "--reference"].includes(a)) j++;
+					continue;
+				}
+				rest.push(a);
+			}
+			return checkAll(rest);
+		}
+		case "dd":
+			for (const a of args) if (/^of=.+/.test(a)) { const v = checkTarget(a.slice(3), cwd, globs); if (v) return v; }
+			return undefined;
+		case "sed":
+			return args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place")) ? "sed -i" : undefined;
+		default:
+			return undefined;
+	}
+}
+
+// Static lexical guardrail (not a sandbox): checks write indicators and
+// redirect targets; wrappers like bash -c and interpreters are not followed.
+export function bashWriteViolation(command: string, globs: string[], cwd: string): string | undefined {
+	const segments: ShellTok[][] = [];
+	let cur: ShellTok[] = [];
+	for (const t of lexShell(command)) {
+		if (t.op && [";", "&&", "||", "|", "(", ")", "\n", "&"].includes(t.value)) {
+			if (cur.length) segments.push(cur);
+			cur = [];
+		} else cur.push(t);
+	}
+	if (cur.length) segments.push(cur);
+	for (const seg of segments) {
+		const v = segmentViolation(seg, globs, cwd);
+		if (v) return v;
+	}
+	return undefined;
 }
 
 // Explicit -e/--extension arguments naming an extensions/profile.ts, as realpaths.
@@ -151,6 +436,7 @@ export default function profileExtension(pi: PiLike) {
 	const explicit = explicitProfileExtensions();
 	if (explicit.length && !explicit.includes(self)) return { applyProfile: async () => false };
 	let activeRole: string | undefined;
+	let activeWrites: string[] | undefined;
 	let activeBody = "";
 
 	async function applyProfile(roleArg: string, ctx: CtxLike, keepModel: boolean): Promise<boolean> {
@@ -202,6 +488,14 @@ export default function profileExtension(pi: PiLike) {
 		let parsed: ReturnType<typeof parseModel>;
 		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
 		catch { return fail(`profile: bad model line in agents/${role}.md`); }
+		// writes: optional comma-separated globs ($OUT/$NAME); absent = unrestricted.
+		const w = fmLines.find((l) => /^writes:\s*/.test(l));
+		let writes: string[] | undefined;
+		if (w !== undefined) {
+			const raw = w.replace(/^writes:\s*/, "").split(",").map((g) => g.trim()).filter(Boolean);
+			if (!raw.length) return fail(`profile: empty writes: line in agents/${role}.md`);
+			writes = expandWrites(raw, outDir(), agentNameFromArgv(process.argv, role));
+		}
 		if (!keepModel) {
 			const model = ctx.modelRegistry.find(parsed.provider, parsed.id);
 			if (!model) return fail(`profile: model not found ${parsed.provider}/${parsed.id}`);
@@ -211,6 +505,7 @@ export default function profileExtension(pi: PiLike) {
 		}
 		pi.setActiveTools(usable);
 		activeRole = role;
+		activeWrites = writes;
 		activeBody = [stripFrontmatter(text), ...skillBodies].filter(Boolean).join("\n\n");
 		ctx.ui.setStatus("profile", `profile: ${role}`);
 		return true;
@@ -228,6 +523,33 @@ export default function profileExtension(pi: PiLike) {
 	pi.on("before_agent_start", (event: any) => {
 		if (!activeRole) return undefined;
 		return { systemPrompt: event.systemPrompt + "\n\n" + activeBody };
+	});
+
+	// One hook for the writes: allow-list: write/edit targets plus a static
+	// lexical bash write guard. A guardrail, not a sandbox.
+	pi.on("tool_call", (event: any, ctx: CtxLike) => {
+		try {
+			if (!activeRole || activeWrites === undefined) return undefined;
+			const role = activeRole;
+			const globs = activeWrites;
+			const deny = (tool: string, target: string) => ({
+				block: true,
+				reason: `writes: ${role} may only write ${globs.join(", ")}; blocked ${tool} ${target}`,
+			});
+			const cwd = ctx.cwd ?? process.cwd();
+			const toolName = String(event?.toolName ?? "");
+			if (toolName === "write" || toolName === "edit") {
+				const raw = event?.input?.path;
+				if (typeof raw !== "string" || !raw) return deny(toolName, "<missing path>");
+				const target = resolve(cwd, raw.startsWith("@") ? raw.slice(1) : raw);
+				return globs.some((g) => globMatch(g, target)) ? undefined : deny(toolName, target);
+			}
+			if (toolName === "bash") {
+				const v = bashWriteViolation(String(event?.input?.command ?? ""), globs, cwd);
+				if (v) return { block: true, reason: `writes: ${role} may only write ${globs.join(", ")}; blocked bash write (${v})` };
+			}
+			return undefined;
+		} catch { return undefined; }
 	});
 
 	pi.registerCommand("profile", {

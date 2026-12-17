@@ -3,7 +3,7 @@
 Ordo is a Herdr orchestration procedure for coding agents. Angel orchestrates;
 a foreman runs one task family with planner, worker, reviewer and scout panes
 under it. Children are real Herdr panes with registry records, not in-session
-subagents. Research work is the scout role; there is no separate "researcher".
+subagents.
 
 ## One family
 
@@ -57,4 +57,4 @@ python3 scripts/orq.py land my-task --commit <ref>
 
 - `SKILL.md` - core procedure for every role.
 - `ORCHESTRATION.md` - the orchestrator half (Angel and foreman).
-- `agents/` - role profiles: angel, foreman, planner, reviewer, scout, worker.
+- `agents/` - role profiles, one `.md` per role.

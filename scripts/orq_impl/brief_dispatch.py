@@ -17,6 +17,7 @@ from . import paths, registry, spawn
 # report templates live in agents/*.md profiles. Injected
 # text carries only the dynamic report path/header/log rule below; keeping
 # that profile text there is the ordoprofile dependency.
+REFS_RE = re.compile(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+")
 def report_convention(report: Path) -> str:
     progress = report.with_name(report.stem + ".progress.md")
     return (
@@ -58,6 +59,9 @@ def cmd_brief(args) -> int:
     body = sys.stdin.read()
     if not body.strip():
         print("refusing: empty brief body on stdin; nothing written")
+        return 2
+    if getattr(args, "strict", False) and role in ("planner", "worker") and not REFS_RE.findall(body):
+        print(f"refusing: strict brief for {role} has 0 file:line refs; rescout first; nothing written or rotated")
         return 2
     brief = paths.BRIEFS / f"{name}.md"
     report = paths.OUT / f"{name}.md"
@@ -200,7 +204,7 @@ def cmd_dispatch(args) -> int:
 def meter(body: str, role: str) -> None:
     if role not in ("planner", "worker"):
         return  # foreman and every other role are exempt (silent)
-    refs = len(re.findall(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+", body))
+    refs = len(REFS_RE.findall(body))
     quoted = len(re.findall(r"`[^`]+`", body))
     measured = len(re.findall(r"\bmeasured\b", body, re.IGNORECASE))
     bad = [
