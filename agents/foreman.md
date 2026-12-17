@@ -1,6 +1,5 @@
 ---
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
-mode: primary
 model: opencode-go/deepseek-v4.1-flash
 subagents: planner,reviewer,worker,scout,researcher
 tools: read,bash,grep,find,ls

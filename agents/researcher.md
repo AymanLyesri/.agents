@@ -1,6 +1,5 @@
 ---
 description: Researches the web and local tree for a brief's facts - titles, URLs, verbatim snippets, file:line. Never decides, never edits.
-mode: primary
 model: opencode-go/subq-savant-1.4-free
 subagents: scout
 tools: read,bash,grep,find,ls,web-search
