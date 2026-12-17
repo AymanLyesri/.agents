@@ -1980,8 +1980,9 @@ def selftest() -> int:
               and len(_start_cmds) == 1
               and _start_cmds[0][_start_cmds[0].index("--kind") + 1] == "pi"
               and _start_cmds[0][_start_cmds[0].index("-e") + 1] == str(paths.SKILL / "extensions" / "profile.ts")
-              and _start_cmds[0].count("-e") == 2
+              and _start_cmds[0].count("-e") == 3
               and _start_cmds[0][_start_cmds[0].index("-e", _start_cmds[0].index("-e") + 1) + 1] == str(paths.SKILL / "extensions" / "question.ts")
+              and _start_cmds[0][_start_cmds[0].index("-e", _start_cmds[0].index("-e", _start_cmds[0].index("-e") + 1) + 1) + 1] == str(paths.SKILL / "extensions" / "web-search.ts")
               and _start_cmds[0][_start_cmds[0].index("--profile") + 1] == "worker"
               and _start_cmds[0][_start_cmds[0].index("--session-id") + 1] == "stub-sid"
               and "--model" not in _start_cmds[0] and "--thinking" not in _start_cmds[0]
@@ -2074,8 +2075,8 @@ def selftest() -> int:
           and _argv_val(_argv_w, "--session-dir") == str(paths.TMP / "pi-sessions")
           and _argv_val(_argv_w, "--skill") == str(paths.SKILL / "SKILL.md")
           and _argv_val(_argv_w, "-e") == str(paths.SKILL / "extensions" / "profile.ts")
-          and _argv_all(_argv_w, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts")]
-          and _argv_all(_argv_f, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts")]
+          and _argv_all(_argv_w, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts"), str(paths.SKILL / "extensions" / "web-search.ts")]
+          and _argv_all(_argv_f, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts"), str(paths.SKILL / "extensions" / "web-search.ts")]
           and _argv_val(_argv_w, "--profile") == "worker"
           and "--profile-keep-model" in _argv_w
           and "--append-system-prompt" not in _argv_w and "--tools" not in _argv_w

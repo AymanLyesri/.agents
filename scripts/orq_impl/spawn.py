@@ -83,7 +83,7 @@ def pi_argv(role: str, name: str, pane_id: str, override: str | None, sid: str) 
     if override is not None:
         model_ref, level = parse_model(override)
         tail += ["--model", model_ref, "--thinking", level]
-    tail += ["-e", str(paths.SKILL / "extensions" / "profile.ts"), "-e", str(paths.SKILL / "extensions" / "question.ts"), "--profile", role]
+    tail += ["-e", str(paths.SKILL / "extensions" / "profile.ts"), "-e", str(paths.SKILL / "extensions" / "question.ts"), "-e", str(paths.SKILL / "extensions" / "web-search.ts"), "--profile", role]
     if override is not None:
         tail.append("--profile-keep-model")
     return [
