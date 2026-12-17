@@ -17,7 +17,7 @@ Read before your first tool call. Profiles hold only what is role-specific.
 
 1. **Shell reads.** Prefix with `rtk` (inside the ssh command on a remote host); no bare `ls`/`cat`/`rg`/`grep`/`git`/`cargo`. Proof (hashes, tests, exit codes) uses `rtk bypass <cmd>`; a compressed summary is never proof. The `read` tool is unfiltered: ranges only, never edit from a compressed view. Run `git status` before settling; a shell write outside your report path is a finding.
 2. **Silent execution.** No prose between tool calls. Allowed text: tool calls, the report file, a brief-named progress file, and one final message of at most 3 lines. Prompting the parent pane and waiting for blocked/working status is a block signal, not narration (Pi has no question tool; only Angel has one).
-3. **Report once,** at close, to the path the brief names, in one redirect (`cat` is denied; use `tee <path> <<'EOF'`). Mid-task notes go to `<name>.progress.md`, never the report path (a first file there reads as done). Header, first lines of every report:
+3. **Report once,** at close, to the path the brief names, with the `write` tool (`tee <path> <<'EOF'` works too). Mid-task notes go to `<name>.progress.md`, never the report path (a first file there reads as done). Header, first lines of every report:
    ```
    status: <role values>
    summary: <one line>
@@ -25,10 +25,10 @@ Read before your first tool call. Profiles hold only what is role-specific.
    worktree: <pwd>
    blocker: <none | one line, narrowed to one choice>
    ```
-   Roles may add fields (reviewer: `verdict:` after `status:`). Command output in a report is the last 100 lines, failures first; the full log goes to the brief's scratch dir, cited by path.
+   Roles may add fields (reviewer: `verdict:` after `status:`). Command output in a report is the last 100 lines, failures first; the full log goes to the brief's scratch dir, cited by path (deny-edit roles cite it; only worker/angel write it).
 4. **Reads.** Start from the brief; its dossier is measured fact. Range-first (`offset`/`limit`), batched greps with alternation. Skip `node_modules`, vendor, `target`, `dist`, build output, lockfiles, generated code, other families' plans and "understand the codebase" greps unless the brief names them. Code beats brief; the wrong fact is the briefer's.
 5. **Facts** are `measured@<hash>` or `recalled`; a recalled fact that matters gets measured.
-6. **Tool truth.** Deny-edit roles (foreman, planner, researcher, reviewer, scout) have `edit`/`write` off via the profile `tools:` line, but Pi has no shell deny: shell writes (`rm`/`mv`/`sed -i`/`tee`/`>`, herdr typed through `bash`) are instruction-enforced. The only shell write allowed is the brief/report redirect (worker: its owned files plus the report).
+6. **Tool truth.** A role's `edit` access and its `writes:` allow-list come from its profile: the `tool_call` hook blocks `write`/`edit` and shell writes (`>`/`>>`/`tee`/`rm`/`mv`/`cp`/`sed -i`/`dd`/`truncate`) outside the allow-list. It is a guardrail, not a sandbox: indirect writes (`bash -c`, script interpreters) are not caught. A role without a `writes:` key is unrestricted (worker: its owned files plus the report).
 7. **Spawn rights** come from the profile `subagents:` line; `orq.py spawn` refuses anything else, and a caller spawns only inside its own family. A leaf may brief and dispatch itself only. Never wait on a child: no `herdr agent wait`, `prompt --wait`, sleep or poll; dispatch, end the turn, and the watcher wake brings the settle.
 8. **Model.** Pins and overrides: ORCHESTRATION.md "Model precedence".
 
@@ -79,9 +79,9 @@ A brief is a file (ORCHESTRATION.md "Dispatch"): `lands:` and `seam-owner:` head
 2. **Dossier:** `file:line` per hook, verbatim types, commands, test idiom, acceptance command and output, table/column names, units; each fact measured or recalled. Required for planner/worker briefs; Angel's brief to a foreman is exempt.
 3. **Boundaries:** owned files, shared files it may touch, off-limits files, services not to restart, scratch dir; live data read-only. Long jobs: block in the same turn or hand back the command line.
 
-No `path:line` refs and no quoted spans: rescout first. If a plan disagrees with the code, correct it and name each correction. If decisions outgrow one page, split the slice.
+No `path:line` refs and no quoted spans: rescout first. `orq brief --strict` refuses a planner/worker brief with 0 `file:line` refs (exit 2, nothing written). If a plan disagrees with the code, correct it and name each correction. If decisions outgrow one page, split the slice.
 
-**Persistent roles** (foreman, worker) hold the thread: brief the delta only, never replay a plan to its author, plus a settled-so-far paragraph (_Decisions taken_, _Facts_ one `path:line` each, _Acceptance status_, _Open risks_, _Tried and failed_; no logs). **Non-persistent roles** are reset before their prompt: the brief must be self-contained.
+**Persistent roles** (per their profile) hold the thread: brief the delta only, never replay a plan to its author, plus a settled-so-far paragraph (_Decisions taken_, _Facts_ one `path:line` each, _Acceptance status_, _Open risks_, _Tried and failed_; no logs). **Non-persistent roles** are reset before their prompt: the brief must be self-contained.
 
 ## Scout
 
@@ -105,17 +105,6 @@ Output is evidence with a coverage note; where it says `recalled`, measure. Scou
 
 ## Role profiles
 
-Single source: `skills/ordo-orchestration/agents/<role>.md` (`angel` is the orchestrator persona, not a worker role). **Every profile file stays under 4 KB.** Roles are what an agent _is_; the slug is what a family _works on_. Read-only and lane discipline hold by instruction, not enforcement (rule 6).
+Single source: `skills/ordo-orchestration/agents/<role>.md` (`angel` is the orchestrator persona, not a worker role). **Every profile file stays under 4 KB.** Roles are what an agent _is_; the slug is what a family _works on_. Read-only and lane discipline hold by instruction; the `writes:` guard is a guardrail, not a sandbox (rule 6).
 
-The profile extension loads via `-e <SKILL>/extensions/profile.ts --profile <role>` on every spawn/fresh, and by discovery in plain `pi` through `~/.pi/agent/extensions/ordo-profile.ts` (default angel; the explicit `-e` copy wins when both load). It parses `model:`, `tools:`, `skills:`, appends the body to the system prompt each turn (`before_agent_start`) and applies tools via `setActiveTools`. Spawn reads `model:` only as a preflight when there is no `--model`; `paths.persistent_of` reads `persistent:` strictly (missing or bad is an error) to drive resets. A missing, empty or all-unknown `tools:` line, or a bad `skills:` name, is a load error that applies nothing. `web-search` (DuckDuckGo HTML, search-only) exists only on researcher.
-
-| Role              | Tools                                        | Subagents                                  | Persistent |
-| ----------------- | -------------------------------------------- | ------------------------------------------ | ---------- |
-| angel             | `read,bash,edit,write,grep,find,ls,question` | `foreman,planner,researcher`               | false      |
-| foreman           | `read,bash,grep,find,ls`                     | `planner,reviewer,worker,scout,researcher` | true       |
-| planner, reviewer | `read,bash,grep,find,ls`                     | `scout`                                    | false      |
-| scout             | `read,bash,grep,find,ls`                     | none                                       | false      |
-| worker            | `read,bash,edit,write,grep,find,ls`          | `scout`                                    | true       |
-| researcher        | `read,bash,grep,find,ls,web-search`          | `scout`                                    | false      |
-
-All roles load `skills: ponytail`.
+The profile extension loads via `-e <SKILL>/extensions/profile.ts --profile <role>` on every spawn/fresh, and by discovery in plain `pi` through `~/.pi/agent/extensions/ordo-profile.ts` (default angel; the explicit `-e` copy wins when both load). It parses `model:`, `tools:`, `skills:`, `writes:`, appends the body to the system prompt each turn (`before_agent_start`) and applies tools via `setActiveTools`. Spawn reads `model:` only as a preflight when there is no `--model`; `paths.persistent_of` reads `persistent:` strictly (missing or bad is an error) to drive resets. A missing, empty or all-unknown `tools:` line, a bad `skills:` name, or an empty `writes:` line is a load error that applies nothing. `agents/<role>.md` alone declares model, tools, subagents, persistent, writes and skills.

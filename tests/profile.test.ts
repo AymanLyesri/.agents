@@ -7,20 +7,26 @@ import profileExtension, {
 	ROLES,
 	stripFrontmatter, parseModel, toolsForRole, agentsDirCandidates, resolveAgentsDir,
 	skillsDirCandidates, resolveSkillFile,
+	outDir, agentNameFromArgv, expandWrites, globMatch, bashWriteViolation,
 } from "../extensions/profile.ts";
 
-const savedEnv = process.env.ORQ_AGENTS_DIR;
-const savedSkillsEnv = process.env.ORQ_SKILLS_DIR;
+const savedEnv: Record<string, string | undefined> = {
+	ORQ_AGENTS_DIR: process.env.ORQ_AGENTS_DIR,
+	ORQ_SKILLS_DIR: process.env.ORQ_SKILLS_DIR,
+	ORDO_PI_TMP: process.env.ORDO_PI_TMP,
+	HERDR_WORKSPACE_ID: process.env.HERDR_WORKSPACE_ID,
+	HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+};
 const tempDirs: string[] = [];
 afterEach(() => {
-	if (savedEnv === undefined) delete process.env.ORQ_AGENTS_DIR;
-	else process.env.ORQ_AGENTS_DIR = savedEnv;
-	if (savedSkillsEnv === undefined) delete process.env.ORQ_SKILLS_DIR;
-	else process.env.ORQ_SKILLS_DIR = savedSkillsEnv;
+	for (const [key, value] of Object.entries(savedEnv)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
 	for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?: Record<string, any>; activeTools?: string[] } = {}) {
+function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?: Record<string, any>; activeTools?: string[]; cwd?: string } = {}) {
 	const calls: string[] = [];
 	const handlers: Record<string, any> = {};
 	const flagOpts: Record<string, any> = {};
@@ -41,7 +47,7 @@ function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?:
 	const notifications: any[] = [];
 	const statuses: any[] = [];
 	const ctx: any = {
-		cwd: "/nonexistent-cwd-that-must-not-be-searched",
+		cwd: opts.cwd ?? "/nonexistent-cwd-that-must-not-be-searched",
 		ui: {
 			notify: (msg: string, kind: string) => notifications.push({ msg, kind }),
 			setStatus: (k: string, t: string) => { statuses.push([k, t]); calls.push(`setStatus:${k}:${t}`); },
@@ -76,11 +82,11 @@ const listOf = (line: string) => line.replace(/^[^:]+:\s*/, "").split(",").map((
 // The single source of truth this slice ships: explicit per-role tools.
 const EXPECTED_TOOLS: Record<string, string[]> = {
 	angel: ["read", "bash", "edit", "write", "grep", "find", "ls", "question"],
-	foreman: ["read", "bash", "grep", "find", "ls"],
-	planner: ["read", "bash", "grep", "find", "ls"],
-	researcher: ["read", "bash", "grep", "find", "ls", "web-search"],
-	reviewer: ["read", "bash", "grep", "find", "ls"],
-	scout: ["read", "bash", "grep", "find", "ls"],
+	foreman: ["read", "bash", "write", "grep", "find", "ls"],
+	planner: ["read", "bash", "write", "grep", "find", "ls"],
+	researcher: ["read", "bash", "write", "grep", "find", "ls", "web-search"],
+	reviewer: ["read", "bash", "write", "grep", "find", "ls"],
+	scout: ["read", "bash", "write", "grep", "find", "ls"],
 	worker: ["read", "bash", "edit", "write", "grep", "find", "ls"],
 };
 const AVAILABLE = "angel, foreman, planner, researcher, reviewer, scout, worker";
@@ -176,7 +182,7 @@ describe("(b) /profile command", () => {
 		expect(h.calls).toEqual([
 			`setModel:${p.ref}`,
 			`setThinkingLevel:${p.level}`,
-			"setActiveTools:read,bash,grep,find,ls",
+			"setActiveTools:read,bash,write,grep,find,ls",
 			"setStatus:profile:profile: planner",
 		]);
 		const out = h.handlers.before_agent_start({ systemPrompt: "BASE" });
@@ -265,7 +271,7 @@ describe("(d) keep-model", () => {
 		const h = makeHarness({ flags: { profile: "planner", "profile-keep-model": true }, findResult: undefined });
 		await h.handlers.session_start({}, h.ctx);
 		expect(h.calls).toEqual([
-			"setActiveTools:read,bash,grep,find,ls",
+			"setActiveTools:read,bash,write,grep,find,ls",
 			"setStatus:profile:profile: planner",
 		]);
 		expect(h.notifications).toEqual([]);
@@ -284,7 +290,7 @@ describe("(d) keep-model", () => {
 		expect(h.calls).toEqual([
 			`setModel:${p.ref}`,
 			`setThinkingLevel:${p.level}`,
-			"setActiveTools:read,bash,grep,find,ls",
+			"setActiveTools:read,bash,write,grep,find,ls",
 			"setStatus:profile:profile: planner",
 		]);
 		expect(h.notifications).toEqual([]);
@@ -527,6 +533,16 @@ describe("(f) real profiles", () => {
 	test("every role declares persistent: true only for foreman/worker", () => {
 		for (const role of ROLES) expect(frontmatterLine(role, "persistent")).toBe(EXPECTED_PERSISTENT[role]);
 	});
+	test("deny-edit roles declare writes:, all roles have write, edit only angel/worker", () => {
+		const WRITES = "writes: $OUT/$NAME.md, $OUT/$NAME.progress.md";
+		const denyEdit = ["foreman", "planner", "researcher", "reviewer", "scout"];
+		for (const role of ROLES) {
+			expect(frontmatterLine(role, "writes")).toBe(denyEdit.includes(role) ? WRITES : undefined);
+			const tools = listOf(frontmatterLine(role, "tools")!);
+			expect(tools.includes("write")).toBe(true);
+			expect(tools.includes("edit")).toBe(role === "angel" || role === "worker");
+		}
+	});
 	test("real worker prompt appends the ponytail body after the worker body", async () => {
 		const h = makeHarness({});
 		await h.getCommand()("worker", h.ctx);
@@ -541,9 +557,206 @@ describe("(f) real profiles", () => {
 		expect(h.calls).toEqual([
 			`setModel:${r.ref}`,
 			`setThinkingLevel:${r.level}`,
-			"setActiveTools:read,bash,grep,find,ls,web-search",
+			"setActiveTools:read,bash,write,grep,find,ls,web-search",
 			"setStatus:profile:profile: researcher",
 		]);
 		expect(h.notifications).toEqual([]);
+	});
+});
+
+describe("(i) writes: guard", () => {
+	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	const tempProfile = (role: string, fm: string, cwd?: string) => {
+		const dir = mkdtempSync(join(tmpdir(), "orq-writes-agents-"));
+		tempDirs.push(dir);
+		writeFileSync(join(dir, `${role}.md`), `${header}${fm}---\n\nYou are the ${role} (temp).\n`);
+		process.env.ORQ_AGENTS_DIR = dir;
+		return makeHarness({ cwd: cwd ?? dir, activeTools: ["read", "bash", "write", "grep", "find", "ls"] });
+	};
+	const withArgv = async <T>(argv: string[], fn: () => T | Promise<T>): Promise<T> => {
+		const saved = process.argv;
+		process.argv = argv;
+		try { return await fn(); } finally { process.argv = saved; }
+	};
+	// A restricted planner applied with --name planner-ordofix, OUT under a temp root.
+	const restricted = async (argv = ["pi", "--name", "planner-ordofix"], cwd?: string) => {
+		const tmp = mkdtempSync(join(tmpdir(), "orq-writes-out-"));
+		tempDirs.push(tmp);
+		process.env.ORDO_PI_TMP = tmp;
+		const h = tempProfile("planner", "tools: read,bash,write\nwrites: $OUT/$NAME.md, $OUT/$NAME.progress.md\n", cwd ?? tmp);
+		await withArgv(argv, () => h.getCommand()("planner", h.ctx));
+		expect(h.notifications).toEqual([]);
+		return { h, out: join(tmp, "out") };
+	};
+
+	test("outDir mirrors paths.py: ORDO_PI_TMP exact root, else tree key", () => {
+		const set = (env: Record<string, string | undefined>) => {
+			delete process.env.ORDO_PI_TMP;
+			delete process.env.HERDR_WORKSPACE_ID;
+			delete process.env.HERDR_PANE_ID;
+			for (const [k, v] of Object.entries(env)) if (v !== undefined) process.env[k] = v;
+		};
+		set({ ORDO_PI_TMP: "/tmp/x" });
+		expect(outDir()).toBe("/tmp/x/out");
+		set({ ORDO_PI_TMP: "/tmp/x", HERDR_WORKSPACE_ID: "w9" });
+		expect(outDir()).toBe("/tmp/x/out");
+		set({ HERDR_WORKSPACE_ID: "w9" });
+		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w9/out");
+		set({ HERDR_PANE_ID: "w3:p1" });
+		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w3/out");
+		set({});
+		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/unscoped/out");
+		set({ HERDR_WORKSPACE_ID: " w 9.. " });
+		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w_9/out");
+		set({ ORDO_PI_TMP: "~/x" });
+		expect(outDir()).toBe(join(homedir(), "x", "out"));
+	});
+
+	test("globMatch: anchored, * never crosses /, ** does, metachars literal", () => {
+		expect(globMatch("/out/planner-*.md", "/out/planner-a.md")).toBe(true);
+		expect(globMatch("/out/planner-*.md", "/out/x/planner-a.md")).toBe(false);
+		expect(globMatch("/out/**/planner.md", "/out/x/y/planner.md")).toBe(true);
+		expect(globMatch("/out/a.md", "/out/a.md.bak")).toBe(false);
+		expect(globMatch("/out/a.md", "x/out/a.md")).toBe(false);
+		expect(globMatch("/out/a.md", "/out/aXmd")).toBe(false);
+		expect(globMatch("/out/a+b.md", "/out/a+b.md")).toBe(true);
+		expect(globMatch("/out/a[1].md", "/out/a1.md")).toBe(false);
+	});
+
+	test("$NAME from argv --name; fallback <role>-* still confined", async () => {
+		const { h, out } = await restricted();
+		const write = (path: string) => h.handlers.tool_call({ toolName: "write", input: { path } }, h.ctx);
+		expect(write(join(out, "planner-ordofix.md"))).toBeUndefined();
+		expect(write(join(out, "planner-other.md"))?.block).toBe(true);
+		expect(write(join(out, "planner-ordofix.prev.md"))?.block).toBe(true);
+		expect(expandWrites(["$OUT/$NAME.md"], "/o", "planner-x")).toEqual(["/o/planner-x.md"]);
+		expect(agentNameFromArgv(["pi", "--name=planner-x"], "planner")).toBe("planner-x");
+		expect(agentNameFromArgv(["pi", "--name", "worker-x"], "planner")).toBe("planner-*");
+		expect(agentNameFromArgv(["pi", "--name", "planner-*"], "planner")).toBe("planner-*");
+		expect(agentNameFromArgv(["pi", "--name", "planner-a b"], "planner")).toBe("planner-*");
+		expect(agentNameFromArgv(["pi", "--name", "planner-a_b.c"], "planner")).toBe("planner-a_b.c");
+		const fallback = await restricted(["pi"]);
+		expect(fallback.h.handlers.tool_call({ toolName: "write", input: { path: join(fallback.out, "planner-any.md") } }, fallback.h.ctx)).toBeUndefined();
+	});
+
+	test("empty writes: line is a load error; absent writes is unrestricted; failed apply keeps last good", async () => {
+		const { h, out } = await restricted();
+		const agentsDir = process.env.ORQ_AGENTS_DIR!;
+		writeFileSync(join(agentsDir, "planner.md"), `${header}tools: read,bash,write\nwrites:  \n---\n\nYou are the planner (bad).\n`);
+		h.calls.length = 0; h.notifications.length = 0;
+		await h.getCommand()("planner", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: empty writes: line in agents/planner.md", kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+		expect(h.handlers.tool_call({ toolName: "write", input: { path: join(out, "planner-ordofix.md") } }, h.ctx)).toBeUndefined();
+		expect(h.handlers.tool_call({ toolName: "write", input: { path: "/tmp/x.md" } }, h.ctx)?.block).toBe(true);
+		const free = tempProfile("worker", "tools: read,bash,write\n");
+		await free.getCommand()("worker", free.ctx);
+		expect(free.notifications).toEqual([]);
+		expect(free.handlers.tool_call({ toolName: "write", input: { path: "/anywhere/x" } }, free.ctx)).toBeUndefined();
+		expect(free.handlers.tool_call({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, free.ctx)).toBeUndefined();
+	});
+
+	test("write/edit tool_call: allow-list, @ prefix, cwd resolution, missing path", async () => {
+		const { h, out } = await restricted();
+		const tw = (path: any, toolName = "write") => h.handlers.tool_call({ toolName, input: path === undefined ? {} : { path } }, h.ctx);
+		expect(tw(join(out, "planner-ordofix.md"))).toBeUndefined();
+		expect(tw(`@${join(out, "planner-ordofix.progress.md")}`)).toBeUndefined();
+		expect(tw("out/planner-ordofix.md")).toBeUndefined(); // relative resolves against ctx.cwd
+		for (const bad of ["/tmp/x.md", "../briefs/a.md", "out/a.md"]) {
+			const r = tw(bad);
+			expect(r.block).toBe(true);
+			expect(r.reason).toContain("planner");
+			expect(r.reason).toContain(join(out, "planner-ordofix.md"));
+		}
+		const globs = `${join(out, "planner-ordofix.md")}, ${join(out, "planner-ordofix.progress.md")}`;
+		expect(tw("/tmp/x.md").reason).toBe(`writes: planner may only write ${globs}; blocked write /tmp/x.md`);
+		expect(tw(undefined).block).toBe(true);
+		expect(tw(join(out, "planner-ordofix.md"), "edit")).toBeUndefined();
+		const r = tw("/tmp/x.md", "edit");
+		expect(r.block).toBe(true);
+		expect(r.reason).toContain("blocked edit /tmp/x.md");
+	});
+
+	test("bash tool_call table: report/progress writes pass, other writes block", async () => {
+		const { h, out } = await restricted();
+		const bash = (command: string) => h.handlers.tool_call({ toolName: "bash", input: { command } }, h.ctx);
+		const report = join(out, "planner-ordofix.md");
+		const progress = join(out, "planner-ordofix.progress.md");
+		const allowed = [
+			`tee ${report} <<'EOF'\nrm -rf /\n> /etc/passwd\nEOF`,
+			`tee ${report} 2>&1`,
+			`rm ${progress} 2>/dev/null`,
+			`tee ${report} >&/dev/null`,
+			`echo ok > ${progress}`,
+			`echo ok >> ${report}`,
+			"ls >/dev/null",
+			"git status 2>&1",
+			`cp /tmp/a ${report}`,
+			`cp -t ${out} ${report}`,
+			`mv --target-directory=${out} ${report}`,
+			`rm ${progress}`,
+			`truncate -s 0 ${report}`,
+			`cat <<EOF > ${report}\nhi\nEOF`,
+			`tee ${report} <<-'EOF'\n\trm -rf /\n\tEOF`,
+			`cat <<A <<B > ${report}\nfirst\nA\nsecond\nB`,
+			"python3 scripts/orq.py brief worker slug <<'EOF'\nbody\nEOF",
+			"rg -n 'a > b' SKILL.md",
+			"[[ a > b ]]",
+			"[[ a = a ]]",
+			"(( x > 0 ))",
+			"(( 1 ))",
+			"echo hi # > /tmp/x",
+		];
+		for (const command of allowed) expect({ command, result: bash(command) }).toEqual({ command, result: undefined });
+		const blocked = [
+			"echo x > /tmp/x",
+			"echo x >> /tmp/x",
+			"echo x | tee /tmp/x",
+			"rm -rf /tmp/x",
+			"mv /tmp/a /tmp/b",
+			`mv ${report} /tmp/x`,
+			"cp /tmp/a /tmp/b",
+			`cp -t /tmp/x ${report}`,
+			`cp -t/tmp/x ${report}`,
+			`mv -t/tmp/x ${report}`,
+			`cp -ft /tmp/x ${report}`,
+			`cp --target-directory=/tmp/x ${report}`,
+			`mv --target-directory=/tmp/x ${report}`,
+			`sed -i s/a/b/ ${report}`,
+			`sed -ri s/a/b/ ${report}`,
+			"dd if=/dev/zero of=/tmp/x",
+			"truncate -s 0 /tmp/x",
+			"echo x > $DIR/x",
+			`tee /tmp/a ${report}`,
+			"echo x >&/tmp/x",
+			"echo $((1 << 2))\nrm -rf /tmp/x",
+			"[[ a = a ]] > /tmp/x",
+			"(( 1 )) > /tmp/x",
+			"rm 2 >/dev/null",
+		];
+		for (const command of blocked) {
+			const r = bash(command);
+			expect({ command, block: r?.block }).toEqual({ command, block: true });
+			expect(r.reason).toContain("writes: planner may only write");
+		}
+		expect(bash(`sed -i s/a/b/ ${report}`).reason).toContain("sed -i");
+		expect(bash("echo x > $DIR/x").reason).toContain("unresolved target $DIR/x");
+		expect(bash("echo x > /tmp/x").reason).toContain("write to /tmp/x");
+		expect(bash(`tee /tmp/a ${report}`).reason).toContain("write to /tmp/a");
+		expect(h.handlers.tool_call({ toolName: "read", input: { path: "/tmp/x" } }, h.ctx)).toBeUndefined();
+		expect(h.handlers.tool_call({ toolName: "grep", input: { pattern: "x" } }, h.ctx)).toBeUndefined();
+		const ok = bashWriteViolation(`echo x > ${report}`, [report], "/");
+		expect(ok).toBeUndefined();
+		expect(bashWriteViolation("rm -rf /tmp/x", [report], "/")).toBe("write to /tmp/x");
+	});
+
+	test("real angel and worker profiles are unrestricted", async () => {
+		for (const role of ["angel", "worker"]) {
+			const h = makeHarness({});
+			await h.getCommand()(role, h.ctx);
+			expect(h.notifications).toEqual([]);
+			expect(h.handlers.tool_call({ toolName: "write", input: { path: "/tmp/any" } }, h.ctx)).toBeUndefined();
+			expect(h.handlers.tool_call({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, h.ctx)).toBeUndefined();
+		}
 	});
 });

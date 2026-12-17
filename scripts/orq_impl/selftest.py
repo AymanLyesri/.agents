@@ -1383,14 +1383,15 @@ def selftest() -> int:
             return str(error)
         return None
 
-    check("spawn ownership: None may spawn any role/family; angel only foreman/planner/researcher",
+    check("spawn ownership: None may spawn any role/family; angel only its profile subagents",
           spawn_refusal(None, "foreman", "ordofix") is None
           and spawn_refusal(None, "worker", "otherfam") is None
           and spawn_refusal("angel", "foreman", "ordofix") is None
           and spawn_refusal("angel", "planner", "otherfam") is None
           and spawn_refusal("angel", "researcher", "ordofix") is None
-          and spawn_refusal("angel", "worker", "ordofix") is not None
-          and spawn_refusal("angel", "scout", "ordofix") is not None)
+          and spawn_refusal("angel", "worker", "ordofix") is None
+          and spawn_refusal("angel", "scout", "ordofix") is None
+          and spawn_refusal("angel", "reviewer", "ordofix") is not None)
     check("spawn ownership: foreman same-family allow incl slug-2 slice both ways",
           spawn_refusal("foreman-ordofix", "worker", "ordofix") is None
           and spawn_refusal("foreman-ordofix", "worker", "ordofix-2") is None
@@ -2053,6 +2054,47 @@ def selftest() -> int:
                              ("scout", False), ("reviewer", False), ("researcher", False),
                              ("angel", False)],
               repr(meter_outs))
+
+        # strict: planner/worker briefs with 0 refs refuse before any write or rotate.
+        for _srole in ("worker", "planner"):
+            _sbrief = bbriefs / f"{_srole}-ordofix.md"
+            _sreport = bout / f"{_srole}-ordofix.md"
+            _sprev = bout / f"{_srole}-ordofix.prev.md"
+            _sreport.parent.mkdir(parents=True, exist_ok=True)
+            _sbrief.write_text("OLD BRIEF\n")
+            _sreport.write_text("OLD REPORT\n")
+            _sprev.unlink(missing_ok=True)
+            metered.clear()
+            sys.stdin = io.StringIO("no refs here\n")
+            _src, _sout = _capout(lambda r=_srole: cli.main(["brief", r, "ordofix", "--strict"]))
+            check(f"strict brief ({_srole}) with 0 refs exits 2 pre-write; no rotate, no meter",
+                  _src == 2 and "rescout first" in _sout
+                  and _sbrief.read_text() == "OLD BRIEF\n"
+                  and _sreport.read_text() == "OLD REPORT\n" and not _sprev.exists()
+                  and metered == [] and list(bbriefs.glob("*.tmp")) == [],
+                  f"rc={_src} out={_sout.strip()!r} metered={metered}")
+        b_setup("facts a.py:1 b.py:2 c.py:3 measured\n")
+        _rc_refs, _out_refs = _capout(lambda: cli.main(["brief", "worker", "ordofix", "--strict"]))
+        check("strict brief with refs proceeds: brief overwritten, report rotated",
+              _rc_refs == 0 and bbrief.read_text().startswith("facts a.py:1 b.py:2 c.py:3 measured\n")
+              and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
+              and len(metered) == 1,
+              f"rc={_rc_refs} metered={metered}")
+        for _xrole in ("foreman", "scout"):
+            _xbrief = bbriefs / f"{_xrole}-ordofix.md"
+            _xreport = bout / f"{_xrole}-ordofix.md"
+            _xbrief.write_text("OLD BRIEF\n")
+            _xreport.write_text("OLD REPORT\n")
+            sys.stdin = io.StringIO("no refs here\n")
+            _xrc, _xout = _capout(lambda r=_xrole: cli.main(["brief", r, "ordofix", "--strict"]))
+            check(f"strict brief ({_xrole}) with 0 refs is exempt and written",
+                  _xrc == 0 and _xbrief.read_text().startswith("no refs here\n"),
+                  f"rc={_xrc} out={_xout.strip()!r}")
+        b_setup("no refs here\n")
+        _nrc, _nout = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
+        check("non-strict 0-refs worker brief still written",
+              _nrc == 0 and bbrief.read_text().startswith("no refs here\n"),
+              f"rc={_nrc}")
     finally:
         _uncap(brief_real)
         shutil.rmtree(bbriefs, ignore_errors=True)
@@ -3055,6 +3097,48 @@ def selftest() -> int:
                   d2_conflicts == [d2_entry], f"conflicts={d2_conflicts}")
         finally:
             shutil.rmtree(d2_tmp, ignore_errors=True)
+        agents_copy = Path(tempfile.mkdtemp(prefix="orq-selftest-doctor-copy-", dir=paths.TMP))
+        shutil.copytree(paths.AGENTS, agents_copy, dirs_exist_ok=True)
+        copy_real = _set([(paths, "AGENTS", agents_copy)])
+        try:
+            _doctor_stubs("worker")
+            worker_md = agents_copy / "worker.md"
+            worker_original = worker_md.read_text()
+            worker_md.write_text(worker_original + " " * (4096 - len(worker_original.encode())))
+            rc_size, size_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            worker_md.write_text(worker_original + " " * (4097 - len(worker_original.encode())))
+            rc_big, big_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            worker_md.write_text(worker_original)
+            check("doctor profile size (new): 4096 B OK, 4097 B FAIL, doctor still completes",
+                  rc_size == 0 and "OK   worker.md size <= 4096 B (4096 B)" in size_text
+                  and "FAIL worker.md size <= 4096 B (4097 B)" in big_text
+                  and isinstance(rc_big, int),
+                  f"rc={rc_size}/{rc_big}")
+            planner_md = agents_copy / "planner.md"
+            planner_original = planner_md.read_text()
+            planner_md.write_text("\n".join(line for line in planner_original.splitlines()
+                                             if not line.startswith("Procedure:")) + "\n")
+            _, proc_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            planner_md.write_text(planner_original)
+            _, real_proc_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            check("doctor profile Procedure (new): missing line WARNs, real copy OKs",
+                  "WARN planner.md Procedure: line" in proc_text
+                  and "OK   planner.md Procedure: line" in real_proc_text,
+                  f"warn={'WARN planner.md Procedure: line' in proc_text} "
+                  f"ok={'OK   planner.md Procedure: line' in real_proc_text}")
+            worker_md.write_bytes(b"---\nmodel: x/y\n---\n\xff\xfe\n")
+            enc_stub = _set([(spawn, "role_model", lambda role: "stub/model-x")])
+            try:
+                rc_badenc, badenc_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            finally:
+                _uncap(enc_stub)
+            worker_md.write_text(worker_original)
+            check("doctor profile read (new): non-UTF-8 profile FAILs and doctor completes",
+                  "FAIL worker.md profile read" in badenc_text and isinstance(rc_badenc, int),
+                  f"rc={rc_badenc}")
+        finally:
+            _uncap(copy_real)
+            shutil.rmtree(agents_copy, ignore_errors=True)
         agents_tmp = paths.TMP / "selftest-doctor-agents"
         shutil.rmtree(agents_tmp, ignore_errors=True)
         agents_tmp.mkdir(parents=True)

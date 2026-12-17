@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     brief = sub.add_parser("brief", help="write a brief file and print the dispatch line")
     brief.add_argument("role", choices=paths.ROLES)
     brief.add_argument("slug")
+    brief.add_argument("--strict", action="store_true", help="refuse planner/worker brief with 0 file:line refs")
     brief.set_defaults(func=brief_dispatch.cmd_brief)
 
     dispatch = sub.add_parser("dispatch", help="prompt a live agent, and prove it started")

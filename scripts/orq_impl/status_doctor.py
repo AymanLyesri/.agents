@@ -365,10 +365,15 @@ def cmd_doctor(_args) -> int:
             check(False, f"pi version ({error})")
     DOCTOR_ROLES = (*paths.ROLES, "angel")
     for role in DOCTOR_ROLES:
+        profile = paths.AGENTS / f"{role}.md"
         try:
-            (paths.AGENTS / f"{role}.md").read_text()
-        except OSError as error:
+            text = profile.read_text()
+        except (OSError, UnicodeError) as error:
             check(False, f"{role}.md profile read ({error})")
+            continue
+        size = len(text.encode())
+        check(size <= 4096, f"{role}.md size <= 4096 B ({size} B)")
+        warn("Procedure:" in text, f"{role}.md Procedure: line")
     try:
         _skill_text = (paths.SKILL / "SKILL.md").read_text()
     except OSError as error:
