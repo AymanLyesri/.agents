@@ -163,7 +163,7 @@ The per-role pins live only in `agents/<role>.md` (`model:` frontmatter). That i
 
 **Send a path, never the brief.** Pasted text is re-sent every later turn. `brief <role> <slug>` reads stdin, writes the file, appends the report convention, prints the path (about 76 bytes to you) and meters it.
 
-**Wait rule.** Forbidden: waiting for a child turn boundary: ending a turn for a detached job, a sleep+poll loop, a timer wait, "let me just check if it's done". Allowed: named bounded synchronous waits inside one command (dispatch settle loop, max about 6 s then exit 3; delivery proof wait `proof_wait_s`, default 6.0 s, 0.5 s polls plus a 1 s retry) and synchronous land/verify commands. Workers block on a long job in the same turn or hand back the command line.
+**Wait rule.** Forbidden: waiting for a child turn boundary: ending a turn for a detached job, a sleep+poll loop, a timer wait, "let me just check if it's done", and explicitly `herdr agent wait`, `herdr agent prompt ... --wait` or `--until` settled-state waits on an agent, and sleep/poll loops on child status or reports. This rule wins over the herdr skill's `--wait`/`agent wait` guidance. Allowed: named bounded synchronous waits inside one command (dispatch settle loop, max about 6 s then exit 3; delivery proof wait `proof_wait_s`, default 6.0 s, 0.5 s polls plus a 1 s retry) and synchronous land/verify commands. Workers block on a long job in the same turn or hand back the command line.
 
 **Fan-out is one turn.** Spawn every separable slice (spawns may run concurrently with `&`/`wait`; on failure fall back to serial and say so), write every brief, dispatch every worker, return. Slice suffix `-2`/`-3` is the whole mechanism (`<role>-<slug>`). Serial only when the next slice reads what the last wrote. A single worker needs evidence naming the Too-interlinked limb.
 
@@ -235,7 +235,7 @@ Inline work is bounded by the **Inline ceiling** (Routing 1): I1 is bounded by i
 | "Done" / "passed in my head"                                | Done is a finished leaf turn; run acceptance in the named tree and cite tree+HEAD.  |
 | "Idle with no report means finished"                        | A turn boundary; the held settle, report or blocked decides.                        |
 | "I'll answer the blocked prompt"                            | A blocked agent is a user decision: inspect and ask.                                |
-| "A short sleep then one `agent get`" / "I'll idle on it"    | Forbidden (Wait rule). Dispatch, say what runs, end the turn.                       |
+| "A short sleep then one `agent get`" / "I'll idle on it" / `herdr agent wait` | Forbidden (Wait rule). Dispatch, say what runs, end the turn.         |
 | "It'll wake me"                                             | Only if the root watcher is armed; check `herdr-watch.log`.                         |
 | "Provisional report, tell the user it's done"               | Reports land at close only; the shipped gate decides.                               |
 | "Dispatch the worker myself" / "use an in-session subagent" | Closed list only (Exception taxonomy); children are real panes via `spawn`.         |
