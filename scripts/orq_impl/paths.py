@@ -21,12 +21,34 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[2]
 AGENTS = SKILL / "agents"
 ENTRY = Path(__file__).resolve().parents[1] / "orq.py"  # resolved shim path
-# Pi copy isolation: state root is ORDO_PI_TMP (never the live ORQ_TMP),
-# defaulting to an isolated temp root. An explicit absolute value resolving
-# to (or inside) the live Angel state dir, or a relative value, is refused
-# at import instead of writing there.
+# Pi copy isolation: state root is ORDO_PI_TMP when set (exact root, never
+# the live ORQ_TMP), else a per-tree directory under BASE/trees/<tree>. The
+# tree key is the herdr workspace (falling back to the pane id prefix, then
+# 'unscoped'), so every Angel tree owns its own tasks.json, briefs, out,
+# sessions, watcher files and locks without any manual configuration. An
+# explicit ORDO_PI_TMP still means one exact root (hermetic tests/overrides).
+# An explicit absolute value resolving to (or inside) the live Angel state
+# dir, or a relative value, is refused at import instead of writing there.
+def _tree_key(env=None) -> str:
+    env = os.environ if env is None else env
+    ws = (env.get("HERDR_WORKSPACE_ID") or "").strip()
+    if not ws:
+        pane = (env.get("HERDR_PANE_ID") or "").strip()
+        if ":" in pane:
+            ws = pane.split(":", 1)[0]
+    key = re.sub(r"[^A-Za-z0-9._-]+", "_", ws).strip("._-")
+    return key or "unscoped"
+
+
 _RAW_TMP = os.environ.get("ORDO_PI_TMP")
-TMP = Path(_RAW_TMP).expanduser() if _RAW_TMP else Path("/tmp/opencode/ordopi-state")
+if _RAW_TMP:
+    TMP = Path(_RAW_TMP).expanduser()
+    BASE = TMP
+    LEGACY = TMP
+else:
+    BASE = Path("/tmp/opencode/ordopi-state")
+    TMP = BASE / "trees" / _tree_key()
+    LEGACY = BASE
 if _RAW_TMP and not TMP.is_absolute():
     raise SystemExit(
         "orq: refusing ORDO_PI_TMP relative path (must be absolute); "
@@ -35,7 +57,6 @@ if _RAW_TMP and TMP.resolve().is_relative_to((Path.home() / ".local/state/angel"
     raise SystemExit(
         "orq: refusing ORDO_PI_TMP pointing at the live Angel state dir; "
         "unset ORDO_PI_TMP or point it at an isolated temp root")
-LEGACY = TMP
 LOG = TMP / "herdr-watch.log"
 OUT = TMP / "out"
 BRIEFS = TMP / "briefs"

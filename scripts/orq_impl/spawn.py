@@ -150,6 +150,9 @@ def ensure_watcher(pane: str) -> str:
                 return f"watcher running (pid {pid})"
             return f"watcher running (pid {pid}) for root {pane}"
         workspace = (paths.read_tree_map(pane) or {}).get("workspace") or paths.self_ws()
+        env = dict(os.environ)
+        if workspace:
+            env["HERDR_WORKSPACE_ID"] = workspace
         with paths.watcher_log_file(pane).open("a") as log_handle:
             paths.dead_file(pane).unlink(missing_ok=True)
             child = subprocess.Popen(
@@ -159,6 +162,7 @@ def ensure_watcher(pane: str) -> str:
                 stderr=log_handle,
                 start_new_session=True,
                 close_fds=True,
+                env=env,
             )
         paths.pid_file(pane).write_text(str(child.pid))
         started_pid = child.pid

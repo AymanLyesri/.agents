@@ -55,7 +55,7 @@ Every tool call re-sends the whole role context. So:
 
 ## Pi runtime (this temp copy)
 
-- **State isolation.** State lives under `ORDO_PI_TMP`, default `/tmp/opencode/ordopi-state`; unset never means live state (`~/.local/state/angel`). Temp code never reads `ORQ_TMP` and refuses at import if `ORDO_PI_TMP` resolves to the live path. Sessions: `$ORDO_PI_TMP/pi-sessions`; prompts: `$ORDO_PI_TMP/prompts`. `HERDR_SOCKET_PATH` stays the live socket (comms, not state).
+- **State isolation.** Every tree (herdr workspace) owns one complete state root: `$ORDO_PI_TMP` when set is that exact root; unset derives `/tmp/opencode/ordopi-state/trees/<workspace>` from `HERDR_WORKSPACE_ID` (pane-id prefix fallback, then `unscoped`). Inside the root: `tasks.json`, `briefs/`, `out/`, `review/`, `pi-sessions/`, `prompts/`, watcher files and locks. Unset never means live state (`~/.local/state/angel`); temp code never reads `ORQ_TMP` and refuses at import if `ORDO_PI_TMP` resolves to the live path. `orq migrate-state` splits a flat legacy root into per-tree roots. `HERDR_SOCKET_PATH` stays the live socket (comms, not state).
 - **Skills.** Pi has no skill tool: it lists each skill's name, description and path, and the model reads `SKILL.md` on a match or `/skill:<name>`. Spawn passes `--skill skills/ordo/SKILL.md` explicitly.
 - **No in-session subagents** (no evidence in base Pi). Children are real herdr panes via `python3 skills/ordo/scripts/orq.py spawn`, each with a registry record, watcher coverage and gate. Uninstalled example extensions are not used.
 - **Status tiers.** Tier 1: herdr's `{working, idle, done, blocked}` verbatim (confirmed for Pi). Tier 2: anything else is internal `unknown` plus a log line, never faked as `working`; delivery sequence prefers herdr `state_change_seq` when an int, else the Pi session-file size (0 if absent, `None` when the sid is unknown and no int seq). No tier 3. The `[herdr event]` literal is a load-bearing matcher.
@@ -73,7 +73,7 @@ fresh <role> <slug>            new session, same pane, old deleted (unless --kee
 reviewpack <slug> [rev]        diff as one file: stat, untracked contents capped 50 KiB (binary skipped), hunks
 land <slug> --commit <ref>     candidate-tree acceptance, then merge (see ORCHESTRATION.md Landing)
 retire <slug|agent>            close panes, delete sessions, mark record (see ORCHESTRATION.md Landing)
-prune [--apply] [--close-orphans]     status [<slug>]     doctor     watch --restart | --selftest
+prune [--apply] [--close-orphans]     status [<slug>]     doctor     migrate-state     watch --restart | --selftest
 ```
 
 `brief`'s meter only prints numbers (refs, quoted spans, bytes) and never blocks: whether a brief is good is judgement. `doctor` is for silence before blaming an agent; its watcher check is role-aware (FAIL for angel/foreman, WARN for a leaf) and resolves the caller's pane to its tree root and `pid_file(root)`. Everything not seen by a command ("scout before planner", "do not spend a role on a decision you can defend") stays in prose on purpose.
@@ -123,6 +123,6 @@ Profiles are the single source in `skills/ordo/agents/`: `planner.md`, `reviewer
 | --------------------------------- | -------------------------------------------- |
 | foreman, planner, reviewer, scout | active tools minus `edit`, `write`           |
 | worker                            | `read,bash,edit,write,grep,find,ls`          |
-| angel                             | `read,bash,edit,write,grep,find,ls,question` |
+| angel                             | `tools:` line in `agents/angel.md` is the source |
 
 Roles are what an agent _is_; the slug is what a family _works on_. Read-only and lane discipline hold by instruction, not enforcement (see Shared role rules, 6).

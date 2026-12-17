@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import profileExtension, {
@@ -52,6 +52,13 @@ function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?:
 	return { pi, ctx, handlers, calls, notifications, statuses, getCommand: () => commandHandler };
 }
 const setters = (calls: string[]) => calls.filter((c) => /^(setModel|setThinkingLevel|setActiveTools|setStatus)/.test(c));
+// Pins live in agents/<role>.md (single source); tests read them instead of hardcoding.
+function pinnedModel(role: string) {
+	const text = readFileSync(join(resolveAgentsDir()!, `${role}.md`), "utf8");
+	const line = text.match(/^model:\s*(.+)$/m)![1].trim();
+	const m = parseModel(line);
+	return { ref: `${m.provider}/${m.id}`, level: m.level };
+}
 
 describe("helpers", () => {
 	test("constants pinned", () => {
@@ -107,11 +114,12 @@ describe("helpers", () => {
 
 describe("(a) --profile worker applies", () => {
 	test("session_start ordered setters, status, body append", async () => {
+		const w = pinnedModel("worker");
 		const h = makeHarness({ flags: { profile: "worker" } });
 		await h.handlers.session_start({}, h.ctx);
 		expect(h.calls).toEqual([
-			"setModel:opencode-go/muse-ember-1.1-free",
-			"setThinkingLevel:max",
+			`setModel:${w.ref}`,
+			`setThinkingLevel:${w.level}`,
 			`setActiveTools:${ALLOW_TOOLS.join(",")}`,
 			"setStatus:profile:profile: worker",
 		]);
@@ -134,10 +142,11 @@ describe("(b) /profile command", () => {
 		const h = makeHarness({ flags: { profile: "worker" }, activeTools: ["read", "bash", "edit", "write", "grep", "find", "ls"] });
 		await h.handlers.session_start({}, h.ctx);
 		h.calls.length = 0; h.notifications.length = 0;
+		const p = pinnedModel("planner");
 		await h.getCommand()("planner", h.ctx);
 		expect(h.calls).toEqual([
-			"setModel:opencode-go/deepseek-v4.1-flash",
-			"setThinkingLevel:max",
+			`setModel:${p.ref}`,
+			`setThinkingLevel:${p.level}`,
 			"setActiveTools:read,bash,grep,find,ls",
 			"setStatus:profile:profile: planner",
 		]);
@@ -203,7 +212,7 @@ describe("(c) failure cases: error + zero mutation after prior good apply", () =
 		h.calls.length = 0; h.notifications.length = 0;
 		h.pi.getFlag = () => undefined;
 		await h.getCommand()("planner", h.ctx);
-		expect(h.notifications).toEqual([{ msg: "profile: model not found opencode-go/deepseek-v4.1-flash", kind: "error" }]);
+		expect(h.notifications).toEqual([{ msg: `profile: model not found ${pinnedModel("planner").ref}`, kind: "error" }]);
 		expect(h.calls).toEqual([]); // find is not a setter; zero setters recorded
 		expect(h.handlers.before_agent_start({ systemPrompt: "B" }).systemPrompt).toContain("You are the worker");
 	});
@@ -215,9 +224,9 @@ describe("(c) failure cases: error + zero mutation after prior good apply", () =
 		h.calls.length = 0; h.notifications.length = 0;
 		h.pi.getFlag = () => undefined;
 		await h.getCommand()("planner", h.ctx);
-		expect(h.notifications).toEqual([{ msg: "profile: model unavailable opencode-go/deepseek-v4.1-flash", kind: "error" }]);
+		expect(h.notifications).toEqual([{ msg: `profile: model unavailable ${pinnedModel("planner").ref}`, kind: "error" }]);
 		// only the failed setModel attempt; no setThinkingLevel/setActiveTools/setStatus
-		expect(h.calls).toEqual(["setModel:opencode-go/deepseek-v4.1-flash"]);
+		expect(h.calls).toEqual([`setModel:${pinnedModel("planner").ref}`]);
 		expect(h.handlers.before_agent_start({ systemPrompt: "B" }).systemPrompt).toContain("You are the worker");
 	});
 });
@@ -241,10 +250,11 @@ describe("(d) keep-model", () => {
 			"setStatus:profile:profile: worker",
 		]);
 		h.calls.length = 0; h.notifications.length = 0;
+		const p = pinnedModel("planner");
 		await h.getCommand()("planner", h.ctx);
 		expect(h.calls).toEqual([
-			"setModel:opencode-go/deepseek-v4.1-flash",
-			"setThinkingLevel:max",
+			`setModel:${p.ref}`,
+			`setThinkingLevel:${p.level}`,
 			"setActiveTools:read,bash,grep,find,ls",
 			"setStatus:profile:profile: planner",
 		]);

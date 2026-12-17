@@ -13,7 +13,25 @@ import argparse
 import os
 import sys
 
-from . import brief_dispatch, land, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher
+from . import brief_dispatch, land, lifecycle, migrate_state, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher
+
+
+def cmd_migrate_state(args) -> int:
+    paths.refuse_leaf("migrate state")
+    if os.environ.get("ORDO_PI_TMP"):
+        print("orq: ORDO_PI_TMP is already an exact tree root; migrate-state only splits the default shared base")
+        return 1
+    result = migrate_state.migrate_legacy(paths.BASE)
+    if result.get("skipped"):
+        print(f"migrate-state: skipped ({result['skipped']}): {result.get('base')}")
+        return 0
+    print(f"migrate-state: {result['base']}")
+    for ws, counts in sorted(result.get("trees", {}).items()):
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
+        print(f"  {ws}: {detail}")
+    if not result.get("trees"):
+        print("  (nothing to migrate)")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
 
     doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
     doctor.set_defaults(func=status_doctor.cmd_doctor)
+
+    migrate_p = sub.add_parser("migrate-state", help="split a flat shared state root into per-tree directories")
+    migrate_p.set_defaults(func=cmd_migrate_state)
 
     registry_p = sub.add_parser("registry", help="read or update one registry record (locked)")
     regsub = registry_p.add_subparsers(dest="registry_command", required=True)

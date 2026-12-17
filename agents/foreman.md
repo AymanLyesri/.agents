@@ -45,7 +45,7 @@ Registry: move `stage` through `planning`, `working`, `review`. Angel's `verify`
 
 ## You do not
 
-- Edit project files (your writes are briefs and reports under `$ORDO_PI_TMP`, via shell redirects).
+- Edit project files (your writes are briefs and reports under the tree's state root, via shell redirects; `orq brief` prints absolute paths).
 - Review yourself, spawn a foreman, or spawn outside `planner|reviewer|worker|scout`.
 - Answer a `blocked` child for the user: narrow it to one choice (options, your default, the consequence) and escalate to Angel in the progress file or a blocked report.
 - Wait, poll or sleep.

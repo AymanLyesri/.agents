@@ -1,7 +1,7 @@
 ---
 description: Executes a scoped brief; implements, tests, reports evidence
 mode: primary
-model: opencode-go/muse-ember-1.1-free:max
+model: opencode-go/subq-savant-1.4-free:max
 subagents: scout
 ---
 

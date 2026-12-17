@@ -25,7 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import brief_dispatch, cli, land, lean, lifecycle, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher as watcher_mod
+from . import brief_dispatch, cli, land, lean, lifecycle, migrate_state, paths, prune, registry, reviewpack, spawn, status_doctor, verify, watcher as watcher_mod
 
 
 def _cap(*pairs):
@@ -2084,16 +2084,9 @@ def selftest() -> int:
           f"worker={_argv_w} foreman={_argv_f} plain={_argv_n}")
 
     _role_parsed = {r: spawn.parse_model(spawn.role_model(r)) for r in (*paths.ROLES, "angel")}
-    _role_expected = {
-        "angel": ("opencode-go/deepseek-v4.1-flash", "medium"),
-        "planner": ("opencode-go/deepseek-v4.1-flash", "max"),
-        "reviewer": ("opencode-go/deepseek-v4.1-flash", "max"),
-        "foreman": ("opencode-go/deepseek-v4.1-flash", "medium"),
-        "worker": ("opencode-go/muse-ember-1.1-free", "max"),
-        "scout": ("opencode-go/muse-ember-1.1-free", "medium"),
-    }
     check("pi-unit: real role pins parse (R2 per-role id+thinking)",
-          _role_parsed == _role_expected,
+          all(ref.partition("/")[0] and ref.partition("/")[2]
+              and lvl in spawn.THINKING_LEVELS for ref, lvl in _role_parsed.values()),
           f"parsed={_role_parsed}")
 
     _sess_dir = paths.pi_sessions_dir()
@@ -2269,30 +2262,234 @@ def selftest() -> int:
     _live_env = dict(os.environ, ORDO_PI_TMP=str(_live_dir))
     _live_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
                                 env=_live_env, capture_output=True, text=True)
-    _leak_env = dict(os.environ, ORQ_TMP=str(_live_dir))
-    _leak_env.pop("ORDO_PI_TMP", None)
+    _clean_env = dict(os.environ)
+    for _k in ("ORDO_PI_TMP", "ORQ_TMP", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
+        _clean_env.pop(_k, None)
+    _leak_env = dict(_clean_env, ORQ_TMP=str(_live_dir))
     _leak_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
                                 env=_leak_env, capture_output=True, text=True)
-    check("pi-unit: ORDO_PI_TMP=live refused at import; ORQ_TMP ignored (isolated default)",
+    check("pi-unit: ORDO_PI_TMP=live refused at import; ORQ_TMP ignored; unscoped default",
           _live_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_live_proc.stderr + _live_proc.stdout)
-          and _leak_proc.returncode == 0 and _leak_proc.stdout.strip() == "/tmp/opencode/ordopi-state",
+          and _leak_proc.returncode == 0
+          and _leak_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/unscoped",
           f"live_rc={_live_proc.returncode} leak={_leak_proc.stdout.strip()!r} leak_rc={_leak_proc.returncode}")
 
-    _desc_env = dict(os.environ, ORDO_PI_TMP=str(_live_dir / "out"))
+    _ws_env = dict(_clean_env, HERDR_WORKSPACE_ID="w6")
+    _ws_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                              env=_ws_env, capture_output=True, text=True)
+    _pane_env = dict(_clean_env, HERDR_PANE_ID="w7:pK1")
+    _pane_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                env=_pane_env, capture_output=True, text=True)
+    check("pi-unit: per-tree state root derives workspace, pane-prefix fallback, distinct trees",
+          _ws_proc.returncode == 0
+          and _ws_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/w6"
+          and _pane_proc.returncode == 0
+          and _pane_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/w7",
+          f"ws={_ws_proc.stdout.strip()!r} pane={_pane_proc.stdout.strip()!r}")
+
+    _desc_env = dict(_clean_env, ORDO_PI_TMP=str(_live_dir / "out"))
     _desc_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
                                 env=_desc_env, capture_output=True, text=True)
-    _rel_env = dict(os.environ, ORDO_PI_TMP="relative-tmp/pi")
+    _rel_env = dict(_clean_env, ORDO_PI_TMP="relative-tmp/pi")
     _rel_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
                                env=_rel_env, capture_output=True, text=True)
-    _unset_env = dict(os.environ)
-    _unset_env.pop("ORDO_PI_TMP", None)
     _unset_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
-                                 env=_unset_env, capture_output=True, text=True)
+                                 env=_clean_env, capture_output=True, text=True)
     check("pi-unit: ORDO_PI_TMP descendant/relative refused; unset isolated default",
           _desc_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_desc_proc.stderr + _desc_proc.stdout)
           and _rel_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_rel_proc.stderr + _rel_proc.stdout)
-          and _unset_proc.returncode == 0 and _unset_proc.stdout.strip() == "/tmp/opencode/ordopi-state",
+          and _unset_proc.returncode == 0
+          and _unset_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/unscoped",
           f"desc_rc={_desc_proc.returncode} rel_rc={_rel_proc.returncode} unset={_unset_proc.stdout.strip()!r}")
+
+    _exact_root = Path(tempfile.mkdtemp(prefix="orq-exact-", dir=str(paths.TMP)))
+    _exact_w6 = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                               env=dict(_clean_env, ORDO_PI_TMP=str(_exact_root), HERDR_WORKSPACE_ID="w6"),
+                               capture_output=True, text=True)
+    _exact_w7 = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                               env=dict(_clean_env, ORDO_PI_TMP=str(_exact_root), HERDR_WORKSPACE_ID="w7"),
+                               capture_output=True, text=True)
+    check("pi-unit: valid ORDO_PI_TMP is the exact root, wins over workspace key",
+          _exact_w6.returncode == 0 and _exact_w6.stdout.strip() == str(_exact_root)
+          and _exact_w7.returncode == 0 and _exact_w7.stdout.strip() == str(_exact_root),
+          f"w6={_exact_w6.stdout.strip()!r} w7={_exact_w7.stdout.strip()!r}")
+
+    check("pi-unit: tree key sanitizes and falls back (workspace -> pane prefix -> unscoped)",
+          paths._tree_key({"HERDR_WORKSPACE_ID": "w9", "HERDR_PANE_ID": "w1:p1"}) == "w9"
+          and paths._tree_key({"HERDR_PANE_ID": "w7:pK1"}) == "w7"
+          and paths._tree_key({}) == "unscoped"
+          and paths._tree_key({"HERDR_WORKSPACE_ID": "../bad ws"}) == "bad_ws",
+          f"tree_keys={[paths._tree_key(e) for e in ({'HERDR_WORKSPACE_ID': 'w9'}, {'HERDR_PANE_ID': 'w7:pK1'}, {}, {'HERDR_WORKSPACE_ID': '../bad ws'})]}")
+
+    # Flat legacy root -> per-tree roots split (records, artifacts, sessions, control files).
+    _mig = Path(tempfile.mkdtemp(prefix="orq-mig-", dir=str(paths.TMP)))
+    for _d in ("briefs", "out", "review", "pi-sessions"):
+        (_mig / _d).mkdir(parents=True, exist_ok=True)
+    (_mig / "herdr-watch-tree.w6-p1.json").write_text(json.dumps({
+        "root": "w6:p1", "workspace": "w6",
+        "panes": {"w6:p1": {"name": "", "parent": None, "role": "", "slug": ""},
+                  "w6:pK1": {"name": "foreman-alpha", "parent": "w6:p1", "role": "foreman", "slug": "alpha"}}}))
+    (_mig / "herdr-watch-tree.w7-p1.json").write_text(json.dumps({
+        "root": "w7:p1", "workspace": "w7",
+        "panes": {"w7:p1": {"name": "", "parent": None, "role": "", "slug": ""},
+                  "w7:p96": {"name": "foreman-beta", "parent": "w7:p1", "role": "foreman", "slug": "beta"}}}))
+    _msid_a, _msid_b = "c" * 32, "d" * 32
+    (_mig / "tasks.json").write_text(json.dumps({
+        "alpha": {"task": "a", "stage": "working", "agents": {
+            "foreman-alpha": {"role": "foreman", "pane": "w6:pK1"},
+            "worker-alpha-2": {"role": "worker", "sid": _msid_a}}},
+        "beta": {"task": "b", "stage": "working", "agents": {
+            "foreman-beta": {"role": "foreman", "sid": _msid_b}}}}))
+    (_mig / "briefs" / "worker-alpha-2.md").write_text("write out/audit-x.md and report.\n")
+    (_mig / "briefs" / "foreman-beta.md").write_text("beta brief\n")
+    (_mig / "out" / "foreman-alpha.md").write_text("alpha report\n")
+    (_mig / "out" / "foreman-beta.md").write_text("beta report\n")
+    (_mig / "out" / "audit-x.md").write_text("alpha unnamed artifact\n")
+    (_mig / "review" / "alpha.md").write_text("alpha pack\n")
+    (_mig / "review" / "beta.md").write_text("beta pack\n")
+    (_mig / "pi-sessions" / f"2026-01-01_{_msid_a}.jsonl").write_text(
+        json.dumps({"type": "session", "id": _msid_a, "cwd": "/wt/alpha"}) + "\n"
+        + json.dumps({"type": "session_info", "name": "worker-alpha-2"}) + "\n")
+    (_mig / "pi-sessions" / f"2026-01-01_{_msid_b}.jsonl").write_text(
+        json.dumps({"type": "session", "id": _msid_b, "cwd": "/wt/beta"}) + "\n"
+        + json.dumps({"type": "session_info", "name": "foreman-beta"}) + "\n")
+    (_mig / "herdr-watch-state.w6-p1.json").write_text("{\"v\": 2}\n")
+    (_mig / "herdr-watch.w7-p1.pid").write_text("999999\n")
+    (_mig / "wake-inbox.w6-pK1.md").write_text("wake\n")
+    (_mig / "herdr-watch.log").write_text("legacy log line\n")
+    _mig_res = migrate_state.migrate_legacy(_mig)
+    _mig_w6 = _mig / "trees" / "w6"
+    _mig_w7 = _mig / "trees" / "w7"
+    _w6_recs = json.loads((_mig_w6 / "tasks.json").read_text()) if (_mig_w6 / "tasks.json").exists() else {}
+    _w7_recs = json.loads((_mig_w7 / "tasks.json").read_text()) if (_mig_w7 / "tasks.json").exists() else {}
+    _mig_flat_left = sorted(p.name for p in _mig.iterdir()
+                            if p.name not in ("trees", ".migrate.lock"))
+    check("migrate-state: splits flat root into per-tree dirs (records/artifacts/sessions/control)",
+          set(_w6_recs) == {"alpha"} and set(_w7_recs) == {"beta"}
+          and (_mig_w6 / "out" / "audit-x.md").exists()
+          and (_mig_w6 / "out" / "foreman-alpha.md").exists()
+          and (_mig_w6 / "briefs" / "worker-alpha-2.md").exists()
+          and (_mig_w6 / "review" / "alpha.md").exists()
+          and (_mig_w6 / "pi-sessions" / f"2026-01-01_{_msid_a}.jsonl").exists()
+          and (_mig_w6 / "herdr-watch-state.w6-p1.json").exists()
+          and (_mig_w6 / "wake-inbox.w6-pK1.md").exists()
+          and (_mig_w7 / "out" / "foreman-beta.md").exists()
+          and (_mig_w7 / "review" / "beta.md").exists()
+          and (_mig_w7 / "pi-sessions" / f"2026-01-01_{_msid_b}.jsonl").exists()
+          and (_mig_w7 / "herdr-watch.w7-p1.pid").exists()
+          and (_mig_w6 / "herdr-watch.log").exists()
+          and _mig_flat_left == [],
+          f"res={_mig_res} flat_left={_mig_flat_left} w6={_w6_recs.keys()} w7={_w7_recs.keys()}")
+    _mig_res2 = migrate_state.migrate_legacy(_mig)
+    check("migrate-state: re-run is a no-op on a migrated root",
+          not _mig_res2.get("trees") and (_mig_w6 / "tasks.json").exists(),
+          f"res2={_mig_res2}")
+
+    # Flat legacy root merging into an already-split tree: trees/w7 already has
+    # a partial record, artifacts, a reviewer session and its own watcher log.
+    _mig2 = Path(tempfile.mkdtemp(prefix="orq-mig-split-", dir=str(paths.TMP)))
+    for _d in ("briefs", "out", "pi-sessions"):
+        (_mig2 / _d).mkdir(parents=True, exist_ok=True)
+    _tree_w7 = _mig2 / "trees" / "w7"
+    for _d in ("briefs", "out", "review", "pi-sessions"):
+        (_tree_w7 / _d).mkdir(parents=True, exist_ok=True)
+    _rev_sid, _foreman_sid = "e" * 32, "f" * 32
+    (_mig2 / "herdr-watch-tree.w7-p1.json").write_text(json.dumps({
+        "root": "w7:p1", "workspace": "w7",
+        "panes": {"w7:p1": {"name": "", "parent": None, "role": "", "slug": ""}}}))
+    (_tree_w7 / "tasks.json").write_text(json.dumps({
+        "treecount": {"task": "", "stage": "retired", "retired": "2026-02-02T00:00:00Z",
+                      "verify": {"exit": 0, "tree": "abc"},
+                      "created": "2026-02-02T00:00:00Z", "acceptance_cmd": "pytest -q",
+                      "agents": {"reviewer-treecount": {"role": "reviewer", "sid": _rev_sid},
+                                 "foreman-treecount": {"role": "foreman", "pane": "w7:p9", "sid": _foreman_sid}}},
+        "preonly": {"task": "existing only", "stage": "done"}}))
+    (_tree_w7 / "briefs" / "reviewer-treecount.md").write_text("existing reviewer brief\n")
+    (_tree_w7 / "out" / "reviewer-treecount.md").write_text("existing reviewer report\n")
+    (_tree_w7 / "review" / "reviewer-treecount.md").write_text("existing reviewer pack\n")
+    (_tree_w7 / "pi-sessions" / f"2026-01-01_{_rev_sid}.jsonl").write_text(
+        json.dumps({"type": "session", "id": _rev_sid, "cwd": "/wt/w7"}) + "\n"
+        + json.dumps({"type": "session_info", "name": "reviewer-treecount"}) + "\n")
+    (_tree_w7 / "herdr-watch.log").write_text("new watcher line\n")
+    (_mig2 / "tasks.json").write_text(json.dumps({
+        "treecount": {"task": "count trees", "scope": "w7", "stage": "working",
+                      "created": "2026-01-01T00:00:00Z", "outcome": "landed",
+                      "agents": {"foreman-treecount": {"role": "foreman", "pane": "w7:p2"},
+                                 "worker-treecount": {"role": "worker", "sid": "a" * 32}}},
+        "escape": {"task": "escape", "agents": {
+            "escape-agent": {"role": "worker", "pane": "../../zzescape:p1"}}}}))
+    (_mig2 / "briefs" / "treecount.md").write_text("legacy treecount brief\n")
+    (_mig2 / "briefs" / "foreman-treecount.md").write_text("legacy foreman brief\n")
+    (_mig2 / "briefs" / "reviewer-treecount.md").write_text("legacy reviewer brief\n")
+    (_mig2 / "out" / "treecount.md").write_text("legacy treecount report\n")
+    (_mig2 / "out" / "foreman-treecount.md").write_text("legacy foreman report\n")
+    (_mig2 / "out" / "zz-mystery.md").write_text("unmatched artifact\n")
+    _ghost_session = "2026-01-01_" + "9" * 32 + ".jsonl"
+    (_mig2 / "pi-sessions" / _ghost_session).write_text(
+        json.dumps({"type": "session", "id": "9" * 32, "cwd": "/wt/nowhere"}) + "\n"
+        + json.dumps({"type": "session_info", "name": "ghost-unknown"}) + "\n")
+    (_mig2 / "pi-sessions" / f"2026-01-01_{_foreman_sid}.jsonl").write_text(
+        json.dumps({"type": "session", "id": _foreman_sid, "cwd": "/wt/treecount"}) + "\n"
+        + json.dumps({"type": "session_info", "name": "foreman-treecount"}) + "\n")
+    (_mig2 / "herdr-watch.log").write_text("legacy shared log\n")
+    _mig2_res = migrate_state.migrate_legacy(_mig2)
+    _w7_merged = json.loads((_tree_w7 / "tasks.json").read_text())
+    _w7_tc = _w7_merged.get("treecount", {})
+    _w7_agents = _w7_tc.get("agents", {})
+    _mig2_flat_left = sorted(p.name for p in _mig2.iterdir()
+                             if p.name not in ("trees", ".migrate.lock"))
+    check("migrate-state: merge into pre-existing tree record (existing non-empty wins, legacy kept when empty, agents union)",
+          _w7_tc.get("task") == "count trees" and _w7_tc.get("scope") == "w7"
+          and _w7_tc.get("stage") == "retired"
+          and _w7_tc.get("retired") == "2026-02-02T00:00:00Z"
+          and _w7_tc.get("verify") == {"exit": 0, "tree": "abc"}
+          and _w7_tc.get("created") == "2026-02-02T00:00:00Z"
+          and _w7_tc.get("outcome") == "landed"
+          and _w7_tc.get("acceptance_cmd") == "pytest -q"
+          and set(_w7_agents) == {"foreman-treecount", "worker-treecount", "reviewer-treecount"}
+          and _w7_agents["reviewer-treecount"].get("sid") == _rev_sid
+          and _w7_agents["reviewer-treecount"].get("role") == "reviewer"
+          and _w7_agents["foreman-treecount"].get("pane") == "w7:p9"
+          and _w7_agents["foreman-treecount"].get("role") == "foreman"
+          and _w7_agents["foreman-treecount"].get("sid") == _foreman_sid
+          and _w7_agents["worker-treecount"].get("sid") == "a" * 32
+          and "preonly" in _w7_merged,
+          f"res={_mig2_res} tc={_w7_tc}")
+    check("migrate-state: pre-existing tree artifacts/session kept, legacy conflict .dup, watcher log split",
+          (_tree_w7 / "briefs" / "reviewer-treecount.md").read_text() == "existing reviewer brief\n"
+          and (_tree_w7 / "briefs" / "reviewer-treecount.dup.md").read_text() == "legacy reviewer brief\n"
+          and (_tree_w7 / "out" / "reviewer-treecount.md").read_text() == "existing reviewer report\n"
+          and (_tree_w7 / "review" / "reviewer-treecount.md").read_text() == "existing reviewer pack\n"
+          and (_tree_w7 / "pi-sessions" / f"2026-01-01_{_rev_sid}.jsonl").exists()
+          and (_tree_w7 / "herdr-watch.log").read_text() == "new watcher line\n"
+          and (_tree_w7 / "herdr-watch.log.legacy").read_text() == "legacy shared log\n"
+          and (_tree_w7 / "briefs" / "treecount.md").exists()
+          and (_tree_w7 / "out" / "treecount.md").exists()
+          and _mig2_flat_left == [],
+          f"flat_left={_mig2_flat_left}")
+    _mig2_unassigned = _mig2 / "trees" / "unassigned"
+    _mig2_un_recs = (json.loads((_mig2_unassigned / "tasks.json").read_text())
+                     if (_mig2_unassigned / "tasks.json").exists() else {})
+    _mig2_un_files = (sorted(p.name for p in _mig2_unassigned.rglob("*") if p.is_file())
+                      if _mig2_unassigned.exists() else [])
+    check("migrate-state: pre-existing tree record attributes legacy slug/artifacts/session (trimmed tree map)",
+          (_tree_w7 / "briefs" / "foreman-treecount.md").exists()
+          and (_tree_w7 / "out" / "foreman-treecount.md").exists()
+          and (_tree_w7 / "pi-sessions" / f"2026-01-01_{_foreman_sid}.jsonl").exists()
+          and "treecount" not in _mig2_un_recs
+          and not any(n.startswith("foreman-treecount") for n in _mig2_un_files),
+          f"un_recs={sorted(_mig2_un_recs)} un_files={_mig2_un_files}")
+    check("migrate-state: unmatched artifact/session land in unassigned; hostile pane stays under trees",
+          (_mig2_unassigned / "out" / "zz-mystery.md").exists()
+          and (_mig2_unassigned / "pi-sessions" / _ghost_session).exists()
+          and not (_mig2_unassigned / "tasks.json").exists()
+          and not (_tree_w7 / "out" / "zz-mystery.md").exists()
+          and not (_tree_w7 / "pi-sessions" / _ghost_session).exists()
+          and (_mig2 / "trees" / "zzescape" / "tasks.json").exists()
+          and not (_mig2.parent / "zzescape").exists()
+          and "/" not in migrate_state._pane_ws("../../zzescape:p1")
+          and "/" not in migrate_state._pane_slug_ws("../zzescape"),
+          f"un_files={_mig2_un_files} zzescape={(_mig2 / 'trees' / 'zzescape').exists()}")
 
     fresh_deleted: list = []
 

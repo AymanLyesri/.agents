@@ -20,7 +20,7 @@ One family per task, named for the task: `foreman-<slug>`, `planner-<slug>`, `wo
 
 **Slug.** Lowercase ASCII letters and digits, no separators, 4-16 chars, one or two words from the user's own description (`3dchart`, `orders`, `exporter`, `auth`). Stable: "the 3d chart thing again" is `3dchart`. Look in the registry first; never invent. A materially changed scope (different subsystem or intent) is a new slug.
 
-**Registry.** `$ORDO_PI_TMP/tasks.json`, one record per slug, written before anything is dispatched:
+**Registry.** `tasks.json` in the tree's state root (per-tree: `$ORDO_PI_TMP` when set, else `/tmp/opencode/ordopi-state/trees/<workspace>`; see SKILL.md State isolation), one record per slug, written before anything is dispatched:
 
 ```json
 {
@@ -91,6 +91,8 @@ A shared file alone does not fire it; Angel merges the branches. If parts cannot
 
 **1. Classify.** Trivial = one-line lookup, status check or one-line edit with none of the substantive triggers. Substantive = it changes behavior on a live path, touches auth/payments/data, adds a dependency or needs a design decision, even when the diff looks small. "One small slice" is a classification, not a reason to stay inline.
 
+**Inline ceiling.** Angel may solve a request inline only when ALL hold: one file touched, at most 15 changed lines, at most 5 tool calls, the file is not an installed/shared file (`~/.agents/**`, skills, extensions, config, live state), and the first check passes. Any breach — a second file, more lines/calls, any shared/installed edit, or a second failed check/attempt — stops inline work at once: register the slug and brief a foreman with the WIP and what was tried. Do not finish "one more thing" first, and do not clean up your own inline mess inline; hand it to a foreman with the incident facts. I1 is bounded by this ceiling; I2/L2 do not extend it.
+
 **2. Plan, then decompose** (substantive tasks). After confirmation: `spawn planner <slug>`, `brief planner <slug>`, `dispatch planner <slug>`, end the turn. When the plan lands, read it in ranges, then:
 
 - **One part:** `retire planner-<slug>` (leaf form: closes pane/session only), `registry set <slug> worktree '"<path>"'` (and `scope` if the part narrows it), spawn `foreman-<slug>` with `HERDR_SPAWN_CWD=<worktree>`. The base record is his.
@@ -153,14 +155,7 @@ python3 skills/ordo/scripts/orq.py status && python3 skills/ordo/scripts/orq.py 
 
 Highest first: `spawn --model` (that spawn only; empty refused; `fresh` has none) > profile `model:` pin > Pi settings default. An override passes `--model <ref> --thinking <level>` before `-e` plus `--profile-keep-model` after `--profile <role>`, so the extension skips its pin. A no-override spawn passes neither; the extension is the sole applier (`session_start`: `pi.setModel`/`pi.setThinkingLevel`). Pin form: `model: <provider>/<id>[:<thinking>]`; thinking is clamped to the model's capability.
 
-| Role              | `model:`                              | Thinking |
-| ----------------- | ------------------------------------- | -------- |
-| angel, foreman    | `opencode-go/deepseek-v4.1-flash`     | medium   |
-| planner, reviewer | `opencode-go/deepseek-v4.1-flash:max` | max      |
-| worker            | `opencode-go/muse-ember-1.1-free:max` | max      |
-| scout             | `opencode-go/muse-ember-1.1-free`     | medium   |
-
-Pins live in role files, changed nowhere here. No silent fallback: if a pin cannot be applied (load failure, unknown role, bad model line, `find` undefined, `setModel` false) the pane keeps prior settings, the extension notifies an error, and the pane still starts (not a spawn cleanup failure); fix the pin/profile or override. `ORQ_AGENTS_DIR` overrides the agents dir (default: the extension's sibling `agents/`, then `$HOME/.agents/skills/ordo/agents`; else `profile: cannot locate agents dir`).
+The per-role pins live only in `agents/<role>.md` (`model:` frontmatter). That is the single source of truth for models and thinking levels; no pin value is repeated in this file or any other. Read the profile files for current pins. No silent fallback: if a pin cannot be applied (load failure, unknown role, bad model line, `find` undefined, `setModel` false) the pane keeps prior settings, the extension notifies an error, and the pane still starts (not a spawn cleanup failure); fix the pin/profile or override. `ORQ_AGENTS_DIR` overrides the agents dir (default: the extension's sibling `agents/`, then `$HOME/.agents/skills/ordo/agents`; else `profile: cannot locate agents dir`).
 
 ## Dispatch (async)
 
@@ -186,7 +181,7 @@ python3 skills/ordo/scripts/orq.py brief worker 3dchart-2 < /tmp/draft-2.md   # 
 
 Nothing pushes a child's completion into your session unless you subscribe; waiting on an unwired wake is the same stall as `sleep`.
 
-- **One root watcher per Angel tree**, owned by the root Angel pane (`watch --restart` from any pane ensures it; scoped to a workspace when started with one, else any). Start it from your own shell (`HERDR_PANE_ID`/`HERDR_WORKSPACE_ID` come from there). Two trees never wake each other; an unarmed tree hears nothing (the "other agent never got the event" bug). Logical per-recipient state: `herdr-watch-state.<pane>.json`, `wake-inbox.<pane>.md`, `wake-dead.<pane>.jsonl`. Legacy per-foreman inboxes must be migrated or drained before tree routing relies on them. Log: `$ORDO_PI_TMP/herdr-watch.log` (each wake logs its byte size).
+- **One root watcher per Angel tree**, owned by the root Angel pane (`watch --restart` from any pane ensures it; scoped to a workspace when started with one, else any). Start it from your own shell (`HERDR_PANE_ID`/`HERDR_WORKSPACE_ID` come from there). Two trees never wake each other; an unarmed tree hears nothing (the "other agent never got the event" bug). Logical per-recipient state: `herdr-watch-state.<pane>.json`, `wake-inbox.<pane>.md`, `wake-dead.<pane>.jsonl`. Legacy per-foreman inboxes must be migrated or drained before tree routing relies on them. Log: `herdr-watch.log` in the tree's state root (each wake logs its byte size).
 - **Events are hints; the snapshot is truth.** The socket pushes `pane.agent_status_changed` over `events.subscribe` (every entry needs a `pane_id`; only named-agent panes in the workspace are watched, which is why you `spawn` rather than hand-start). A wake is a lean block (status/summary/head/worktree/blocker, report path, size) with no polling and no model in the loop. Every 10 s the watcher re-reads the tree map, snapshots the workspace and synthesizes any missed transition. A subset or empty snapshot keeps the last baseline; the own pane is never required in the allow-filtered set; it exits only after 10 min of healthy snapshots with no sign of its own pane. Statuses and announced reports persist, so a restart reconciles settles that landed while down.
 - **Batching.** Same-request fan-out under one parent is registered as one chain at dispatch; the parent gets ONE merged wake when the set completes, with no time cap on a registered chain's flush. A dependent child needed before the next dispatch is a chain of one. `HERDR_WATCH_CHAIN_CAP_MS` (default 120000) bounds only the join window: a dispatch joins an unexpired chain iff a member is proven working; joining never extends the window; `0` stops new registration (legacy sibling hold for new settles; in-flight chains finish). A `blocked`/`gone` member flushes the arrived subset at once; outstanding members settle later into a residual wake. Unregistered settles: no same-family sibling `working` flushes immediately; otherwise held up to `HERDR_WATCH_HOLD_MAX_MS` (default 120 s; `0` = kill switch, old coalesce only). `COALESCE` (3 s, `HERDR_WATCH_COALESCE_MS`) is the adaptive-hold floor and cap-0 delay. Family = slug after stripping the role prefix and a trailing `-N`; `ORQ_HOLD_SCOPE=all` restores the all-pane hold for unregistered settles only. `blocked`/`gone` never waits; a child that starts `working` again drops its held settle. Settles that do not fit `BATCH_CAP` re-enqueue as follow-up pending (metered once, at the first flush), never dropped.
 - **Outbox and delivery.** A wake that cannot be delivered (pane blocked on a prompt) persists in `wake-inbox.<pane>.md` and retries until the prompt lands; a report is marked announced only after delivery. The merged drain joins consecutive due entries in queue order (a non-due entry stops collection) into one prompt per pass up to `BATCH_CAP` (the first entry is always in), one meter row per prompt. Every prompt carries a stable first line `wake-id: <12hex>`, never recomputed once present; a retry segment gets the send-time prefix `repeat of an earlier wake; ignore if handled`. Delivery is tri-state: a busy deferral (own pane working/unknown, refresh failed) counts no attempt (`ORQ_OUTBOX_BUSY_COUNTS=1` restores counting); a busy entry older than 30 min, or a real-failure head at the attempt cap, dead-letters to `wake-dead.<pane>.jsonl` (count shown by `status` and `doctor`). `watch --restart` reloads the outbox.
@@ -223,6 +218,8 @@ The closed list of Angel->leaf exceptions; everything else substantive goes thro
 - **D1** direct worker/scout research with no substantive implementation. **L1** up to 2 read-only intake scouts pre-confirmation. **L2** rescue when the foreman is blocked or his pane is dead. **R1** registered delta dispatch against a live record (a retired record takes a fresh attempt slug, never resurrected).
 - Do not duplicate a child's work while it runs; move to another slice or ask.
 
+Inline work is bounded by the **Inline ceiling** (Routing 1): I1 is bounded by it, and I2/L2 do not extend it.
+
 ## Red flags
 
 | Thought                                                     | Reality                                                                             |
@@ -242,3 +239,6 @@ The closed list of Angel->leaf exceptions; everything else substantive goes thro
 | "It'll wake me"                                             | Only if the root watcher is armed; check `herdr-watch.log`.                         |
 | "Provisional report, tell the user it's done"               | Reports land at close only; the shipped gate decides.                               |
 | "Dispatch the worker myself" / "use an in-session subagent" | Closed list only (Exception taxonomy); children are real panes via `spawn`.         |
+| "One more edit and it's done"                               | Over the inline ceiling means stop now; register the slug and brief a foreman with the WIP. |
+| "I caused it, I'll clean it up"                             | Hand a foreman the WIP and incident facts; do not clean up inline.                  |
+| "Just debug this one failure"                               | A second failed check means stop and delegate to a foreman.                         |
