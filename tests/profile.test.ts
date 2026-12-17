@@ -1,17 +1,21 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import profileExtension, {
 	ROLES,
 	stripFrontmatter, parseModel, toolsForRole, agentsDirCandidates, resolveAgentsDir,
+	skillsDirCandidates, resolveSkillFile,
 } from "../extensions/profile.ts";
 
 const savedEnv = process.env.ORQ_AGENTS_DIR;
+const savedSkillsEnv = process.env.ORQ_SKILLS_DIR;
 const tempDirs: string[] = [];
 afterEach(() => {
 	if (savedEnv === undefined) delete process.env.ORQ_AGENTS_DIR;
 	else process.env.ORQ_AGENTS_DIR = savedEnv;
+	if (savedSkillsEnv === undefined) delete process.env.ORQ_SKILLS_DIR;
+	else process.env.ORQ_SKILLS_DIR = savedSkillsEnv;
 	for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -330,6 +334,132 @@ describe("(e) tools: frontmatter", () => {
 	});
 });
 
+describe("(g) skills: frontmatter", () => {
+	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	const tempWorker = (skillsLine: string | undefined, activeTools?: string[]) => {
+		const dir = mkdtempSync(join(tmpdir(), "orq-skills-agents-"));
+		tempDirs.push(dir);
+		const fm = `${header}tools: read,bash\n${skillsLine === undefined ? "" : `${skillsLine}\n`}`;
+		writeFileSync(join(dir, "worker.md"), `${fm}---\n\nPROFILE BODY`);
+		process.env.ORQ_AGENTS_DIR = dir;
+		return makeHarness({ activeTools });
+	};
+	const tempSkills = (skills: Record<string, string>) => {
+		const dir = mkdtempSync(join(tmpdir(), "orq-skills-dir-"));
+		tempDirs.push(dir);
+		for (const [name, content] of Object.entries(skills)) {
+			mkdirSync(join(dir, name), { recursive: true });
+			writeFileSync(join(dir, name, "SKILL.md"), content);
+		}
+		process.env.ORQ_SKILLS_DIR = dir;
+		return dir;
+	};
+	const alpha = "---\nname: alpha\ndescription: A\n---\n\nALPHA";
+	const beta = "---\nname: beta\ndescription: B\n---\n\nBETA";
+	const SETTERS = [
+		"setModel:opencode-go/muse-ember-1.1-free",
+		"setThinkingLevel:max",
+		"setActiveTools:read,bash",
+		"setStatus:profile:profile: worker",
+	];
+
+	test("skillsDirCandidates env authoritative, else cwd then home", () => {
+		process.env.ORQ_SKILLS_DIR = "/tmp/x";
+		expect(skillsDirCandidates()).toEqual(["/tmp/x"]);
+		delete process.env.ORQ_SKILLS_DIR;
+		expect(skillsDirCandidates()).toEqual([
+			join(process.cwd(), ".agents", "skills"),
+			join(process.env.HOME || homedir(), ".agents", "skills"),
+		]);
+	});
+	test("resolveSkillFile reads candidates in order; missing => undefined", () => {
+		const dir = tempSkills({ alpha });
+		expect(resolveSkillFile("alpha")).toBe(join(dir, "alpha", "SKILL.md"));
+		expect(resolveSkillFile("nope")).toBeUndefined();
+		mkdirSync(join(dir, "weird", "SKILL.md"), { recursive: true });
+		expect(resolveSkillFile("weird")).toBeUndefined(); // a directory is not a file
+	});
+	test("exact prompt: profile body then skill bodies in declared order", async () => {
+		tempSkills({ alpha, beta });
+		const h = tempWorker("skills: alpha, beta");
+		await h.getCommand()("worker", h.ctx);
+		expect(h.calls).toEqual(SETTERS);
+		expect(h.notifications).toEqual([]);
+		const out = h.handlers.before_agent_start({ systemPrompt: "BASE" });
+		expect(out.systemPrompt).toBe("BASE\n\nPROFILE BODY\n\nALPHA\n\nBETA");
+		expect(out.systemPrompt).not.toContain("name: alpha");
+	});
+	test("skills names trimmed and deduped in declared order", async () => {
+		tempSkills({ alpha, beta });
+		const h = tempWorker("skills:  alpha , alpha , beta  ");
+		await h.getCommand()("worker", h.ctx);
+		const prompt = h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt;
+		expect(prompt).toBe("BASE\n\nPROFILE BODY\n\nALPHA\n\nBETA");
+		expect(prompt.split("ALPHA")).toHaveLength(2);
+	});
+	test("absent skills: line applies with no skill body", async () => {
+		const h = tempWorker(undefined);
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([]);
+		expect(h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt).toBe("BASE\n\nPROFILE BODY");
+	});
+	test("frontmatter-only skill body appends nothing", async () => {
+		tempSkills({ empty: "---\nname: empty\ndescription: E\n---\n" });
+		const h = tempWorker("skills: empty");
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([]);
+		expect(h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt).toBe("BASE\n\nPROFILE BODY");
+	});
+	test("unreadable skill is a load error, zero setters", async () => {
+		if (process.getuid?.() === 0) return; // root can read mode-000 files
+		const dir = tempSkills({ locked: alpha });
+		const file = join(dir, "locked", "SKILL.md");
+		chmodSync(file, 0o000);
+		const h = tempWorker("skills: locked");
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: cannot read skill: locked", kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+		chmodSync(file, 0o644); // let afterEach clean up
+	});
+	test("empty/whitespace-only skills line is a load error, zero setters", async () => {
+		for (const line of ["skills:", "skills:  "]) {
+			const h = tempWorker(line);
+			await h.getCommand()("worker", h.ctx);
+			expect(h.notifications).toEqual([{ msg: "profile: empty skills: line in agents/worker.md", kind: "error" }]);
+			expect(setters(h.calls)).toEqual([]);
+		}
+	});
+	test("bad skill name is a load error, zero setters", async () => {
+		const h = tempWorker("skills: ../evil");
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: 'profile: bad skill name "../evil" in agents/worker.md', kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+	});
+	test("missing skill is a load error, zero setters, no prompt", async () => {
+		tempSkills({});
+		const h = tempWorker("skills: nope");
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: skill not found: nope", kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+		expect(h.handlers.before_agent_start({ systemPrompt: "BASE" })).toBeUndefined();
+	});
+	test("missing skill after a good apply keeps the prior prompt and status", async () => {
+		tempSkills({ alpha });
+		const h = tempWorker("skills: alpha");
+		await h.getCommand()("worker", h.ctx);
+		const prompt = h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt;
+		expect(prompt).toBe("BASE\n\nPROFILE BODY\n\nALPHA");
+		h.calls.length = 0; h.notifications.length = 0; const stBefore = [...h.statuses];
+		writeFileSync(join(process.env.ORQ_AGENTS_DIR!, "worker.md"), `${header}tools: read,bash\nskills: nope\n---\n\nPROFILE BODY`);
+		tempSkills({}); // switch to an empty skills dir
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: skill not found: nope", kind: "error" }]);
+		expect(setters(h.calls)).toEqual([]);
+		expect(h.statuses).toEqual(stBefore);
+		expect(h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt).toBe(prompt);
+	});
+});
+
 describe("(f) real profiles", () => {
 	test("every role declares tools matching the map; only researcher has web-search", () => {
 		for (const role of ROLES) {
@@ -339,6 +469,16 @@ describe("(f) real profiles", () => {
 			expect(declared).toEqual(EXPECTED_TOOLS[role]);
 			expect(declared.includes("web-search")).toBe(role === "researcher");
 		}
+	});
+	test("every role declares skills: ponytail", () => {
+		for (const role of ROLES) expect(frontmatterLine(role, "skills")).toBe("skills: ponytail");
+	});
+	test("real worker prompt appends the ponytail body after the worker body", async () => {
+		const h = makeHarness({});
+		await h.getCommand()("worker", h.ctx);
+		const prompt = h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt;
+		expect(prompt).toContain("# Ponytail");
+		expect(prompt.indexOf("# Ponytail")).toBeGreaterThan(prompt.indexOf("You are the worker"));
 	});
 	test("researcher applies declared tools in declared order, filtered to active", async () => {
 		const h = makeHarness({ activeTools: ["question", "web-search", "ls", "find", "grep", "write", "edit", "bash", "read"] });

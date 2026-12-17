@@ -30,7 +30,7 @@ Read this section before your first tool call. Role profiles hold only what is r
 5. **Facts.** Mark each fact `measured@<hash>` or `recalled`. A recalled fact that matters gets measured.
 6. **Tool truth.** Deny-edit roles (foreman, planner, researcher, reviewer, scout) have `edit`/`write` off (source: the profile `tools:` line), but Pi has no shell deny and no per-action permission table: shell writes (`rm`/`mv`/`sed -i`/`tee`/`>`, herdr typed through `bash`) stay instruction-enforced. The only shell write allowed is the brief/report redirect (worker: its owned files plus the report).
 7. **Spawn rights** come from the profile `subagents:` line (Angel: `foreman,planner,researcher`; foreman: `planner,reviewer,worker,scout,researcher`; worker/planner/reviewer/researcher: `scout`; scout: none). `orq.py spawn` refuses anything else, and a named caller spawns only inside its own family. A leaf may brief and dispatch itself only.
-8. **Model.** Pins and overrides: `ORCHESTRATION.md` Model precedence. **Ponytail:** read its `SKILL.md` (or `/skill:ponytail` if listed) before work that changes code: the smallest change that fully solves it.
+8. **Model.** Pins and overrides: `ORCHESTRATION.md` Model precedence.
 
 ## Steps are the bill
 
@@ -56,7 +56,7 @@ Every tool call re-sends the whole role context. So:
 ## Pi runtime (this temp copy)
 
 - **State isolation.** Every tree (herdr workspace) owns one complete state root: `$ORDO_PI_TMP` when set is that exact root; unset derives `/tmp/opencode/ordopi-state/trees/<workspace>` from `HERDR_WORKSPACE_ID` (pane-id prefix fallback, then `unscoped`). Inside the root: `tasks.json`, `briefs/`, `out/`, `review/`, `pi-sessions/`, `prompts/`, watcher files and locks. Unset never means live state (`~/.local/state/angel`); temp code never reads `ORQ_TMP` and refuses at import if `ORDO_PI_TMP` resolves to the live path. `orq migrate-state` splits a flat legacy root into per-tree roots. `HERDR_SOCKET_PATH` stays the live socket (comms, not state).
-- **Skills.** Pi has no skill tool: it lists each skill's name, description and path, and the model reads `SKILL.md` on a match or `/skill:<name>`. Spawn passes `--skill skills/ordo-orchestration/SKILL.md` explicitly.
+- **Skills.** Pi has no skill tool: it lists each skill's name, description and path, and the model reads `SKILL.md` on a match or `/skill:<name>`. Spawn passes `--skill skills/ordo-orchestration/SKILL.md` explicitly. The profile extension auto-loads every skill named in a profile's `skills:` line: frontmatter stripped, body appended after the profile body in the system prompt (resolution: `$ORQ_SKILLS_DIR` if set, else `<cwd>/.agents/skills`, then `~/.agents/skills`), so profiles carry no read-ponytail instruction.
 - **No in-session subagents** (no evidence in base Pi). Children are real herdr panes via `python3 skills/ordo-orchestration/scripts/orq.py spawn`, each with a registry record, watcher coverage and gate. Uninstalled example extensions are not used.
 - **Status tiers.** Tier 1: herdr's `{working, idle, done, blocked}` verbatim (confirmed for Pi). Tier 2: anything else is internal `unknown` plus a log line, never faked as `working`; delivery sequence prefers herdr `state_change_seq` when an int, else the Pi session-file size (0 if absent, `None` when the sid is unknown and no int seq). No tier 3. The `[herdr event]` literal is a load-bearing matcher.
 - **Doctor/selftest.** Doctor checks `HERDR_ENV`/pane/herdr/socket/python/rtk, the shared shell-rule hash in SKILL.md, `pi` on PATH plus version, the temp-entry print, seven readable role files with colon-form `model:` lines, and the profile/question/web-search extensions; it warns that the herdr pi integration is not installed. Selftest expectation: exit 0, FAIL = 0, PASS >= 300 (live baseline 350/0, no exact-count lock).
@@ -117,13 +117,13 @@ No acceptance output, no completion; "written" without a handle is unevidenced.
 
 ## Role profiles and tools
 
-Profiles are the single source in `skills/ordo-orchestration/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `researcher.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:` and `tools:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override. Every profile requires a `tools:` line: a missing, empty or all-unknown line is a load error that applies nothing, and the declared order is filtered to Pi's active tools. `web-search` is a search-only DuckDuckGo HTML tool declared only on researcher.
+Profiles are the single source in `skills/ordo-orchestration/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `researcher.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:`, `tools:` and `skills:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override. Every profile requires a `tools:` line: a missing, empty or all-unknown line is a load error that applies nothing, and the declared order is filtered to Pi's active tools. `web-search` is a search-only DuckDuckGo HTML tool declared only on researcher. A `skills:` line (optional, comma-separated names, e.g. `skills: ponytail`) loads each named `SKILL.md` body (frontmatter stripped) after the profile body in the prompt; an empty line, bad name, or missing/unreadable skill is a load error that applies nothing.
 
-| Role                              | Tools                                          |
-| --------------------------------- | ---------------------------------------------- |
-| angel                             | `read,bash,edit,write,grep,find,ls,question`    |
-| foreman, planner, reviewer, scout | `read,bash,grep,find,ls`                        |
-| worker                            | `read,bash,edit,write,grep,find,ls`             |
-| researcher                        | `read,bash,grep,find,ls,web-search`             |
+| Role                              | Tools                                          | Skills     |
+| --------------------------------- | ---------------------------------------------- | ---------- |
+| angel                             | `read,bash,edit,write,grep,find,ls,question`    | `ponytail` |
+| foreman, planner, reviewer, scout | `read,bash,grep,find,ls`                        | `ponytail` |
+| worker                            | `read,bash,edit,write,grep,find,ls`             | `ponytail` |
+| researcher                        | `read,bash,grep,find,ls,web-search`             | `ponytail` |
 
 Roles are what an agent _is_; the slug is what a family _works on_. Read-only and lane discipline hold by instruction, not enforcement (see Shared role rules, 6).
