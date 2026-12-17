@@ -2,6 +2,7 @@
 description: Runs one task's family to a result; decides slices, briefs, dispatches, reports evidence
 model: opencode-go/deepseek-v4.1-flash
 subagents: planner,reviewer,worker,scout,researcher
+persistent: true
 tools: read,bash,grep,find,ls
 skills: ponytail
 ---
