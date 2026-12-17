@@ -17,6 +17,34 @@ from pathlib import Path
 
 from . import lean, paths, registry, spawn
 
+GLOBAL_EXTENSIONS = Path.home() / ".pi" / "agent" / "extensions"
+CONFLICTING_EXTENSION_NAMES = ("ordo-profile.ts", "ordo-question.ts", "ordo-web-search.ts")
+
+
+def _global_extension_conflicts(root: Path) -> list[Path]:
+    """Entries under the global extensions dir that shadow what spawn loads.
+
+    A missing or unreadable root has no conflicts. An entry conflicts by
+    name, or when it resolves into an ordo-orchestration extensions dir.
+    """
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    conflicts: list[Path] = []
+    for entry in entries:
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            resolved = entry
+        resolved_ok = any(
+            part.name == "extensions" and part.parent.name == "ordo-orchestration"
+            for part in (resolved, *resolved.parents)
+        )
+        if entry.name in CONFLICTING_EXTENSION_NAMES or resolved_ok:
+            conflicts.append(entry)
+    return conflicts
+
 
 def dead_letter_count(pane: str | None = None) -> int:
     """Rows across wake-dead.<pane>.jsonl files (one pane, or all panes)."""
@@ -341,6 +369,14 @@ def cmd_doctor(_args) -> int:
             if ": " in _val and _val[:1] not in ("'", '"'):
                 _fm_ok = False
     check(_fm_ok, "SKILL.md frontmatter has name and description with YAML-safe values")
+
+    _global_conflicts = _global_extension_conflicts(GLOBAL_EXTENSIONS)
+    if _global_conflicts:
+        check(False, "conflicting global ordo extension(s): "
+              + ", ".join(str(path) for path in _global_conflicts)
+              + " (remove them; spawn loads extensions explicitly)")
+    else:
+        check(True, f"no conflicting global ordo extension under {GLOBAL_EXTENSIONS}")
 
     check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
     check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")

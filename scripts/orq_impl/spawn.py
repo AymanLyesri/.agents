@@ -19,6 +19,11 @@ from pathlib import Path
 
 from . import paths, registry
 
+# Readiness bound for `herdr agent start`: a healthy start took ~3 s;
+# 30 s is herdr's own default.
+START_TIMEOUT_MS = 30000
+
+
 def role_model(role: str) -> str:
     try:
         text = (paths.AGENTS / f"{role}.md").read_text()
@@ -88,7 +93,7 @@ def pi_argv(role: str, name: str, pane_id: str, override: str | None, sid: str) 
         tail.append("--profile-keep-model")
     return [
         "herdr", "agent", "start", name, "--kind", "pi", "--pane", str(pane_id),
-        "--timeout", "60000", "--",
+        "--timeout", str(START_TIMEOUT_MS), "--",
         *tail,
     ]
 
@@ -174,6 +179,24 @@ def ensure_watcher(pane: str) -> str:
     return f"watcher started (pid {started_pid}) for root {pane}"
 
 
+def start_failure_detail(pane_id: str) -> str:
+    """Pane snapshot lines that explain a failed `herdr agent start`.
+
+    Keeps the lines the pi CLI marks as `Error:`/`Hint:`; with none,
+    falls back to the last 5 non-empty snapshot lines. Empty when the
+    pane cannot be read.
+    """
+    try:
+        proc = paths.run(["herdr", "pane", "read", str(pane_id), "--lines", "40"], timeout=15)
+    except Exception:
+        return ""
+    lines = [line.strip() for line in f"{proc.stdout or ''}\n{proc.stderr or ''}".splitlines()]
+    picked = [line for line in lines if line.startswith(("Error:", "Hint:"))]
+    if not picked:
+        picked = [line for line in lines if line][-5:]
+    return "\n".join(picked).strip()[:1000]
+
+
 def cmd_spawn(args) -> int:
     role, slug = args.role, args.slug
     if role not in paths.ROLES:
@@ -241,21 +264,26 @@ def cmd_spawn(args) -> int:
         paths.log(f"spawn timing split-move {name}: {time.monotonic() - _split_t0:.3f}s", paths.self_pane() or None)
 
         _start_t0 = time.monotonic()
+        started = None
         last = ""
-        for _ in range(5):
+        try:
             started = paths.run(
                 pi_argv(role, name, pane_id, getattr(args, "model", None), sid),
-                timeout=120,
+                timeout=50,
             )
             last = (started.stderr or started.stdout).strip()
+        except subprocess.TimeoutExpired as error:
+            last = str(error)
+        started_ok = False
+        if started is not None and started.returncode == 0:
             try:
-                if json.loads(started.stdout).get("result", {}).get("agent"):
-                    break
-            except json.JSONDecodeError:
-                pass
-            time.sleep(1)
-        else:
-            raise paths.OrqError(f"start failed: {last[:300]}")
+                started_ok = bool(json.loads(started.stdout).get("result", {}).get("agent"))
+            except (json.JSONDecodeError, AttributeError):
+                started_ok = False
+        if not started_ok:
+            detail = start_failure_detail(pane_id)
+            reason = "\n".join(part for part in (detail, last.strip()[:300]) if part)[:1200]
+            raise paths.OrqError(f"start failed: {reason}")
         paths.log(f"spawn timing start {name}: {time.monotonic() - _start_t0:.3f}s", paths.self_pane() or None)
 
         existing = paths.read_allow(paths.require_pane())
