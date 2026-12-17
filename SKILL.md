@@ -9,7 +9,7 @@ _File budget: 16 KB (~4,000 tokens). Keep this file under it: trim or move detai
 
 Core procedure shared by every role. Orchestrator-only procedure — the Angel contract, task families and registry, routing, decomposition, spawn/dispatch and the watcher, model pins, landing, review gate, exception taxonomy, red flags — is in `ORCHESTRATION.md` beside this file: Angel and foreman read both; leaf roles (planner, worker, reviewer, scout, researcher) read this file only.
 
-**Skill precedence.** Ordo stages (intake, planning, working, review, verify-at-landing) win over another skill's step order. Read another skill only for domain work no stage covers (Pi: read its `SKILL.md`, or `/skill:<name>` if Pi lists it).
+**Skill precedence.** Ordo stages (intake, planning, working, review, verify-at-landing) win over another skill's step order; another skill's wait guidance never applies to a child agent (Ordo Wait rule wins). Read another skill only for domain work no stage covers (Pi: read its `SKILL.md`, or `/skill:<name>` if Pi lists it).
 
 ## Shared role rules (every role)
 
@@ -29,7 +29,7 @@ Read this section before your first tool call. Role profiles hold only what is r
 4. **Reads.** Start from the brief; its dossier is measured fact. Range-first (`offset`/`limit`), batch greps with alternation. Skip `node_modules`, vendor, `target`, `dist`, build output, lockfiles, generated code, other families' plans, and "understand the codebase" greps unless the brief names them. Where code and brief disagree, the code wins and the wrong fact is the briefer's.
 5. **Facts.** Mark each fact `measured@<hash>` or `recalled`. A recalled fact that matters gets measured.
 6. **Tool truth.** Deny-edit roles (foreman, planner, researcher, reviewer, scout) have `edit`/`write` off (source: the profile `tools:` line), but Pi has no shell deny and no per-action permission table: shell writes (`rm`/`mv`/`sed -i`/`tee`/`>`, herdr typed through `bash`) stay instruction-enforced. The only shell write allowed is the brief/report redirect (worker: its owned files plus the report).
-7. **Spawn rights** come from the profile `subagents:` line (Angel: `foreman,planner,researcher`; foreman: `planner,reviewer,worker,scout,researcher`; worker/planner/reviewer/researcher: `scout`; scout: none). `orq.py spawn` refuses anything else, and a named caller spawns only inside its own family. A leaf may brief and dispatch itself only.
+7. **Spawn rights** come from the profile `subagents:` line (Angel: `foreman,planner,researcher`; foreman: `planner,reviewer,worker,scout,researcher`; worker/planner/reviewer/researcher: `scout`; scout: none). `orq.py spawn` refuses anything else, and a named caller spawns only inside its own family. A leaf may brief and dispatch itself only. Never wait on a child you spawned: no `herdr agent wait`, `herdr agent prompt --wait`, sleep or poll; dispatch and end the turn, and the watcher wake brings the settle.
 8. **Model.** Pins and overrides: `ORCHESTRATION.md` Model precedence.
 
 ## Steps are the bill
