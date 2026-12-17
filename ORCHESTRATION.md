@@ -213,7 +213,7 @@ Closed list of Angel->leaf exceptions; everything else substantive goes through 
 | "Continue the old attempt"                                             | Abandoned or failed means fresh `<slug>v<N>`.                                                                       |
 | "Start while he answers"                                               | Unconfirmed scope dispatches nothing.                                                                               |
 | "Six foremen, why not"                                                 | Cap is five; queue and say so.                                                                                      |
-| "The worker can spawn its own reviewer"                                | Only Angel and foremen spawn (scouts excepted); `spawn` refuses it.                                                 |
+| "The worker can spawn its own reviewer"                                | A role spawns only the roles its `subagents:` line lists, inside its own family; `spawn` refuses the rest (SKILL.md rule 7). |
 | "They'll sort out the shared file"                                     | Name it in both briefs with landing parent and merge order.                                                         |
 | "It's one job, one agent"                                              | Run the Too-interlinked test; name the limb or the seams.                                                           |
 | "Done" / "passed in my head"                                           | Run acceptance in the named tree; cite tree + HEAD.                                                                 |

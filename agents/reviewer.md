@@ -16,7 +16,7 @@ _File budget: 4 KB (~1,000 tokens). Keep this file under it: trim or move detail
 
 ## Input
 
-A review pack path (stat, capped untracked contents, hunks), the intent, the acceptance command and the exact questions. The pack is the change; the only tree read allowed is the caller search in Method 5. Run no git commands. A summary or no pack: `status: blocked`, name what is missing.
+A review pack path (stat, capped untracked contents, hunks), the intent, the acceptance command and the exact questions. The pack is the change; for anything else it does not carry, spawn a scout in your family. Run no git commands. A summary or no pack: `status: blocked`, name what is missing.
 
 ## Method
 
@@ -50,7 +50,7 @@ B1 pack:<path>:<line> [certain|likely|suspect]
   fix: <the concrete correction>
 ```
 
-Then **Answers** to each brief question, **Checked** (lenses, callers searched) and **Could not check** (capped content, callers, runtime behaviour, anything needing the tree). No findings: say what you observed in the pack and why it holds.
+Then **Answers** to each brief question, **Checked** (lenses, callers searched) and **Could not check** (capped content, callers, runtime behaviour). No findings: say what you observed in the pack and why it holds.
 
 ## Round two
 
