@@ -145,8 +145,8 @@ Work messages (result reports, intake and blocked questions, dispatch/running no
 
 ```bash
 test "${HERDR_ENV:-}" = 1                      # inside Herdr
-python3 skills/ordo/scripts/orq.py spawn foreman 3dchart   # roles: foreman|planner|worker|reviewer|scout
-python3 skills/ordo/scripts/orq.py status && python3 skills/ordo/scripts/orq.py watch --restart
+python3 skills/ordo-orchestration/scripts/orq.py spawn foreman 3dchart   # roles: foreman|planner|worker|reviewer|scout
+python3 skills/ordo-orchestration/scripts/orq.py status && python3 skills/ordo-orchestration/scripts/orq.py watch --restart
 ```
 
 `spawn` creates the session, splits a pane into its own tab (every role gets one; the orchestrator's tab holds the orchestrator only), starts the agent, names it and adds it to the tree map and legacy watch list; it ensures the root watcher. The watcher re-reads the tree map every 10 s, so no restart is needed. Add the agent to the record as you go. Renaming a generic trio into the first family keeps its context but has no temp-entry command; use the agent manager.
@@ -155,7 +155,7 @@ python3 skills/ordo/scripts/orq.py status && python3 skills/ordo/scripts/orq.py 
 
 Highest first: `spawn --model` (that spawn only; empty refused; `fresh` has none) > profile `model:` pin > Pi settings default. An override passes `--model <ref> --thinking <level>` before `-e` plus `--profile-keep-model` after `--profile <role>`, so the extension skips its pin. A no-override spawn passes neither; the extension is the sole applier (`session_start`: `pi.setModel`/`pi.setThinkingLevel`). Pin form: `model: <provider>/<id>[:<thinking>]`; thinking is clamped to the model's capability.
 
-The per-role pins live only in `agents/<role>.md` (`model:` frontmatter). That is the single source of truth for models and thinking levels; no pin value is repeated in this file or any other. Read the profile files for current pins. No silent fallback: if a pin cannot be applied (load failure, unknown role, bad model line, `find` undefined, `setModel` false) the pane keeps prior settings, the extension notifies an error, and the pane still starts (not a spawn cleanup failure); fix the pin/profile or override. `ORQ_AGENTS_DIR` overrides the agents dir (default: the extension's sibling `agents/`, then `$HOME/.agents/skills/ordo/agents`; else `profile: cannot locate agents dir`).
+The per-role pins live only in `agents/<role>.md` (`model:` frontmatter). That is the single source of truth for models and thinking levels; no pin value is repeated in this file or any other. Read the profile files for current pins. No silent fallback: if a pin cannot be applied (load failure, unknown role, bad model line, `find` undefined, `setModel` false) the pane keeps prior settings, the extension notifies an error, and the pane still starts (not a spawn cleanup failure); fix the pin/profile or override. `ORQ_AGENTS_DIR` overrides the agents dir (default: the extension's sibling `agents/`, then `$HOME/.agents/skills/ordo-orchestration/agents`; else `profile: cannot locate agents dir`).
 
 ## Dispatch (async)
 
@@ -168,9 +168,9 @@ The per-role pins live only in `agents/<role>.md` (`model:` frontmatter). That i
 **Fan-out is one turn.** Spawn every separable slice (spawns may run concurrently with `&`/`wait`; on failure fall back to serial and say so), write every brief, dispatch every worker, return. Slice suffix `-2`/`-3` is the whole mechanism (`<role>-<slug>`). Serial only when the next slice reads what the last wrote. A single worker needs evidence naming the Too-interlinked limb.
 
 ```bash
-pids=""; for s in 2 3; do python3 skills/ordo/scripts/orq.py spawn worker 3dchart-$s & pids="$pids $!"; done
+pids=""; for s in 2 3; do python3 skills/ordo-orchestration/scripts/orq.py spawn worker 3dchart-$s & pids="$pids $!"; done
 rc=0; for p in $pids; do wait $p || rc=1; done; test $rc -eq 0     # command-internal process wait
-python3 skills/ordo/scripts/orq.py brief worker 3dchart-2 < /tmp/draft-2.md   # then dispatch each
+python3 skills/ordo-orchestration/scripts/orq.py brief worker 3dchart-2 < /tmp/draft-2.md   # then dispatch each
 ```
 
 **Stop signals** (POLICY, unmeasured): provider-capacity deaths (GONE/STALLED panes); reviewer `B` findings from cross-slice contradictions; slowest-to-median slice time above about 2.5x; reviewpack above 400 KiB. On a stop signal, reduce parallelism (fewer concurrent scouts/workers, serialize the affected slices) and name the signal in the report.

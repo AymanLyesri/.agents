@@ -108,7 +108,7 @@ describe("helpers", () => {
 		delete process.env.ORQ_AGENTS_DIR;
 		const dir = resolveAgentsDir();
 		expect(dir).toBeTruthy();
-		expect(dir!.endsWith(join("skills", "ordo", "agents")) || dir!.includes("ordo")).toBe(true);
+		expect(dir!.endsWith(join("skills", "ordo-orchestration", "agents")) || dir!.includes("ordo")).toBe(true);
 	});
 });
 

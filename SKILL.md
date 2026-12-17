@@ -1,5 +1,5 @@
 ---
-name: ordo
+name: ordo-orchestration
 description: Core procedure shared by every ordo role running under Herdr (HERDR_ENV=1), covering role rules, orq commands, briefs, report convention and role profiles. Orchestrator routing, decomposition, task families, dispatch and watcher, model pins, landing and review gate live in ORCHESTRATION.md beside this file. Use when a task arrives in ordo.
 ---
 
@@ -56,14 +56,14 @@ Every tool call re-sends the whole role context. So:
 ## Pi runtime (this temp copy)
 
 - **State isolation.** Every tree (herdr workspace) owns one complete state root: `$ORDO_PI_TMP` when set is that exact root; unset derives `/tmp/opencode/ordopi-state/trees/<workspace>` from `HERDR_WORKSPACE_ID` (pane-id prefix fallback, then `unscoped`). Inside the root: `tasks.json`, `briefs/`, `out/`, `review/`, `pi-sessions/`, `prompts/`, watcher files and locks. Unset never means live state (`~/.local/state/angel`); temp code never reads `ORQ_TMP` and refuses at import if `ORDO_PI_TMP` resolves to the live path. `orq migrate-state` splits a flat legacy root into per-tree roots. `HERDR_SOCKET_PATH` stays the live socket (comms, not state).
-- **Skills.** Pi has no skill tool: it lists each skill's name, description and path, and the model reads `SKILL.md` on a match or `/skill:<name>`. Spawn passes `--skill skills/ordo/SKILL.md` explicitly.
-- **No in-session subagents** (no evidence in base Pi). Children are real herdr panes via `python3 skills/ordo/scripts/orq.py spawn`, each with a registry record, watcher coverage and gate. Uninstalled example extensions are not used.
+- **Skills.** Pi has no skill tool: it lists each skill's name, description and path, and the model reads `SKILL.md` on a match or `/skill:<name>`. Spawn passes `--skill skills/ordo-orchestration/SKILL.md` explicitly.
+- **No in-session subagents** (no evidence in base Pi). Children are real herdr panes via `python3 skills/ordo-orchestration/scripts/orq.py spawn`, each with a registry record, watcher coverage and gate. Uninstalled example extensions are not used.
 - **Status tiers.** Tier 1: herdr's `{working, idle, done, blocked}` verbatim (confirmed for Pi). Tier 2: anything else is internal `unknown` plus a log line, never faked as `working`; delivery sequence prefers herdr `state_change_seq` when an int, else the Pi session-file size (0 if absent, `None` when the sid is unknown and no int seq). No tier 3. The `[herdr event]` literal is a load-bearing matcher.
 - **Doctor/selftest.** Doctor checks `HERDR_ENV`/pane/herdr/socket/python/rtk, the shared shell-rule hash in SKILL.md, `pi` on PATH plus version, the temp-entry print, six readable role files with colon-form `model:` lines, and the profile extension; it warns that the herdr pi integration is not installed. Selftest expectation: exit 0, FAIL = 0, PASS >= 300 (live baseline 350/0, no exact-count lock).
 
 ## Orq commands
 
-One program does the mechanical work (`python3 skills/ordo/scripts/orq.py`, shim over `orq_impl/`, stdlib). Always the explicit temp path, never a bare global or symlink; run from the repo/worktree root containing `skills/ordo/` (spawn and `--skill` derive an absolute path from `__file__`). It acts on conditions a command can see, never judgement. Landing note: root `.gitignore` `/skills/*` hides this directory until the integrator whitelists or force-adds it.
+One program does the mechanical work (`python3 skills/ordo-orchestration/scripts/orq.py`, shim over `orq_impl/`, stdlib). Always the explicit temp path, never a bare global or symlink; run from the repo/worktree root containing `skills/ordo-orchestration/` (spawn and `--skill` derive an absolute path from `__file__`). It acts on conditions a command can see, never judgement. Landing note: root `.gitignore` `/skills/*` hides this directory until the integrator whitelists or force-adds it.
 
 ```
 spawn <role> <slug> [--model p/m] [--dry-run]   own tab, honours $HERDR_SPAWN_CWD, idempotent ("exists", exit 0); foreman needs scope or --no-scope "<reason>"
@@ -95,10 +95,10 @@ A reused agent already holds the thread: brief the delta only, never replay a pl
 The cheap read-only role: one factual question, fixed output shape (answer, `path:line` facts with verbatim quotes, commands, unknowns). Cheaper only via a narrow brief, not a cheaper model. Route to it: "where is X", "what does this do", "which command runs the tests", "quote the type/field". Not decisions, trade-offs or recommendations (that is the planner). A one-grep lookup stays inline.
 
 ```bash
-python3 skills/ordo/scripts/orq.py brief scout 3dchart <<'EOF'
+python3 skills/ordo-orchestration/scripts/orq.py brief scout 3dchart <<'EOF'
 Where does the board get its widget specs and what clamps minW? Quote the types and clamp functions verbatim.
 EOF
-python3 skills/ordo/scripts/orq.py dispatch scout 3dchart
+python3 skills/ordo-orchestration/scripts/orq.py dispatch scout 3dchart
 ```
 
 Treat output as evidence with a coverage note; where it says `recalled`, go measure. Several scouts may run in parallel (one per subtree or question); slices for one worker slice merge into one dossier, stamped with the scout header's head as `measured@<hash>`, carrying dirty/clean state and open questions.
@@ -117,7 +117,7 @@ No acceptance output, no completion; "written" without a handle is unevidenced.
 
 ## Role profiles and tools
 
-Profiles are the single source in `skills/ordo/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:` and `tools:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override. A `tools:` frontmatter line (only angel.md has one) overrides the defaults below (comma-separated, declared order, filtered to Pi's active tools).
+Profiles are the single source in `skills/ordo-orchestration/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:` and `tools:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override. A `tools:` frontmatter line (only angel.md has one) overrides the defaults below (comma-separated, declared order, filtered to Pi's active tools).
 
 | Role                              | Tools                                        |
 | --------------------------------- | -------------------------------------------- |

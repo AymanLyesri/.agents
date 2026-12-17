@@ -87,7 +87,7 @@ export function agentsDirCandidates(): string[] {
 	} catch {}
 	// (6) well-known install location, last so the sibling lookups win when they work
 	const home = process.env.HOME || homedir();
-	if (home) out.push(join(home, ".agents", "skills", "ordo", "agents"));
+	if (home) out.push(join(home, ".agents", "skills", "ordo-orchestration", "agents"));
 	return out;
 }
 
