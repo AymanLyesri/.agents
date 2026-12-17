@@ -344,6 +344,7 @@ def cmd_doctor(_args) -> int:
 
     check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
     check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")
+    check((paths.SKILL / "extensions" / "web-search.ts").is_file(), f"web-search extension readable ({paths.SKILL / 'extensions' / 'web-search.ts'})")
 
     models: dict[str, str] = {}
     for role in DOCTOR_ROLES:
