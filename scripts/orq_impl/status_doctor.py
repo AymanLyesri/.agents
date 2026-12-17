@@ -19,29 +19,43 @@ from . import lean, paths, registry, spawn
 
 GLOBAL_EXTENSIONS = Path.home() / ".pi" / "agent" / "extensions"
 CONFLICTING_EXTENSION_NAMES = ("ordo-profile.ts", "ordo-question.ts", "ordo-web-search.ts")
+EXTENSION_TARGET_NAMES = ("profile.ts", "question.ts", "web-search.ts")
 
 
 def _global_extension_conflicts(root: Path) -> list[Path]:
     """Entries under the global extensions dir that shadow what spawn loads.
 
-    A missing or unreadable root has no conflicts. An entry conflicts by
-    name, or when it resolves into an ordo-orchestration extensions dir.
+    A missing or unreadable root has no conflicts. A live symlink whose
+    target is this skill's profile.ts (or the one reached through the
+    global ~/.agents symlink) is allowed. Any other entry conflicts by
+    name, when it resolves into an ordo-orchestration extensions dir, or
+    when its target is a profile/question/web-search extension in any
+    extensions dir.
     """
     try:
         entries = sorted(root.iterdir())
     except OSError:
         return []
+    canonical = {
+        (paths.SKILL / "extensions" / "profile.ts").resolve(),
+        (Path.home() / ".agents" / "skills" / "ordo-orchestration" / "extensions" / "profile.ts").resolve(),
+    }
     conflicts: list[Path] = []
     for entry in entries:
         try:
             resolved = entry.resolve()
         except OSError:
             resolved = entry
+        if entry.is_symlink() and resolved.is_file() and resolved in canonical:
+            continue
         resolved_ok = any(
             part.name == "extensions" and part.parent.name == "ordo-orchestration"
             for part in (resolved, *resolved.parents)
         )
-        if entry.name in CONFLICTING_EXTENSION_NAMES or resolved_ok:
+        shadow = resolved.name in EXTENSION_TARGET_NAMES and any(
+            part.name == "extensions" for part in resolved.parents
+        )
+        if entry.name in CONFLICTING_EXTENSION_NAMES or resolved_ok or shadow:
             conflicts.append(entry)
     return conflicts
 
@@ -374,7 +388,7 @@ def cmd_doctor(_args) -> int:
     if _global_conflicts:
         check(False, "conflicting global ordo extension(s): "
               + ", ".join(str(path) for path in _global_conflicts)
-              + " (remove them; spawn loads extensions explicitly)")
+              + " (remove them; only a symlink resolving to the installed or this skill's extensions/profile.ts is allowed)")
     else:
         check(True, f"no conflicting global ordo extension under {GLOBAL_EXTENSIONS}")
 

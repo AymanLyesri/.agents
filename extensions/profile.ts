@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROLES = ["angel", "foreman", "planner", "researcher", "reviewer", "scout", "worker"];
@@ -51,6 +51,33 @@ export function toolsForRole(activeTools: string[], declared: string[]): string[
 	return declared.filter((n) => activeTools.includes(n));
 }
 
+// Explicit -e/--extension arguments naming an extensions/profile.ts, as realpaths.
+function explicitProfileExtensions(): string[] {
+	const out: string[] = [];
+	const home = process.env.HOME || homedir();
+	try {
+		const argv = process.argv ?? [];
+		for (let i = 0; i < argv.length; i++) {
+			let v: string | undefined;
+			if ((argv[i] === "-e" || argv[i] === "--extension") && argv[i + 1]) v = argv[i + 1];
+			else if (argv[i].startsWith("--extension=")) v = argv[i].slice("--extension=".length);
+			else if (argv[i].startsWith("-e=")) v = argv[i].slice(3);
+			if (!v) continue;
+			// Normalize the way pi does before touching the filesystem.
+			try {
+				if (v.startsWith("~/")) v = join(home, v.slice(2));
+				else if (v.startsWith("file://")) v = fileURLToPath(v);
+				v = resolve(v);
+				if (statSync(v).isDirectory()) v = join(v, "profile.ts");
+				if (!statSync(v).isFile()) continue;
+			} catch { continue; }
+			if (!v.replace(/\\/g, "/").endsWith("extensions/profile.ts")) continue;
+			try { out.push(realpathSync(v)); } catch {}
+		}
+	} catch {}
+	return out;
+}
+
 export function agentsDirCandidates(): string[] {
 	const out: string[] = [];
 	const env = process.env.ORQ_AGENTS_DIR;
@@ -69,18 +96,7 @@ export function agentsDirCandidates(): string[] {
 		if (typeof __dirname !== "undefined" && __dirname) out.push(join(__dirname, "..", "agents"));
 	} catch {}
 	// (5) argv -e/--extension scan for .../extensions/profile.ts
-	try {
-		const argv = process.argv ?? [];
-		for (let i = 0; i < argv.length; i++) {
-			let v: string | undefined;
-			if ((argv[i] === "-e" || argv[i] === "--extension") && argv[i + 1]) v = argv[i + 1];
-			else if (argv[i].startsWith("--extension=")) v = argv[i].slice("--extension=".length);
-			else if (argv[i].startsWith("-e=")) v = argv[i].slice(3);
-			if (v && v.replace(/\\/g, "/").endsWith("extensions/profile.ts")) {
-				out.push(join(dirname(v), "..", "agents"));
-			}
-		}
-	} catch {}
+	for (const v of explicitProfileExtensions()) out.push(join(dirname(v), "..", "agents"));
 	// (6) well-known install location, last so the sibling lookups win when they work
 	const home = process.env.HOME || homedir();
 	if (home) out.push(join(home, ".agents", "skills", "ordo-orchestration", "agents"));
@@ -129,6 +145,11 @@ type PiLike = {
 };
 
 export default function profileExtension(pi: PiLike) {
+	// A discovered copy must yield to an explicit -e copy; no latch, so reloads and new sessions re-register.
+	let self = "";
+	try { self = realpathSync(fileURLToPath(import.meta.url)); } catch {}
+	const explicit = explicitProfileExtensions();
+	if (explicit.length && !explicit.includes(self)) return { applyProfile: async () => false };
 	let activeRole: string | undefined;
 	let activeBody = "";
 

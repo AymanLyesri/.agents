@@ -2,6 +2,7 @@ import { describe, test, expect, afterEach } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import profileExtension, {
 	ROLES,
 	stripFrontmatter, parseModel, toolsForRole, agentsDirCandidates, resolveAgentsDir,
@@ -22,10 +23,11 @@ afterEach(() => {
 function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?: Record<string, any>; activeTools?: string[] } = {}) {
 	const calls: string[] = [];
 	const handlers: Record<string, any> = {};
+	const flagOpts: Record<string, any> = {};
 	let commandHandler: any;
 	const flags = opts.flags ?? {};
 	const pi: any = {
-		registerFlag: (n: string) => calls.push(`registerFlag:${n}`),
+		registerFlag: (n: string, o: any) => { calls.push(`registerFlag:${n}`); flagOpts[n] = o; },
 		getFlag: (n: string) => flags[n],
 		registerCommand: (n: string, o: any) => { calls.push(`registerCommand:${n}`); commandHandler = o.handler; },
 		on: (ev: string, h: any) => { handlers[ev] = h; },
@@ -53,7 +55,7 @@ function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?:
 	};
 	profileExtension(pi);
 	calls.length = 0; // registration noise
-	return { pi, ctx, handlers, calls, notifications, statuses, getCommand: () => commandHandler };
+	return { pi, ctx, handlers, calls, notifications, statuses, flagOpts, getCommand: () => commandHandler };
 }
 const setters = (calls: string[]) => calls.filter((c) => /^(setModel|setThinkingLevel|setActiveTools|setStatus)/.test(c));
 // Pins live in agents/<role>.md (single source); tests read them instead of hardcoding.
@@ -131,6 +133,11 @@ describe("helpers", () => {
 		expect(dir).toBeTruthy();
 		expect(dir!.endsWith("agents")).toBe(true);
 		expect(existsSync(join(dir!, "worker.md"))).toBe(true);
+	});
+	test("factory registers profile flags with defaults", () => {
+		const h = makeHarness();
+		expect(h.flagOpts.profile.default).toBe("angel");
+		expect(h.flagOpts["profile-keep-model"].default).toBe(false);
 	});
 });
 
@@ -467,6 +474,40 @@ describe("(g) skills: frontmatter", () => {
 		expect(setters(h.calls)).toEqual([]);
 		expect(h.statuses).toEqual(stBefore);
 		expect(h.handlers.before_agent_start({ systemPrompt: "BASE" }).systemPrompt).toBe(prompt);
+	});
+});
+
+describe("(h) duplicate profile extension in one load", () => {
+	const extPath = fileURLToPath(new URL("../extensions/profile.ts", import.meta.url));
+	const savedArgv = process.argv;
+	afterEach(() => { process.argv = savedArgv; });
+
+	test("reload: a second load with no explicit argv still registers", () => {
+		const h1 = makeHarness();
+		const h2 = makeHarness();
+		for (const h of [h1, h2]) {
+			expect(h.flagOpts.profile.default).toBe("angel");
+			expect(h.getCommand()).toBeDefined();
+			expect(Object.keys(h.handlers)).toContain("session_start");
+		}
+	});
+	test("explicit -e copy registers; a discovered copy yields to it", () => {
+		const other = mkdtempSync(join(tmpdir(), "orq-argv-ext-"));
+		tempDirs.push(other);
+		mkdirSync(join(other, "extensions"));
+		writeFileSync(join(other, "extensions", "profile.ts"), "// another copy\n");
+		process.argv = ["pi", "-e", join(other, "extensions", "profile.ts")];
+		const hOther = makeHarness();
+		expect(hOther.flagOpts).toEqual({});
+		expect(hOther.getCommand()).toBeUndefined();
+		expect(Object.keys(hOther.handlers)).toEqual([]);
+		for (const explicit of [extPath, `file://${extPath}`]) {
+			process.argv = ["pi", "-e", explicit];
+			const hSelf = makeHarness();
+			expect(hSelf.flagOpts.profile.default).toBe("angel");
+			expect(hSelf.getCommand()).toBeDefined();
+			expect(Object.keys(hSelf.handlers)).toContain("session_start");
+		}
 	});
 });
 
