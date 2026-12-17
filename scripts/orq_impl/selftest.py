@@ -2995,10 +2995,16 @@ def selftest() -> int:
         ext_clean = ext_tmp / "clean"
         ext_clean.mkdir()
         (ext_clean / "herdr-agent-state.ts").write_text("// unrelated\n")
+        (ext_clean / "ordo-profile.ts").symlink_to(paths.SKILL / "extensions" / "profile.ts")
         ext_name_conflict = ext_tmp / "ordo-profile.ts"
         ext_name_conflict.write_text("// stale global copy\n")
         ext_web_conflict = ext_tmp / "ordo-web-search.ts"
         ext_web_conflict.write_text("// stale web-search copy\n")
+        ext_other_profile = ext_tmp / "other" / "extensions" / "profile.ts"
+        ext_other_profile.parent.mkdir(parents=True)
+        ext_other_profile.write_text("// another checkout's profile\n")
+        ext_shadow_conflict = ext_tmp / "custom-name.ts"
+        ext_shadow_conflict.symlink_to(ext_other_profile)
         ext_resolved_target = ext_tmp / "nested" / "ordo-orchestration" / "extensions" / "custom.ts"
         ext_resolved_target.parent.mkdir(parents=True)
         ext_resolved_target.write_text("// ordo copy\n")
@@ -3010,16 +3016,19 @@ def selftest() -> int:
         try:
             _doctor_stubs("worker")
             ext_clean_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
+            clean_conflicts = status_doctor._global_extension_conflicts(ext_clean)
             status_doctor.GLOBAL_EXTENSIONS = ext_tmp
             ext_dirty_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
         finally:
             _uncap(ext_real)
             shutil.rmtree(ext_tmp, ignore_errors=True)
-        check("doctor global extensions (new): clean dir OK; conflicting names and resolving copies FAIL naming each path, one check line",
+        check("doctor global extensions (new): clean dir with the canonical profile symlink OK; conflicting names and resolving copies FAIL naming each path, one check line",
               f"OK   no conflicting global ordo extension under {ext_clean}" in ext_clean_text
+              and clean_conflicts == []
               and "FAIL conflicting global ordo extension(s):" in ext_dirty_text
               and str(ext_name_conflict) in ext_dirty_text
               and str(ext_web_conflict) in ext_dirty_text
+              and str(ext_shadow_conflict) in ext_dirty_text
               and str(ext_resolved_conflict) in ext_dirty_text
               and str(ext_dir_conflict) in ext_dirty_text
               and "remove" in ext_dirty_text
@@ -3028,6 +3037,24 @@ def selftest() -> int:
               and status_doctor._global_extension_conflicts(ext_tmp / "missing") == [],
               f"clean={[l for l in ext_clean_text.splitlines() if 'global ordo' in l]} "
               f"dirty={[l for l in ext_dirty_text.splitlines() if 'global ordo' in l]}")
+        d2_tmp = Path(tempfile.mkdtemp(prefix="orq-selftest-ext-d2-", dir=paths.TMP))
+        try:
+            d2_skill = d2_tmp / "skill"
+            (d2_skill / "extensions").mkdir(parents=True)
+            (d2_skill / "extensions" / "profile.ts").symlink_to(d2_skill / "extensions" / "gone.ts")
+            d2_root = d2_tmp / "root"
+            d2_root.mkdir()
+            d2_entry = d2_root / "ordo-profile.ts"
+            d2_entry.symlink_to(d2_skill / "extensions" / "profile.ts")
+            d2_real = _set([(paths, "SKILL", d2_skill)])
+            try:
+                d2_conflicts = status_doctor._global_extension_conflicts(d2_root)
+            finally:
+                _uncap(d2_real)
+            check("doctor global extensions (new): dangling canonical symlink is not exempt",
+                  d2_conflicts == [d2_entry], f"conflicts={d2_conflicts}")
+        finally:
+            shutil.rmtree(d2_tmp, ignore_errors=True)
         agents_tmp = paths.TMP / "selftest-doctor-agents"
         shutil.rmtree(agents_tmp, ignore_errors=True)
         agents_tmp.mkdir(parents=True)
