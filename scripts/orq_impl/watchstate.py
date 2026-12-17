@@ -371,9 +371,32 @@ class WatchStateMixin:
         if self.last_snapshot_count == 0:
             return  # empty snapshot is a fault, not evidence: defer to the next healthy one
         entries = sorted(self._restored_pending, key=lambda entry: entry.get("enq_wall") or 0)
+        total = len(entries)
         flush_wall = self._restored_flush_wall
         self._restored_pending = []
         self._restored_flush_wall = None
+        # A family retired while we were down is not news: drop its restored
+        # settles before the defer/valid partition, so they are never
+        # deferred or re-queued (fail-open on an unreadable registry).
+        retired_names: list[str] = []
+        try:
+            reg = registry.load_registry()
+        except paths.OrqError:
+            reg = None
+        if reg is not None:
+            live_entries: list[dict] = []
+            for entry in entries:
+                if self.retired_family(entry["name"], reg):
+                    retired_names.append(entry["name"])
+                    cid = entry.get("chain")
+                    if isinstance(cid, str) and cid:
+                        pid = self._pid_for_name(entry["name"])
+                        flushed = self.chain_flushed.setdefault(cid, [])
+                        if pid and pid not in flushed:
+                            flushed.append(pid)
+                else:
+                    live_entries.append(entry)
+            entries = live_entries
         # Present in this snapshot only: a retained-absent baseline entry (pid in
         # self.absent) proves nothing about the child now.
         by_name = {entry["name"]: entry for pid, entry in self.panes.items()
@@ -443,7 +466,10 @@ class WatchStateMixin:
                 self.flush_at = paths.now()  # past = fire on next timers
             else:
                 self.flush_at = None
-        dropped = len(entries) - len(valid) - len(deferred)
+        dropped = total - len(valid) - len(deferred)
+        if retired_names:
+            paths.log(f"stale pending dropped (family retired): "
+                      f"{','.join(sorted(set(retired_names)))}", self.pane)
         if dropped or deferred:
             paths.log(f"restored pending: kept {len(valid)}, dropped {dropped}, "
                 f"deferred {len(deferred)} (not settled at seq)", self.pane)

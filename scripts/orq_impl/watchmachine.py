@@ -224,6 +224,31 @@ class WatchMachineMixin:
         if not originals:
             self._recompute_flush_at()
             return
+        try:
+            reg = registry.load_registry()
+        except paths.OrqError:
+            reg = None
+        if reg is not None:
+            stale = [orig for orig in originals
+                     if self.retired_family(orig.get("name") or "", reg)]
+            if stale:
+                stale_names = {orig["name"] for orig in stale}
+                for name in stale_names:
+                    self.pending.pop(name, None)
+                for orig in stale:
+                    cid = orig.get("chain") if isinstance(orig, dict) else None
+                    if isinstance(cid, str) and cid:
+                        pid = self._pid_for_name(orig["name"])
+                        flushed = self.chain_flushed.setdefault(cid, [])
+                        if pid and pid not in flushed:
+                            flushed.append(pid)
+                originals = [orig for orig in originals if orig["name"] not in stale_names]
+                self._recompute_flush_at()
+                self._save_state()
+                paths.log(f"stale pending dropped (family retired): "
+                          f"{','.join(sorted(stale_names))}", self.pane)
+                if not originals:
+                    return
         items = []
         for orig in originals:
             items.append({"name": orig["name"], "status": orig["status"],
@@ -432,6 +457,53 @@ class WatchMachineMixin:
         """The family closed itself: its report is the settle, not a step."""
         record = self.family_record(name, registry)
         return record is not None and record.get("stage") == "shipped"
+
+    def _purge_stale_pending(self) -> None:
+        """Drop queued settles (pending and restored) whose family is retired.
+
+        A retire between enqueue and flush would otherwise still prompt the
+        parent about work the owner stopped. Fail-open on an unreadable
+        registry. A dropped chained settle counts its pid as flushed so a live
+        residual chain can still complete.
+        """
+        if not self.pending and not self._restored_pending:
+            return
+        try:
+            reg = registry.load_registry()
+        except paths.OrqError:
+            return
+        dropped: list[str] = []
+        for name in list(self.pending):
+            if not isinstance(name, str) or not self.retired_family(name, reg):
+                continue
+            entry = self.pending.pop(name)
+            dropped.append(name)
+            cid = entry.get("chain") if isinstance(entry, dict) else None
+            if isinstance(cid, str) and cid:
+                pid = self._pid_for_name(name)
+                flushed = self.chain_flushed.setdefault(cid, [])
+                if pid and pid not in flushed:
+                    flushed.append(pid)
+        kept: list[dict] = []
+        for entry in self._restored_pending:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if isinstance(name, str) and self.retired_family(name, reg):
+                dropped.append(name)
+                cid = entry.get("chain") if isinstance(entry, dict) else None
+                if isinstance(cid, str) and cid:
+                    pid = self._pid_for_name(name)
+                    flushed = self.chain_flushed.setdefault(cid, [])
+                    if pid and pid not in flushed:
+                        flushed.append(pid)
+            else:
+                kept.append(entry)
+        if not dropped:
+            return
+        self._restored_pending = kept
+        self._recompute_flush_at()
+        self._save_state()
+        paths.log(f"stale pending dropped (family retired): "
+                  f"{','.join(sorted(set(dropped)))}", self.pane)
 
     def should_speak(self, previous: str, status: str, name: str) -> bool | str:
         if status == "blocked":

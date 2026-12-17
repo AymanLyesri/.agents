@@ -108,6 +108,7 @@ class Watcher(WatchStateMixin, DeliveryMixin, WatchMachineMixin):
         return max(0.0, min(1.0, min(deadlines) - paths.now()))
 
     def run_timers(self) -> None:
+        self._purge_stale_pending()
         self.drain_outbox()
         # Tick check in the loop path: a held settle flushes early once no
         # sibling remains working, else at cap expiry. Per recipient bucket:
