@@ -38,7 +38,7 @@ Every tool call re-sends the whole role context. So:
 
 1. Facts from scout, judgement from planner: a brief with `file:line` makes planning a few steps; "look around" makes it twenty. No dossier: scout first.
 2. Reviewer gets the pack path and exact questions, never diff text or the tree.
-3. A role that carried two or more slices gets `orq.py fresh <role> <slug>` plus a settled-so-far paragraph.
+3. A role that carried two or more slices: non-persistent roles reset automatically before the next `dispatch` (or `spawn` when the agent exists) and get a self-contained brief; `orq.py fresh <role> <slug>` stays available by hand. Persistent foreman and worker keep their thread plus a settled-so-far paragraph.
 4. Do not spend a role on a decision you can defend (one answer, three lines of config, five greps = a brief; a one-class diff = a worker pass).
 
 ## Vocabulary discipline
@@ -88,7 +88,7 @@ A brief is a file (see `ORCHESTRATION.md` Dispatch). Three parts, with `lands:` 
 
 Zero `path:line` refs and zero quoted spans means rescout first (the meter warns, never blocks). If a plan disagrees with the code, correct it and name each correction. If the decisions no longer fit one page, split the slice.
 
-A reused agent already holds the thread: brief the delta only, never replay a plan to its author. Settled so far (no tool output or logs): _Decisions taken_; _Facts_ (one `path:line` each); _Acceptance status_ (command, last result); _Open risks and unknowns_; _Tried and failed_.
+A reused persistent foreman or worker already holds the thread: brief the delta only, never replay a plan to its author. Settled so far (no tool output or logs): _Decisions taken_; _Facts_ (one `path:line` each); _Acceptance status_ (command, last result); _Open risks and unknowns_; _Tried and failed_. A non-persistent role was reset before its prompt and starts from nothing: its brief must be self-contained, repeating the paths, reports and decisions it needs; never brief it delta-only.
 
 ## Scout
 
@@ -117,13 +117,14 @@ No acceptance output, no completion; "written" without a handle is unevidenced.
 
 ## Role profiles and tools
 
-Profiles are the single source in `skills/ordo-orchestration/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `researcher.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:`, `tools:` and `skills:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override. Every profile requires a `tools:` line: a missing, empty or all-unknown line is a load error that applies nothing, and the declared order is filtered to Pi's active tools. `web-search` is a search-only DuckDuckGo HTML tool declared only on researcher. A `skills:` line (optional, comma-separated names, e.g. `skills: ponytail`) loads each named `SKILL.md` body (frontmatter stripped) after the profile body in the prompt; an empty line, bad name, or missing/unreadable skill is a load error that applies nothing.
+Profiles are the single source in `skills/ordo-orchestration/agents/`: `planner.md`, `reviewer.md`, `worker.md`, `scout.md`, `researcher.md`, `foreman.md`, and `angel.md` (orchestrator persona, not a worker role). No symlink install: the profile extension (`-e <SKILL>/extensions/profile.ts --profile <role>`, loaded on every spawn/fresh) reads `agents/<role>.md`, parses `model:`, `tools:` and `skills:`, appends the body after the closing `---` to the system prompt each turn (`before_agent_start`), and applies tools with `setActiveTools`. Python spawn reads `model:` only as a pre-pane validation preflight when there is no `--model` override, and `paths.persistent_of` reads `persistent:` strictly (missing or bad is an error) to drive the automatic reset. Every profile requires a `tools:` line: a missing, empty or all-unknown line is a load error that applies nothing, and the declared order is filtered to Pi's active tools. `web-search` is a search-only DuckDuckGo HTML tool declared only on researcher. A `skills:` line (optional, comma-separated names, e.g. `skills: ponytail`) loads each named `SKILL.md` body (frontmatter stripped) after the profile body in the prompt; an empty line, bad name, or missing/unreadable skill is a load error that applies nothing.
 
-| Role                              | Tools                                          | Skills     |
-| --------------------------------- | ---------------------------------------------- | ---------- |
-| angel                             | `read,bash,edit,write,grep,find,ls,question`    | `ponytail` |
-| foreman, planner, reviewer, scout | `read,bash,grep,find,ls`                        | `ponytail` |
-| worker                            | `read,bash,edit,write,grep,find,ls`             | `ponytail` |
-| researcher                        | `read,bash,grep,find,ls,web-search`             | `ponytail` |
+| Role                     | Tools                                       | Skills     | Persistent |
+| ------------------------ | ------------------------------------------- | ---------- | ---------- |
+| angel                    | `read,bash,edit,write,grep,find,ls,question` | `ponytail` | false      |
+| foreman                  | `read,bash,grep,find,ls`                     | `ponytail` | true       |
+| planner, reviewer, scout | `read,bash,grep,find,ls`                     | `ponytail` | false      |
+| worker                   | `read,bash,edit,write,grep,find,ls`          | `ponytail` | true       |
+| researcher               | `read,bash,grep,find,ls,web-search`          | `ponytail` | false      |
 
 Roles are what an agent _is_; the slug is what a family _works on_. Read-only and lane discipline hold by instruction, not enforcement (see Shared role rules, 6).
