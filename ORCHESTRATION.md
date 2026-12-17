@@ -145,7 +145,7 @@ Work messages (result reports, intake and blocked questions, dispatch/running no
 
 ```bash
 test "${HERDR_ENV:-}" = 1                      # inside Herdr
-python3 skills/ordo-orchestration/scripts/orq.py spawn foreman 3dchart   # roles: foreman|planner|worker|reviewer|scout
+python3 skills/ordo-orchestration/scripts/orq.py spawn foreman 3dchart   # roles: foreman|planner|worker|reviewer|scout|researcher
 python3 skills/ordo-orchestration/scripts/orq.py status && python3 skills/ordo-orchestration/scripts/orq.py watch --restart
 ```
 
