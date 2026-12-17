@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     prune_p = sub.add_parser("prune", help="sweep dead agent sessions and stale pane ids")
     prune_p.add_argument("--apply", action="store_true", help="delete, do not just report")
     prune_p.add_argument("--close-orphans", action="store_true",
-                         help="with --apply, also close the idle panes listed")
+                         help="with --apply, also close the idle panes listed and unlisted agentless orphan panes")
     prune_p.add_argument("--older-than", type=float, default=1.0, metavar="HOURS")
     prune_p.add_argument("--idle-hours", type=float, default=paths.IDLE, metavar="HOURS",
                          help="leave a family alone until it has been idle this long")

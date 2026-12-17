@@ -254,6 +254,18 @@ def agent_rows(ws: str | None = None) -> list[dict]:
     return rows
 
 
+def pane_rows(ws: str | None = None) -> list[dict]:
+    panes = herdr_json("pane", "list").get("result", {}).get("panes", [])
+    rows = []
+    for pane in panes:
+        if not isinstance(pane, dict) or not isinstance(pane.get("pane_id"), str) or not pane["pane_id"]:
+            continue
+        if ws and pane.get("workspace_id") != ws:
+            continue
+        rows.append(pane)
+    return rows
+
+
 def caller_name() -> str | None:
     """This pane's full agent name (e.g. `foreman-<slug>`), or None when unnamed.
 
@@ -394,6 +406,47 @@ def input_file(root: Path, name: str) -> Path:
 
 def list_file(pane: str) -> Path:
     return control_file(f"herdr-watch-panes.{pane_slug(pane)}")
+
+
+# A pending-pane record is written by spawn once its pane exists and removed
+# when the spawn owns the pane (success) or closes it. The grace exceeds
+# spawn's own start timeout (50 s run, 30 s herdr), so an active spawn is
+# never raced; a killed spawn leaves the file for prune to retry later.
+PENDING_GRACE = 120.0
+
+
+def pending_pane_file(pane: str) -> Path:
+    return TMP / f"herdr-pending-pane.{pane_slug(pane)}.json"
+
+
+def write_pending_pane(pane: str, name: str = "") -> Path:
+    path = pending_pane_file(pane)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    atomic_write(tmp, path, json.dumps({"pane_id": pane, "name": name, "ts": time.time()}))
+    return path
+
+
+def clear_pending_pane(pane: str) -> None:
+    pending_pane_file(pane).unlink(missing_ok=True)
+
+
+def pending_pane_rows() -> list[dict]:
+    rows = []
+    for path in sorted(TMP.glob("herdr-pending-pane.*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        # A string id is required: a hand-corrupted file must not crash
+        # pane_slug (called when prune clears an absent pane's record).
+        pane_id = data.get("pane_id")
+        if not isinstance(pane_id, str) or not pane_id:
+            continue
+        rows.append(data)
+    return rows
 
 
 def pid_file(pane: str) -> Path:

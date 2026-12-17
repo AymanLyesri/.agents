@@ -1573,7 +1573,7 @@ def selftest() -> int:
                       (prune, "list_sessions"), (paths, "herdr_json"), (registry, "load_registry"),
                       (registry, "registry_update"), (paths, "agent_rows"), (paths, "self_pane"),
                       (paths, "self_ws"), (paths, "run"), (paths, "delete_session"),
-                      (paths, "remove_tree_panes"), (paths, "stop_watcher"),
+                      (paths, "remove_tree_panes"), (paths, "stop_watcher"), (paths, "pane_rows"),
                       (paths, "TMP"), (paths, "LEGACY"))
     prune_tmp = paths.TMP / "selftest-prune-tmp"
     prune_state: dict = {}
@@ -1593,15 +1593,28 @@ def selftest() -> int:
         rows = prune_state.get("snapshot", []) + prune_state.get("recheck", [])
         return {"result": {"snapshot": {"agents": [{"pane_id": r["pane_id"]} for r in rows]}}}
 
-    def prune_setup(snapshot, recheck, close_rc=None, ws_value="ws-a"):
+    def prune_pane_rows(ws=None):
+        prune_state["pane_calls"] = prune_state.get("pane_calls", 0) + 1
+        if prune_state["pane_error"] and prune_state["pane_calls"] > 1:
+            raise paths.OrqError("pane list stub failed")
+        rows = prune_state["panes"] if prune_state["pane_calls"] <= 1 else prune_state["pane_recheck"]
+        return [dict(r) for r in rows if not ws or r.get("workspace_id") == ws]
+
+    def prune_setup(snapshot, recheck, close_rc=None, ws_value="ws-a", panes=None, pane_recheck=None):
         prune_state.clear()
         prune_state.update(snapshot=snapshot, recheck=recheck, close_rc=close_rc or {},
-                           close=[], delete=[], calls=0, ws=ws_value)
+                           close=[], delete=[], calls=0, ws=ws_value,
+                           panes=list(panes or []),
+                           pane_recheck=list(panes or []) if pane_recheck is None else list(pane_recheck),
+                           pane_calls=0, pane_error=False)
         prune_tmp.mkdir(parents=True, exist_ok=True)
+        for _stale in prune_tmp.glob("herdr-pending-pane.*.json"):
+            _stale.unlink()
         _set([(paths, "refuse_leaf", lambda *_a, **_k: None), (prune, "live_session_ids", lambda: set()),
               (prune, "session_roots", lambda: []), (prune, "list_sessions", lambda *_a, **_k: []),
               (paths, "herdr_json", prune_snapshot_agents), (registry, "load_registry", lambda: {}),
               (registry, "registry_update", lambda _mut: []), (paths, "agent_rows", prune_rows),
+              (paths, "pane_rows", prune_pane_rows),
               (paths, "self_pane", lambda: "w9:pSelf"), (paths, "self_ws", lambda: prune_state["ws"]),
               (paths, "run", prune_run), (paths, "delete_session", prune_delete),
               (paths, "remove_tree_panes", lambda ids: []), (paths, "stop_watcher", lambda pane: None),
@@ -1739,6 +1752,159 @@ def selftest() -> int:
               and "workghost" in _ghost_line and "workfall" in _ghost_line
               and "revfall" not in _ghost_line and "pendghost" not in _ghost_line,
               f"untouched={_untouched_line!r} ghosts={_ghost_line!r}")
+
+        # 23b. Agentless orphan panes: pure predicate unit table, then
+        # cmd_prune dry-run/apply/recheck/pending/scope on stubbed pane rows.
+        def _prow(pid, ws="ws-a", **kw):
+            row = {"pane_id": pid, "workspace_id": ws, "agent_status": "unknown",
+                   "focused": False, "cwd": "", "tokens": None}
+            row.update(kw)
+            return row
+
+        _wt = str(Path.home() / ".worktrees")
+        _unit_panes = [
+            _prow("w9:uPend", tokens={"tree": "Angel ws-a"}),
+            _prow("w9:uLabel", tokens={"tree": "worker-websearch"}),
+            _prow("w9:uCwd", cwd=f"{_wt}/websearch"),
+            _prow("w9:uDel", cwd=f"{_wt}/arbexec (deleted)"),
+            _prow("w9:uFocus", focused=True, cwd=f"{_wt}/x"),
+            _prow("w9:uAgent", agent="pi", cwd=f"{_wt}/x"),
+            _prow("w9:uStatus", agent_status="working", cwd=f"{_wt}/x"),
+            _prow("w9:uRoot", tokens={"tree": "Angel ws-a"}),
+            _prow("w9:uListed", tokens={"tree": "Angel ws-a"}),
+            _prow("w9:uLive", tokens={"tree": "Angel ws-a"}),
+            _prow("w9:uSelf", tokens={"tree": "Angel ws-a"}),
+            _prow("w9:uOther", ws="ws-b", tokens={"tree": "worker-otherfam"}),
+            _prow("w9:uPlain", cwd="/tmp/elsewhere"),
+            _prow("w9:uBoth", tokens={"tree": "worker-bothfam"}),
+        ]
+        _unit_kw = dict(live_agent_panes={"w9:uLive"}, listed={"w9:uListed"},
+                        roots={"w9:uRoot"}, self_pane="w9:uSelf",
+                        pending={"w9:uPend": {"pane_id": "w9:uPend", "ts": 0},
+                                 "w9:uBoth": {"pane_id": "w9:uBoth", "ts": 0}},
+                        worktree_roots={_wt})
+        _unit = [(p["pane_id"], r) for p, r in prune.agentless_orphans(_unit_panes, ws="ws-a", **_unit_kw)]
+        _unit_all = [(p["pane_id"], r) for p, r in prune.agentless_orphans(_unit_panes, ws="", **_unit_kw)]
+        check("agentless_orphans (new): pending/label/cwd accepted (deleted cwd stripped), focused/agent/live/root/listed/self/wrong-ws/plain rejected, ws='' global, reason order",
+              _unit == [("w9:uBoth", "pending"), ("w9:uCwd", "cwd"), ("w9:uDel", "cwd"),
+                        ("w9:uLabel", "label"), ("w9:uPend", "pending")]
+              and _unit_all == [("w9:uBoth", "pending"), ("w9:uCwd", "cwd"), ("w9:uDel", "cwd"),
+                               ("w9:uLabel", "label"), ("w9:uOther", "label"), ("w9:uPend", "pending")],
+              f"scoped={_unit} global={_unit_all}")
+
+        _ap = _prow("w9:gOrph", tokens={"tree": "worker-orphanpane"})
+        prune_setup([], [], panes=[_ap])
+        rc_od, text_od = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): dry-run lists header/row/footer, zero close calls",
+              rc_od == 0 and "orphan panes (unlisted, agentless): 1" in text_od
+              and "  - w9:gOrph  label  worker-orphanpane  cwd=" in text_od
+              and "  --apply --close-orphans closes them" in text_od
+              and prune_state["close"] == [],
+              f"close={prune_state['close']} out={text_od.strip().splitlines()[-4:]}")
+
+        prune_setup([], [], panes=[_ap])
+        _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): --apply without --close-orphans closes nothing",
+              prune_state["close"] == [], f"close={prune_state['close']}")
+
+        prune_setup([], [], panes=[_ap])
+        _pend = paths.write_pending_pane("w9:gOrph", "worker-orphanpane")
+        _pend_data = json.loads(_pend.read_text())
+        _pend_data["ts"] = time.time() - 1000
+        _pend.write_text(json.dumps(_pend_data))
+        rc_oc, text_oc = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=True, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): apply --close-orphans closes once, clears pending on rc0, counts closed",
+              rc_oc == 0 and prune_state["close"] == [["herdr", "pane", "close", "w9:gOrph"]]
+              and not _pend.exists() and "closed 1 orphan pane(s)" in text_oc,
+              f"close={prune_state['close']} pending={_pend.exists()}")
+
+        _skip_ok, _skip_detail = True, []
+        for _want, _fresh, _err in [
+                ("now focused", [_prow("w9:gSkip", focused=True)], False),
+                ("now agent", [_prow("w9:gSkip", agent="pi")], False),
+                ("now agent", [_prow("w9:gSkip", agent_status="working")], False),
+                ("gone", [], False),
+                ("recheck failed", [], True)]:
+            prune_setup([], [], panes=[_prow("w9:gSkip", tokens={"tree": "worker-skipfam"})],
+                        pane_recheck=_fresh)
+            prune_state["pane_error"] = _err
+            _rc, _txt = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+                apply=True, close_orphans=True, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+            _ok = f"skip close w9:gSkip: {_want}" in _txt and prune_state["close"] == []
+            _skip_ok = _skip_ok and _ok
+            _skip_detail.append((_want, _ok))
+        check("cmd_prune orphan panes (new): re-fetch focused/agent/working/gone/error each skips the close",
+              _skip_ok, f"{_skip_detail}")
+
+        prune_setup([], [], panes=[_prow("w9:gFail", tokens={"tree": "worker-failfam"})],
+                    close_rc={"w9:gFail": 1})
+        _pf = paths.write_pending_pane("w9:gFail")
+        _pf_data = json.loads(_pf.read_text())
+        _pf_data["ts"] = time.time() - 1000
+        _pf.write_text(json.dumps(_pf_data))
+        _rc_fc, _txt_fc = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=True, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): failed close rc1 keeps pending, closed stays 0",
+              _pf.exists() and "closed 0 orphan pane(s)" in _txt_fc,
+              f"pending={_pf.exists()} tail={_txt_fc.strip().splitlines()[-1:]}")
+
+        prune_setup([], [], panes=[])
+        _pa = paths.write_pending_pane("w9:gAbsent")
+        _pa_data = json.loads(_pa.read_text())
+        _pa_data["ts"] = time.time() - 1000
+        _pa.write_text(json.dumps(_pa_data))
+        _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        _pa_dry = _pa.exists()
+        _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=True, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): pending for an absent pane removed on apply only",
+              _pa_dry and not _pa.exists(), f"dry_kept={_pa_dry} after_apply={_pa.exists()}")
+
+        prune_setup([], [], panes=[])
+        _pbad = prune_tmp / "herdr-pending-pane.w9-badid.json"
+        _pbad.write_text(json.dumps({"pane_id": 123, "ts": 0}))
+        _pgood = paths.write_pending_pane("w9:gAbsent2")
+        _pgood_data = json.loads(_pgood.read_text())
+        _pgood_data["ts"] = time.time() - 1000
+        _pgood.write_text(json.dumps(_pgood_data))
+        _rc_bad, _txt_bad = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=True, close_orphans=True, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): non-string pending pane_id skipped, sweep still clears the good absent record",
+              _rc_bad == 0 and _pbad.exists() and not _pgood.exists()
+              and paths.pending_pane_rows() == [],
+              f"rc={_rc_bad} bad_kept={_pbad.exists()} good_cleared={not _pgood.exists()}")
+
+        prune_setup([], [], panes=[_prow("w9:gFresh")])
+        _pfresh = paths.write_pending_pane("w9:gFresh", "worker-fresh")
+        _rc_fr, _txt_fr = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        _pfresh_data = json.loads(_pfresh.read_text())
+        _pfresh_data["ts"] = time.time() - 1000
+        _pfresh.write_text(json.dumps(_pfresh_data))
+        _rc_fr2, _txt_fr2 = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): fresh pending (within grace) is never a candidate, stale is",
+              "orphan panes (unlisted, agentless): 0" in _txt_fr
+              and "orphan panes (unlisted, agentless): 1" in _txt_fr2
+              and "  - w9:gFresh  pending  worker-fresh" in _txt_fr2 and _pfresh.exists(),
+              f"fresh={_txt_fr.strip().splitlines()[-2:]} stale={_txt_fr2.strip().splitlines()[-2:]}")
+
+        _ws_panes = [_prow("w9:gA", ws="ws-a", tokens={"tree": "worker-wsafam"}),
+                     _prow("w9:gB", ws="ws-b", tokens={"tree": "worker-wsbfam"})]
+        prune_setup([], [], panes=_ws_panes, ws_value="ws-a")
+        _rc_s, _txt_s = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=False)))
+        prune_setup([], [], panes=_ws_panes, ws_value="ws-a")
+        _rc_g, _txt_g = _capout(lambda: prune.cmd_prune(argparse.Namespace(
+            apply=False, close_orphans=False, older_than=1.0, idle_hours=2.0, all_workspaces=True)))
+        check("cmd_prune orphan panes (new): workspace scope filters the list, --all-workspaces is global",
+              "w9:gA" in _txt_s and "w9:gB" not in _txt_s
+              and "w9:gA" in _txt_g and "w9:gB" in _txt_g,
+              f"scoped={_txt_s.strip().splitlines()[-4:]} global={_txt_g.strip().splitlines()[-4:]}")
     finally:
         _uncap(prune_real)
         shutil.rmtree(prune_tmp, ignore_errors=True)
@@ -1907,15 +2073,21 @@ def selftest() -> int:
 
     _s_fake_run = _fake_run(
         lambda: sstate["run"],
+        rc=lambda cmd: 1 if cmd[:3] == ["herdr", "pane", "close"] and sstate.get("close_fail") else 0,
         stdout=lambda cmd: (
             '{"result": {"agent": {"name": "x"}}}' if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("agent_ok", True)
             else "Error: Failed to load extension /home/u/.pi/agent/extensions/ordo-profile.ts\nHint: remove it\n" if cmd[:3] == ["herdr", "pane", "read"]
             else "{}"))
 
     def s_run(cmd, timeout=60, cwd=None):
-        if cmd[:3] == ["herdr", "agent", "start"] and sstate.get("start_timeout"):
-            sstate["run"].append(list(cmd))
-            raise subprocess.TimeoutExpired(cmd, timeout)
+        if cmd[:3] == ["herdr", "agent", "start"]:
+            sstate["pending_at_start"].append(paths.pending_pane_file("w9:pNew").exists())
+            if sstate.get("start_exit"):
+                sstate["run"].append(list(cmd))
+                raise SystemExit(3)
+            if sstate.get("start_timeout"):
+                sstate["run"].append(list(cmd))
+                raise subprocess.TimeoutExpired(cmd, timeout)
         return _s_fake_run(cmd, timeout=timeout, cwd=cwd)
 
     def s_herdr(*a, **_k):
@@ -1938,7 +2110,8 @@ def selftest() -> int:
         shutil.rmtree(s_tmp, ignore_errors=True)
         s_tmp.mkdir(parents=True, exist_ok=True)
         sstate.clear()
-        sstate.update(run=[], herdr=[], deleted=[], watched=[], sid=[], agent_ok=True, start_timeout=False, registry_calls=0, registry_data=None)
+        sstate.update(run=[], herdr=[], deleted=[], watched=[], sid=[], agent_ok=True, start_timeout=False,
+                      start_exit=False, close_fail=False, pending_at_start=[], registry_calls=0, registry_data=None)
         registry.registry_update = s_registry_ok if ok else s_registry_fail
 
     try:
@@ -2054,6 +2227,48 @@ def selftest() -> int:
               and paths.read_allow("w9:pOwn") == []
               and sstate.get("sid") == [1],
               f"rc={rc_timeout} err={err_text.strip()!r} starts={len(timeout_starts)} reads={timeout_reads} closed={closed_timeout} deleted={sstate['deleted']} sid={sstate.get('sid')}")
+
+        # Pending-pane record: written after the final pane id and before the
+        # agent start; cleared once the spawn owns or closes the pane.
+        check("spawn pending pane: cleared after start-timeout cleanup (close rc0)",
+              rc_timeout == 1 and sstate["pending_at_start"] == [True]
+              and not paths.pending_pane_file("w9:pNew").exists(),
+              f"at_start={sstate['pending_at_start']} pending={paths.pending_pane_file('w9:pNew').exists()}")
+
+        s_setup(ok=True)
+        rc_ps, _out_ps = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        check("spawn pending pane: present during agent start, cleared after success",
+              rc_ps == 0 and sstate["pending_at_start"] == [True]
+              and not paths.pending_pane_file("w9:pNew").exists(),
+              f"rc={rc_ps} at_start={sstate['pending_at_start']} pending={paths.pending_pane_file('w9:pNew').exists()}")
+
+        s_setup(ok=True)
+        sstate["agent_ok"] = False
+        rc_pf, _out_pf, _err_pf = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        check("spawn pending pane: cleared after failed start whose cleanup close is rc0",
+              rc_pf == 1 and sstate["pending_at_start"] == [True]
+              and not paths.pending_pane_file("w9:pNew").exists(),
+              f"rc={rc_pf} at_start={sstate['pending_at_start']} pending={paths.pending_pane_file('w9:pNew').exists()}")
+
+        s_setup(ok=True)
+        sstate["agent_ok"] = False
+        sstate["close_fail"] = True
+        rc_pk, _out_pk, _err_pk = _capboth(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        check("spawn pending pane: kept when the cleanup close fails (a later prune retries)",
+              rc_pk == 1 and paths.pending_pane_file("w9:pNew").exists(),
+              f"rc={rc_pk} pending={paths.pending_pane_file('w9:pNew').exists()}")
+
+        s_setup(ok=True)
+        sstate["start_exit"] = True
+        _exit_raised = False
+        try:
+            _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        except SystemExit:
+            _exit_raised = True
+        check("spawn pending pane: BaseException on agent start bypasses cleanup, file kept",
+              _exit_raised and sstate["pending_at_start"] == [True]
+              and paths.pending_pane_file("w9:pNew").exists(),
+              f"raised={_exit_raised} at_start={sstate['pending_at_start']} pending={paths.pending_pane_file('w9:pNew').exists()}")
 
         s_setup(ok=True)
         paths.agent_rows = lambda *a, **k: [{"name": "worker-ordofix"}]
@@ -6633,7 +6848,7 @@ def selftest() -> int:
                       (prune, "list_sessions"), (paths, "agent_rows"), (paths, "self_pane"),
                       (paths, "self_ws"), (paths, "snapshot_agents"), (paths, "delete_session"),
                       (registry, "load_registry"), (registry, "registry_update"),
-                      (paths, "stop_watcher"), (paths, "TMP"), (paths, "LEGACY"))
+                      (paths, "stop_watcher"), (paths, "pane_rows"), (paths, "TMP"), (paths, "LEGACY"))
     _t47h_tmp = paths.TMP / "selftest-t47h-tmp"
     shutil.rmtree(_t47h_tmp, ignore_errors=True)
     _t47h_tmp.mkdir(parents=True, exist_ok=True)
@@ -6655,6 +6870,7 @@ def selftest() -> int:
               (registry, "load_registry", lambda: {}),
               (registry, "registry_update", lambda _mut: []),
               (paths, "stop_watcher", lambda pane: _t47h_stop.append(pane) or None),
+              (paths, "pane_rows", lambda *a, **_k: []),
               (paths, "TMP", _t47h_tmp), (paths, "LEGACY", _t47h_tmp)])
         _t47h_write("w9:t47hrootA", {"w9:t47hrootA": _t47_entry(None),
                                      "w9:t47hgood": _t47_entry("w9:t47hrootA"),

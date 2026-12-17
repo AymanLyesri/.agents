@@ -279,6 +279,134 @@ def _live_pane_set(fallback: set) -> set:
         return fallback
 
 
+# A tab label spawn sets is `<role>-<slug>`; the boundary guards keep
+# `worker-websearch-2` or a path segment from being read as a bare match.
+_LABEL_RE = re.compile(
+    "(?:^|[^a-z0-9_-])(?:" + "|".join(paths.ROLES)
+    + r")-[a-z0-9]{4,16}(?:v\d+)?(?:-\d+)?(?![a-z0-9_-])"
+)
+
+
+def _pane_cwd(pane: dict) -> str:
+    cwd = pane.get("cwd") or pane.get("foreground_cwd") or ""
+    if not isinstance(cwd, str):
+        return ""
+    return cwd.removesuffix(" (deleted)")
+
+
+def _pane_label(pane: dict) -> str:
+    tokens = pane.get("tokens")
+    tree = tokens.get("tree") if isinstance(tokens, dict) else None
+    return tree if isinstance(tree, str) else ""
+
+
+def _under(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    child, base = Path(path), Path(root)
+    return child == base or base in child.parents
+
+
+def _stale_pending() -> dict[str, dict]:
+    """pane_id -> pending record old enough that its spawn cannot be active.
+
+    A record without a usable ts is treated as stale: our writer always
+    stamps one, so it is a leftover, not a live spawn.
+    """
+    now = time.time()
+    stale: dict[str, dict] = {}
+    for row in paths.pending_pane_rows():
+        try:
+            ts = float(row.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if now - ts >= paths.PENDING_GRACE:
+            stale[row["pane_id"]] = row
+    return stale
+
+
+def _listed_panes() -> set[str]:
+    """Every pane some tree map or watch list already knows about."""
+    listed: set[str] = set()
+    for path in paths.tree_map_files():
+        data = paths.read_tree_map_file(path)
+        if data is None:
+            continue
+        listed.update(data["panes"])
+        listed.add(paths.declared_root(data, path))
+    for path in _watch_list_files():
+        try:
+            listed.update(line.strip() for line in path.read_text().splitlines() if line.strip())
+        except OSError:
+            continue
+    return listed
+
+
+def _declared_roots() -> set[str]:
+    roots: set[str] = set()
+    for path in paths.tree_map_files():
+        data = paths.read_tree_map_file(path)
+        if data is not None:
+            roots.add(paths.declared_root(data, path))
+    return roots
+
+
+def _worktree_roots(panes: list[dict], reg: dict) -> set[str]:
+    """Ordo worktree bases: $HOME/.worktrees, registry worktrees + parents,
+    and the cwd of declared root panes seen in this snapshot."""
+    roots = {str(Path.home() / ".worktrees")}
+    for record in reg.values():
+        if not isinstance(record, dict) or not record.get("worktree"):
+            continue
+        worktree = Path(str(record["worktree"]))
+        roots.add(str(worktree))
+        roots.add(str(worktree.parent))
+    live = {p.get("pane_id"): p for p in panes if isinstance(p, dict)}
+    for root in _declared_roots():
+        cwd = _pane_cwd(live.get(root) or {})
+        if cwd:
+            roots.add(cwd)
+    return roots
+
+
+def agentless_orphans(panes: list[dict], *, live_agent_panes: set[str], listed: set[str],
+                      roots: set[str], self_pane: str, pending: dict[str, dict],
+                      worktree_roots: set[str], ws: str = "") -> list[tuple[dict, str]]:
+    """(pane, reason) for unlisted agentless panes that look like ordo leftovers.
+
+    Pure: every live fact is passed in. reason is the first evidence that
+    matches: pending (a stale spawn record), label (a role-slug tab label),
+    cwd (inside an ordo worktree root). A listed pane, a root, a live agent,
+    the focused pane and this pane are never candidates.
+    """
+    found: list[tuple[dict, str]] = []
+    for pane in panes:
+        pane_id = pane.get("pane_id")
+        if not isinstance(pane_id, str) or not pane_id:
+            continue
+        if ws and pane.get("workspace_id") != ws:
+            continue
+        if pane_id == self_pane or pane_id in roots or pane_id in listed or pane_id in live_agent_panes:
+            continue
+        if pane.get("focused") or pane.get("agent"):
+            continue
+        if pane.get("agent_status") not in (None, "", "unknown"):
+            continue
+        cwd = _pane_cwd(pane)
+        label = _pane_label(pane)
+        if pane_id in pending:
+            reason = "pending"
+        elif _LABEL_RE.search(label):
+            reason = "label"
+        elif any(_under(cwd, root) for root in worktree_roots):
+            reason = "cwd"
+        else:
+            continue
+        found.append((pane, reason))
+    found.sort(key=lambda item: item[0]["pane_id"])
+    return found
+
+
 def cmd_prune(args) -> int:
     """Close the gap between what is alive and what is still on disk.
 
@@ -343,13 +471,25 @@ def cmd_prune(args) -> int:
         reg = registry.load_registry()
     except paths.OrqError:
         reg = {}
-    live_agents = {row["name"] for row in paths.agent_rows()}
+    all_agent_rows = paths.agent_rows()
+    live_agents = {row["name"] for row in all_agent_rows}
+    live_agent_panes = {row["pane_id"] for row in all_agent_rows if row.get("pane_id")}
     agents = paths.agent_rows(prune_ws or None)
     # Lease inputs, computed once for both the orphan and ghost decisions:
     # registry stage keyed by family slug, plus pending watcher mentions.
     stages = {_bare_slug(slug): (record.get("stage") if isinstance(record, dict) else None)
               for slug, record in reg.items()}
     pending_slugs = _pending_slugs()
+    # Agentless-pane evidence: the pane snapshot is the one live read; the
+    # stale-pending map, tree/watch-list ids and declared roots are file facts.
+    pane_snapshot = paths.pane_rows(prune_ws or None)
+    stale_pending = _stale_pending()
+    listed_panes = _listed_panes()
+    declared_roots = _declared_roots()
+    orphan_panes = agentless_orphans(
+        pane_snapshot, live_agent_panes=live_agent_panes, listed=listed_panes,
+        roots=declared_roots, self_pane=paths.self_pane(), pending=stale_pending,
+        worktree_roots=_worktree_roots(pane_snapshot, reg), ws=prune_ws)
     orphans, untouched = idle_candidates(agents, prune_ws, sessions, args.idle_hours,
                                           stages=stages, pending_slugs=pending_slugs)
     lingering = [
@@ -404,6 +544,13 @@ def cmd_prune(args) -> int:
     if untouched:
         print(f"families leased or touched in the last {args.idle_hours:g}h, left alone: "
               f"{', '.join(sorted(untouched))}")
+    print(f"orphan panes (unlisted, agentless): {len(orphan_panes)}")
+    for pane, reason in orphan_panes:
+        pane_id = pane["pane_id"]
+        label = stale_pending.get(pane_id, {}).get("name") or _pane_label(pane) or "-"
+        print(f"  - {pane_id}  {reason}  {label}  cwd={_pane_cwd(pane)}")
+    if orphan_panes:
+        print("  --apply --close-orphans closes them")
     if lingering:
         print(f"registry records still marked live with no agent: {', '.join(lingering)}")
     print(f"registry ghosts (no live agent, no session touch in {args.idle_hours}h) "
@@ -448,6 +595,34 @@ def cmd_prune(args) -> int:
                     orphan_sessions.append({"id": sid, "directory": row.get("cwd")})
         if closed_any:  # B-4: all skipped/failed rows must not retire the slug
             retire_plan.append(slug)
+    if args.close_orphans:
+        # Pending records whose pane is gone are pure leftovers; only apply
+        # removes files, and only for panes absent from the initial snapshot.
+        present = {pane.get("pane_id") for pane in pane_snapshot}
+        for row in paths.pending_pane_rows():
+            if row.get("pane_id") not in present:
+                paths.clear_pending_pane(row["pane_id"])
+        for pane, _reason in orphan_panes:
+            pane_id = pane["pane_id"]
+            # Same rule as the named-agent loop: the snapshot is stale, so
+            # re-fetch this pane immediately before closing, never blindly.
+            try:
+                fresh = next((r for r in paths.pane_rows() if r.get("pane_id") == pane_id), None)
+            except (paths.OrqError, KeyError, TypeError):
+                print(f"  skip close {pane_id}: recheck failed")
+                continue
+            if fresh is None:
+                print(f"  skip close {pane_id}: gone")
+                continue
+            if fresh.get("focused"):
+                print(f"  skip close {pane_id}: now focused")
+                continue
+            if fresh.get("agent") or fresh.get("agent_status") not in (None, "", "unknown"):
+                print(f"  skip close {pane_id}: now agent")
+                continue
+            if paths.run(["herdr", "pane", "close", pane_id], timeout=30).returncode == 0:
+                closed += 1
+                paths.clear_pending_pane(pane_id)
     retire_plan.extend(ghosts)
 
     def apply_plan(data):
