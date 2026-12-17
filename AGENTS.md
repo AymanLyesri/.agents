@@ -20,7 +20,7 @@ Run from the repo root. There is no package manager manifest; Python needs only 
 
 ## Conventions
 
-- `agents/*.md` are the single source for model, subagents, tools and skills: change a pin in the profile, not in code or docs.
+- `agents/*.md` are the single source for model, subagents, persistent, tools and skills: change a pin in the profile, not in code or docs.
 - Extensions load explicitly (`-e <SKILL>/extensions/profile.ts --profile <role>`): no symlink install.
 - Prefix shell reads with `rtk`; use `rtk bypass <cmd>` for proof (hashes, tests, exit codes) - a compressed summary is never proof.
 - Keep the file budgets in each file's header: `SKILL.md` 16 KB, `ORCHESTRATION.md` 36 KB, each profile in `agents/` its own (4-7 KB). Trim or move detail before adding; never raise a cap alone.
